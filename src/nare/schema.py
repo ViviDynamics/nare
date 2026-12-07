@@ -18,6 +18,7 @@ import json
 import operator
 import re
 import urllib.parse
+from dataclasses import dataclass
 from typing import Any
 
 SUPPORTED = frozenset(
@@ -644,7 +645,7 @@ def _plain(
     return value
 
 
-def extract_json(text: str) -> Any:
+def extract_json(text: str, *, cut_off: bool = False) -> Any:
     """The answer as data. A model that was asked for JSON often still wraps it
     in a fence or a sentence, and refusing that is pedantry rather than rigour.
 
@@ -655,6 +656,10 @@ def extract_json(text: str) -> Any:
     error says which of those it was, because it goes back to the model. A
     document that repeats an object key is refused (DuplicateKeyError) rather
     than read with its last value.
+
+    `cut_off` says the reply was cut off at an output limit. Without it, a
+    document the answer ends inside is one the model finished with a bracket
+    or quote left open, and the error names it instead of reading as a cut.
     """
     candidates = [text.strip(), *(m.group(1).strip() for m in _FENCE.finditer(text))]
     for candidate in candidates:
@@ -665,7 +670,7 @@ def extract_json(text: str) -> Any:
         except ValueError:
             continue
         return _settle(value)
-    return _embedded_document(text)
+    return _embedded_document(text, cut_off)
 
 
 _DECODER = json.JSONDecoder(object_pairs_hook=_Pairs)
@@ -677,7 +682,98 @@ def _incomplete(exc: json.JSONDecodeError, text: str) -> bool:
     return exc.pos >= len(text.rstrip()) or exc.msg.startswith("Unterminated string")
 
 
-def _embedded_document(text: str) -> Any:
+@dataclass
+class _Open:
+    """An object or array the answer opened: its bracket, where it opened, its
+    location in the document, and the key or index being written in it."""
+
+    bracket: str
+    position: int
+    location: tuple[str | int, ...]
+    member: str | int
+
+
+def _open_at_end(text: str, start: int) -> tuple[list[_Open], int | None]:
+    """The objects and arrays still open where the answer ends, outermost
+    first, and where the string it ends inside opened, if it does. Only for a
+    document the decoder ran out of answer on: everything before the end is
+    well formed, so one pass over the brackets, keys and strings is exact.
+    """
+    stack: list[_Open] = []
+    key_next = False
+    at = start
+    while at < len(text):
+        char = text[at]
+        if char == '"':
+            close = at + 1
+            while close < len(text) and text[close] != '"':
+                close += 2 if text[close] == "\\" else 1
+            if close >= len(text):
+                return stack, at
+            if key_next:
+                stack[-1].member = json.loads(text[at : close + 1])
+            at = close + 1
+            continue
+        if char in "{[":
+            location = (*stack[-1].location, stack[-1].member) if stack else ()
+            stack.append(_Open(char, at, location, 0 if char == "[" else ""))
+            key_next = char == "{"
+        elif char in "}]":
+            stack.pop()
+        elif char == ",":
+            top = stack[-1]
+            if isinstance(top.member, int):
+                top.member += 1
+            key_next = top.bracket == "{"
+        elif char == ":":
+            key_next = False
+        at += 1
+    return stack, None
+
+
+def _line_column(text: str, position: int) -> str:
+    line = text.count("\n", 0, position) + 1
+    column = position - text.rfind("\n", 0, position)
+    return f"line {line}, column {column}"
+
+
+def _unclosed(text: str, start: int) -> str:
+    """What a finished answer whose document never closes is told. "Incomplete"
+    reads as a cut, and a model told it was cut off resends the same document,
+    so this says it was not and names what is open: the innermost object or
+    array, by its location and where it opened, or the string the answer ends
+    inside."""
+    stack, string = _open_at_end(text, start)
+    lead = (
+        f"the answer is complete but its JSON document, starting at character {start}, "
+    )
+    if string is not None:
+        return lead + (
+            "leaves a string open, so this is not truncation: the string opened "
+            f"at {_line_column(text, string)} never closes. Fix the quotes and "
+            "resend the whole answer"
+        )
+    innermost = stack[-1]
+    kind = "object" if innermost.bracket == "{" else "array"
+    name = (
+        f"the {kind} at {_render(innermost.location)}"
+        if innermost.location
+        else f"the top-level {kind}"
+    )
+    opened = f"{name}, opened at {_line_column(text, innermost.position)}"
+    if len(stack) == 1:
+        what = (
+            f"leaves an {kind} open, so this is not truncation: {opened}, never closes"
+        )
+    else:
+        what = (
+            f"leaves {len(stack)} objects or arrays open, so this is not "
+            f"truncation: the innermost is {opened}"
+        )
+    return lead + what + ". Fix the brackets and resend the whole answer"
+
+
+def _embedded_document(text: str, cut_off: bool) -> Any:
     first = _OPENERS.search(text)
     if first is None:
         raise ValueError("no JSON document found in the answer")
@@ -686,6 +782,8 @@ def _embedded_document(text: str) -> Any:
         value, end = _DECODER.raw_decode(text, start)
     except json.JSONDecodeError as exc:
         if _incomplete(exc, text):
+            if not cut_off:
+                raise ValueError(_unclosed(text, start)) from None
             raise ValueError(
                 f"the JSON document starting at character {start} is incomplete: "
                 "the answer ends before it closes"

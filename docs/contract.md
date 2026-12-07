@@ -3207,14 +3207,22 @@ refusal says which it was, so the correction turn tells the model what to fix:
 | --- | --- |
 | No `{` or `[` at all | `no JSON document found in the answer` |
 | The first `{` or `[` starts invalid JSON | `no JSON document found in the answer: the text at character N is not valid JSON (...)` |
-| The answer ends inside the document | `the JSON document starting at character N is incomplete: ...` |
+| The answer ends inside the document, and the reply was cut off (`max_tokens`, `repetition`) | `the JSON document starting at character N is incomplete: ...` |
+| The answer ends inside the document, and the reply finished | `the answer is complete but its JSON document, starting at character N, leaves an object open, so this is not truncation: the object at findings[0].scope, opened at line 3, column 14, never closes. Fix the brackets and resend the whole answer`. It names the innermost open object or array by its path (`the top-level object` at the root) and where it opened, or the string the answer ends inside |
 | A second document after the first | `the answer has two JSON documents, at characters N and M; send exactly one` |
 | Text after the document that starts a document the answer ends inside | `the answer has text after the JSON document that starts an incomplete JSON document at character N` |
 | A document with an object that repeats a key, at any depth, on any of the routes above | `findings[0].scope: duplicate key: file`, one clause per repeat, naming the key and the path to its object (`duplicate key: a` at the root). The answer is not read with the last value of the repeated key |
 
-Character positions count from 0 in the final turn's text. Prose after the
-document may hold braces or brackets that are not JSON (`{braces}`); one that
-does decode, such as a citation `[1]`, counts as a second document.
+Character positions count from 0 in the final turn's text; lines and columns
+count from 1. Prose after the document may hold braces or brackets that are not
+JSON (`{braces}`); one that does decode, such as a citation `[1]`, counts as a
+second document.
+
+A run corrects a reply cut off at an output limit with the cut-off guidance
+(see [Cut-off replies](#cut-off-replies)), not a schema correction, so the
+correction a model reads for a document it never closed is always the finished
+form: it says the answer was not cut off, because "incomplete" read as a cut
+leads a model to resend the same document.
 
 ## Schema-constrained answers
 

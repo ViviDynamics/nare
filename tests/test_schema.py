@@ -153,13 +153,89 @@ def test_a_document_after_prose_brackets_that_decode_is_two_documents() -> None:
 
 
 def test_a_truncated_document_is_refused_as_incomplete() -> None:
-    with pytest.raises(ValueError, match="incomplete"):
-        extract_json('{"a": ')
+    with pytest.raises(ValueError) as caught:
+        extract_json('{"a": ', cut_off=True)
+
+    assert str(caught.value) == (
+        "the JSON document starting at character 0 is incomplete: "
+        "the answer ends before it closes"
+    )
 
 
 def test_a_truncated_string_is_refused_as_incomplete() -> None:
     with pytest.raises(ValueError, match="incomplete"):
-        extract_json('Here: {"a": "unterminated')
+        extract_json('Here: {"a": "unterminated', cut_off=True)
+
+
+# A finished answer whose document stays open. The real case: a model ended its
+# turn normally with one closing brace missing, was told the document was
+# "incomplete", read that as a cut, and resent the same document every time.
+UNCLOSED = (
+    "{\n"
+    '  "summary": "ok",\n'
+    '  "changes": {\n'
+    '    "add": ["a", "b"],\n'
+    '    "remove": {"pkg": "x"\n'
+)
+
+
+def test_an_unclosed_document_in_a_finished_answer_names_the_open_container() -> None:
+    with pytest.raises(ValueError) as caught:
+        extract_json(UNCLOSED)
+
+    message = str(caught.value)
+    assert message == (
+        "the answer is complete but its JSON document, starting at character 0, "
+        "leaves 3 objects or arrays open, so this is not truncation: the "
+        "innermost is the object at changes.remove, opened at line 5, "
+        "column 15. Fix the brackets and resend the whole answer"
+    )
+    assert "incomplete" not in message
+    assert "ends before" not in message
+
+
+def test_the_same_document_cut_off_keeps_the_incomplete_message() -> None:
+    with pytest.raises(ValueError) as caught:
+        extract_json(UNCLOSED, cut_off=True)
+
+    assert "is incomplete: the answer ends before it closes" in str(caught.value)
+    assert "changes" not in str(caught.value)
+
+
+def test_one_open_container_is_named_by_its_kind_and_where_it_opened() -> None:
+    with pytest.raises(ValueError) as caught:
+        extract_json('Result: {"findings": [{"a": 1}, {"b": 2}]')
+
+    assert str(caught.value) == (
+        "the answer is complete but its JSON document, starting at character 8, "
+        "leaves an object open, so this is not truncation: the top-level "
+        "object, opened at line 1, column 9, never closes. Fix the brackets and "
+        "resend the whole answer"
+    )
+
+
+def test_an_open_array_is_named_by_its_index_path() -> None:
+    with pytest.raises(ValueError, match=r"the array at findings\[1\]\.lines,"):
+        extract_json('{"findings": [{"a": 1}, {"lines": [1, 2')
+
+
+def test_a_key_with_escapes_and_brackets_in_strings_do_not_mislead_the_path() -> None:
+    text = '{"note": "a } and a [", "k\\"ey": {"v": "{"'
+
+    with pytest.raises(ValueError) as caught:
+        extract_json(text)
+
+    assert 'the object at k"ey, opened at line 1, column 34' in str(caught.value)
+
+
+def test_an_unclosed_string_in_a_finished_answer_names_where_it_opened() -> None:
+    with pytest.raises(ValueError) as caught:
+        extract_json('Here: {"a": 1,\n "b": "unterminated')
+
+    message = str(caught.value)
+    assert "leaves a string open, so this is not truncation" in message
+    assert "the string opened at line 2, column 7 never closes" in message
+    assert "Fix the quotes and resend the whole answer" in message
 
 
 def test_a_second_incomplete_document_after_one_is_refused() -> None:
