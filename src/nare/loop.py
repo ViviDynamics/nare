@@ -917,12 +917,15 @@ def _parses(text: str) -> bool:
     return True
 
 
-def _answer_errors(text: str, schema: dict[str, Any]) -> list[SchemaError]:
+def _answer_errors(
+    text: str, schema: dict[str, Any], *, cut_off: bool = False
+) -> list[SchemaError]:
     """The validator's complaints about this answer, or none. A reply that is
     not one JSON document, or repeats a key, is a complaint too, coded so a
-    caller can tell it from a schema violation."""
+    caller can tell it from a schema violation. `cut_off` is whether the reply
+    was cut off, which decides how a document it ends inside is described."""
     try:
-        parsed = extract_json(text)
+        parsed = extract_json(text, cut_off=cut_off)
     except DuplicateKeyError as exc:
         return [
             SchemaError("duplicate_key", location, f"duplicate key: {key}")
@@ -1811,7 +1814,9 @@ async def step(
     # the output. Turn text that is not JSON is never parsed for a check.
     if schema is not None and check is None and diagnose is None:
         candidate = _final_text(reply.content)
-        if not _answer_errors(candidate, schema):
+        if not _answer_errors(
+            candidate, schema, cut_off=reply.stop_reason in CUTOFF_REASONS
+        ):
             s.output = extract_json(candidate)
 
     unfinished = _UNFINISHED.get(reply.stop_reason)
@@ -1866,6 +1871,8 @@ async def step(
             # either way, so a free-text summary is not checked against the
             # schema and does not spend a correction.
             return s
+        # A cut-off reply was handled above, so this answer finished: a
+        # document it ends inside is described as left open, not as cut.
         errors = _answer_errors(text, schema)
         domain_errors: list[SchemaError] = []
         try:

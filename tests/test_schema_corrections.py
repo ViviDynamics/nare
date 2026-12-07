@@ -315,6 +315,45 @@ async def test_a_reply_that_is_not_json_claims_no_fixes_and_is_never_free() -> N
     assert session.status == "done"
 
 
+UNCLOSED_PERSON = '{"name": "ada", "status": "open", "age": 36, "tags": {"a": 1}'
+
+
+async def test_a_finished_answer_left_open_is_not_told_it_was_cut_off() -> None:
+    # The model ended its turn normally with the closing brace missing. The
+    # correction names what is open and says it was not cut off, so the model
+    # fixes the brackets instead of resending the same document.
+    provider = FakeProvider([text_reply(UNCLOSED_PERSON), text_reply(VALID)])
+    session = new_session("go")
+
+    await drain(session, provider, schema=PERSON, max_corrections=2)
+
+    assert session.status == "done"
+    sent = sent_text(provider, 1)
+    assert "the answer is complete" in sent
+    assert "so this is not truncation" in sent
+    assert "the top-level object, opened at line 1, column 1, never closes" in sent
+    assert "Fix the brackets and resend the whole answer" in sent
+    assert "incomplete" not in sent
+    assert "cut off" not in sent
+
+
+async def test_a_reply_cut_off_inside_its_document_is_told_it_was_cut_off() -> None:
+    # The same document cut off at the output limit: the cut-off guidance, and
+    # never the claim that the answer is complete.
+    provider = FakeProvider(
+        [text_reply(UNCLOSED_PERSON, stop_reason="max_tokens"), text_reply(VALID)]
+    )
+    session = new_session("go")
+
+    await drain(session, provider, schema=PERSON, max_corrections=2, max_cutoffs=2)
+
+    assert session.status == "done"
+    sent = sent_text(provider, 1)
+    assert "cut off at the output limit" in sent
+    assert "the answer is complete" not in sent
+    assert "not truncation" not in sent
+
+
 ENUM_PERSON: dict[str, Any] = {
     "type": "object",
     "properties": {"status": {"enum": ["open", "closed"]}},
