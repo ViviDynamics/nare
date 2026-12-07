@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from dataclasses import replace
@@ -258,6 +259,36 @@ CACHE_BREAKPOINTS_HINT = (
     "rejects unknown fields refuses them: turn off --cache-breakpoints "
     "(NARE_CACHE_BREAKPOINTS)"
 )
+
+
+# The most of a non-JSON error body the error text keeps. A JSON body is kept
+# whole: it is the proxy's own reason, and capacity markers are read from it.
+ERROR_BODY_LIMIT = 500
+_TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+
+
+def error_body(response: httpx2.Response) -> str:
+    """A failed response's body as the error text carries it.
+
+    An HTML page (an edge proxy's error page, such as a 524) is named by its
+    title and size rather than pasted whole; other non-JSON text is cut to
+    ERROR_BODY_LIMIT characters. JSON is kept as it came.
+    """
+    text = response.text
+    kind = response.headers.get("content-type", "").lower()
+    if "json" in kind:
+        return text
+    if "html" in kind or text.lstrip().startswith("<"):
+        found = _TITLE.search(text)
+        title = " ".join(found.group(1).split()) if found else ""
+        if len(title) > 120:
+            title = title[:120] + "..."
+        summary = f"HTML error page ({len(text)} characters)"
+        return f"{summary}: {title}" if title else summary
+    if len(text) > ERROR_BODY_LIMIT:
+        more = len(text) - ERROR_BODY_LIMIT
+        return f"{text[:ERROR_BODY_LIMIT]}... ({more} more characters)"
+    return text
 
 
 def with_cache_breakpoints(
@@ -680,7 +711,7 @@ class OpenAITransport:
         status = response.status_code
         hint = CACHE_BREAKPOINTS_HINT if self.cache_breakpoints and status < 500 else ""
         return ProviderStatusError(
-            f"chat completion failed with HTTP {status}: {response.text}{hint}",
+            f"chat completion failed with HTTP {status}: {error_body(response)}{hint}",
             status_code=status,
             retry_after=response.headers.get("retry-after"),
         )

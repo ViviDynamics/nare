@@ -162,9 +162,11 @@ class Delta:
 
 # Statuses that say "not now" rather than "not this": rate limited, a gateway
 # that lost its upstream or timed out, a service unavailable or overloaded
-# (529 is Anthropic's). 500 is not here: behind a proxy it is as often a
-# translation failure that resending repeats.
-RETRY_STATUSES = frozenset({429, 502, 503, 504, 529})
+# (529 is Anthropic's), and an edge proxy whose origin sent no first byte in
+# time (524, a CDN's origin timeout, as safe to resend as a 504). 500 is not
+# here: behind a proxy it is as often a translation failure that resending
+# repeats.
+RETRY_STATUSES = frozenset({429, 502, 503, 504, 524, 529})
 
 TransientReason = Literal["timeout", "connection", "stream", "status", "overloaded"]
 

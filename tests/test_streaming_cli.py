@@ -126,7 +126,9 @@ def proxy() -> Iterator[tuple[str, threading.Event, dict[str, Any]]]:
             thread.join(timeout=3)
 
 
-def cli(provider: str, url: str, path: Path, stream: bool) -> subprocess.Popen[bytes]:
+def cli(
+    provider: str, url: str, path: Path, stream: bool, *extra: str
+) -> subprocess.Popen[bytes]:
     env = dict(os.environ)
     env["OPENAI_API_KEY" if provider == "openai" else "ANTHROPIC_API_KEY"] = (
         "offline-fixture-key"
@@ -152,6 +154,7 @@ def cli(provider: str, url: str, path: Path, stream: bool) -> subprocess.Popen[b
         "none",
         "--session",
         str(path),
+        *extra,
     ]
     if stream:
         args.append("--stream")
@@ -219,10 +222,36 @@ def test_nonstreaming_call_hits_same_proxy_idle_window(
     tmp_path: Path, proxy: tuple[str, threading.Event, dict[str, Any]]
 ) -> None:
     url, _, state = proxy
-    proc = cli("openai", url, tmp_path / "session.json", False)
+    proc = cli(
+        "openai", url, tmp_path / "session.json", False, "--request-retries", "0"
+    )
     out, err = proc.communicate(timeout=10)
     assert proc.returncode == 1, err.decode()
     rows = [json.loads(line) for line in out.splitlines()]
     assert rows[-1]["status"] == "error"
     assert "524" in rows[-1]["error"]
     assert state["idle_timeouts"] == 1
+
+
+def test_the_proxys_524_is_resent_within_the_budget(
+    tmp_path: Path, proxy: tuple[str, threading.Event, dict[str, Any]]
+) -> None:
+    # Issue 391: an edge origin timeout is transient, so the request is resent.
+    url, _, state = proxy
+    proc = cli(
+        "openai", url, tmp_path / "session.json", False, "--request-retries", "1"
+    )
+    out, err = proc.communicate(timeout=15)
+    assert proc.returncode == 1, err.decode()
+    rows = [json.loads(line) for line in out.splitlines()]
+    result = rows[-1]
+    assert result["status"] == "error"
+    assert result["retries"] == 1
+    assert result["failure"] == {
+        "reason": "status",
+        "status": 524,
+        "transient": True,
+        "constrained": False,
+        "attempts": 2,
+    }
+    assert state["idle_timeouts"] == 2

@@ -2347,7 +2347,7 @@ constrained. Transient means:
 | Read, write, connect or pool timeout | `timeout` |
 | Connect error, connection reset or closed mid-response | `connection` |
 | A stream that ended before its completion marker | `stream` |
-| HTTP 429, 502, 503, 504, 529 | `status` |
+| HTTP 429, 502, 503, 504, 524, 529 | `status` |
 | anthropic and bedrock rails: HTTP 500, which is Anthropic's `api_error` | `status` |
 | anthropic and bedrock rails: an `overloaded_error` sent mid-stream | `overloaded` |
 
@@ -2396,8 +2396,12 @@ replies, which the session file and the `result` line carry.
 
 A request that fails permanently, or still fails when its budget is spent,
 ends the run as before: `status=error`, `stop_reason` null, and `error` is the
-last failure. `--proxy-num-retries` is separate: it asks a proxy to retry
-upstream, inside one of nare's attempts.
+last failure. On the openai rail, an HTTP error's body is quoted in that text
+as the proxy sent it when it is JSON. An HTML page, such as an edge proxy's
+524 page, is named by its `<title>` and length instead of pasted whole, and
+other non-JSON text is cut to its first 500 characters.
+`--proxy-num-retries` is separate: it asks a proxy to retry upstream, inside
+one of nare's attempts.
 
 `nare contract` advertises this under `request_retries` and `request_timeout`.
 The flags, event detail, result field and session field are additive and keep

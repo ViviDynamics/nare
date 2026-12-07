@@ -52,13 +52,13 @@ def test_transport_failures_are_transient(
     assert transient(exc) == Transient(reason)
 
 
-@pytest.mark.parametrize("status", [429, 502, 503, 504, 529])
+@pytest.mark.parametrize("status", [429, 502, 503, 504, 524, 529])
 def test_retryable_statuses_are_transient(status: int) -> None:
     exc = ProviderStatusError(f"HTTP {status}", status_code=status)
     assert transient(exc) == Transient("status", status=status)
 
 
-@pytest.mark.parametrize("status", [400, 401, 403, 404, 413, 422, 500, 524])
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 413, 422, 500, 520, 522])
 def test_other_statuses_are_permanent(status: int) -> None:
     assert transient(ProviderStatusError("no", status_code=status)) is None
 
@@ -124,6 +124,69 @@ async def test_openai_status_failure_carries_status_and_retry_after(
         await _rail("openai", handler, streaming=streaming).turn(HELLO, [])
     assert str(raised.value) == "chat completion failed with HTTP 503: busy"
     assert transient(raised.value) == Transient("status", status=503, retry_after=3)
+
+
+# An edge proxy's origin timeout (issue 391): a 524 with the proxy's HTML page.
+EDGE_PAGE = (
+    "<!DOCTYPE html>\n<html><head>\n<title>example.invalid | 524: A timeout "
+    "occurred</title>\n<style>" + "body{margin:0}" * 400 + "</style></head>"
+    "<body><h1>A timeout occurred</h1></body></html>"
+)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_openai_edge_origin_timeout_is_transient_and_summarized(
+    streaming: bool,
+) -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            524,
+            headers={"content-type": "text/html; charset=UTF-8", "retry-after": "5"},
+            text=EDGE_PAGE,
+        )
+
+    with pytest.raises(ProviderStatusError) as raised:
+        await _rail("openai", handler, streaming=streaming).turn(HELLO, [])
+    assert str(raised.value) == (
+        "chat completion failed with HTTP 524: HTML error page "
+        f"({len(EDGE_PAGE)} characters): example.invalid | 524: A timeout occurred"
+    )
+    assert transient(raised.value) == Transient("status", status=524, retry_after=5)
+
+
+@pytest.mark.parametrize(
+    ("headers", "body", "expected"),
+    [
+        # Untyped, but a page all the same.
+        ({}, "<html><body>gateway</body></html>", "HTML error page (33 characters)"),
+        (
+            {"content-type": "text/html"},
+            "<title>" + "t" * 200 + "</title>",
+            f"HTML error page (215 characters): {'t' * 120}...",
+        ),
+        (
+            {"content-type": "text/plain"},
+            "x" * 600,
+            f"{'x' * 500}... (100 more characters)",
+        ),
+        ({"content-type": "text/plain"}, "busy", "busy"),
+        # JSON is the proxy's own reason, and is kept whole.
+        (
+            {"content-type": "application/json"},
+            '{"error": "' + "y" * 600 + '"}',
+            '{"error": "' + "y" * 600 + '"}',
+        ),
+    ],
+)
+async def test_openai_error_bodies_in_the_error_text(
+    headers: dict[str, str], body: str, expected: str
+) -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(502, headers=headers, text=body)
+
+    with pytest.raises(ProviderStatusError) as raised:
+        await _rail("openai", handler).turn(HELLO, [])
+    assert str(raised.value) == f"chat completion failed with HTTP 502: {expected}"
 
 
 async def test_openai_stream_without_its_final_marker_dropped() -> None:
