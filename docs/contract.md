@@ -639,7 +639,7 @@ has a kind, which says what a caller can do about it:
 | `repetition` | `limit` | `error` | The reply repeated one span until it was cut off, and the cut-off budget (`--max-cutoffs`) is spent |
 | `max_turns` | `limit` | `error` | Invocation's turn count limit reached (`--max-turns`) |
 | `context` | `limit` | `error` | Estimated context still exceeds the window after eligible elision |
-| `budget` | `limit` | `error` | Session token/USD ceiling reached, or USD accounting is unknown |
+| `budget` | `limit` | `error` | Session token/USD ceiling reached, or USD accounting is unknown, or the final answer turn before the ceiling (`--budget-wrapup`) did not end with an accepted answer, which can happen below the ceiling ([Final answer turn before the budget](#final-answer-turn-before-the-budget)) |
 | `timeout` | `limit` | `error` | Invocation's wall clock limit reached (`--timeout`; see Run deadline and stop signals) |
 | `tool_calls` | `limit` | `error` | Invocation's tool call cap reached (`--max-tool-calls`), and the model called a tool again after being told to answer |
 | `refusal` | `answer` | `error` | Provider refused to continue |
@@ -798,49 +798,63 @@ A run stopped at its budget ends with whatever validated output it already
 holds, which for a review that never got to answer is nothing. So on the
 command line, a run with `--budget-tokens` or `--budget-usd` gets one final
 answer turn before the budget stops it. `--budget-wrapup SHARE`
-(`NARE_BUDGET_WRAPUP`, `budget_wrapup=` in the library) says when: before a
-turn, once the tokens the budget has counted reach `SHARE` of `--budget-tokens`
-(or the cost reaches `SHARE` of `--budget-usd`), or once the counted tokens plus
-what the next turn may count reach the token limit, whatever the share. What
-the next turn may count is the last request's counted input, plus the
-transcript added since it (counted in full, as fresh input), plus the output
-cap (`--max-tokens`, else the largest output a turn of this invocation
-produced). That second rule is what leaves room for the answer: a share alone
-cannot, since one turn of a long review can count more than 15% of its budget.
+(`NARE_BUDGET_WRAPUP`, `budget_wrapup=` in the library) says when. Before each
+turn, the turn is the run's last when either rule holds:
+
+- **share**: this invocation's counted tokens cross `SHARE` of
+  `--budget-tokens` (or its cost crosses `SHARE` of `--budget-usd`). Only a
+  crossing counts. An invocation that starts at or past the share, such as a
+  resume of a session that already got there, does not take its final turn for
+  that alone, so each resume does not open on one.
+- **headroom**: the counted tokens plus what the next turn is expected to count
+  reach the token limit, whatever the share. That is the last request's counted
+  input, plus the transcript added since it (counted in full, as fresh input),
+  plus the largest output a turn of this invocation produced. It is an
+  expectation, not a worst case: the whole `--max-tokens` cap is not reserved,
+  so a large cap does not end a run early. Before an invocation's first turn
+  there is no output to go on, so the rule fires on that turn only when the
+  next request's input alone would not fit (on a resume, the last request's
+  input is taken as recorded, cache reads in full). This rule is what leaves
+  room for the answer: a share alone cannot, since one turn of a long review
+  can count more than 15% of its budget.
 
 `SHARE` is a number above 0 and at most 1, default `0.85`; `off` turns the turn
 off, and the run stops at the budget as before. The library default is `None`,
-off. Anything else never starts (exit 2). It is per invocation and not saved.
+off. Anything else never starts (exit 2). It is per invocation and not saved,
+and an invocation takes at most one final turn.
 
 On the final turn:
 
 1. A `progress` event comes first, its `detail.budget_wrapup` holding `reason`
    (`share`, `headroom` or `usd`), `share`, `counted_tokens`, `used_tokens`,
-   `reserve` (what the next turn may count), and `tokens`, or `usd` and
-   `used_usd`, for the limits set.
+   `reserve` (what the next turn is expected to count), and `tokens`, or `usd`
+   and `used_usd`, for the limits set.
 2. The model is told, in a user message, that the budget is nearly spent, that
    tools are disabled, and to answer now with what it has found (with a
    schema, as JSON that matches it).
 3. The request keeps the run's tool set with `tool_choice` none, as the
-   turn-limit summary does, so the prompt cache still matches. With `--schema`
-   and `--structured-output`, it is a schema-constrained answer turn instead,
-   tools withheld. A tool call the model makes anyway is refused and not run.
+   turn-limit summary does, so the prompt cache still matches and signed
+   thinking stays bound to the tools it was made with. This holds with
+   `--structured-output` too: the final turn of a run that offers tools is not
+   schema-constrained, since withholding the tools mid-run would change the
+   prefix. Its answer is checked against the schema as any free answer is. A
+   tool call the model makes anyway is refused and not run.
 4. An answer the run accepts (the schema, `--check-command` and any read
    requirement) ends the run `done` with `stop_reason` `budget_wrapup`, its
    answer in `result.output` (with a schema) and the `output` event, exit 0.
-5. Anything else ends the run as a budget stop always has: `error`,
-   `stop_reason` `budget`, with any validated output it already held. A turn
-   that calls a tool, or whose answer would need a correction, ends this way,
-   since the run gets one final turn. A turn that fails (a provider failure
-   after its retries, a cut-off reply past `--max-cutoffs`) ends as that
-   failure does.
+5. Anything else ends the run `error` with `stop_reason` `budget`, with any
+   validated output it already held, even though the ceiling may not have been
+   reached: the invocation had its one final turn. A turn that calls a tool, or
+   whose answer would need a correction, ends this way. A turn that fails (a
+   provider failure after its retries, a cut-off reply past `--max-cutoffs`)
+   ends as that failure does.
 
-The final turn takes the place of a turn the run would have made anyway, below
-the budget, so it never counts more than running on would have. It can still
-cross the budget, and `done` wins on that turn as on any crossing turn. A run
-already at the budget makes no final turn. The turn-limit summary takes
-precedence: a run at `--max-turns` and near its budget in the same turn gets
-the summary. A resume past the share takes its final turn first.
+The final turn takes the place of a turn the run would have made anyway, with
+the same prefix, so its input counts what the next turn's would have; its
+output is bounded by `--max-tokens` as any turn's is. It can still cross the
+budget, and `done` wins on that turn as on any crossing turn. A run already at
+the budget makes no final turn. The turn-limit summary takes precedence: a run
+at `--max-turns` and near its budget in the same turn gets the summary.
 
 A caller tells an early finish from a full one by the stop reason:
 
@@ -863,7 +877,11 @@ version 4.** The flag, the stop reason, the event detail and the budget key are
 additive, and a changed default does not bump the version, as with
 `--max-cutoffs`. Behavior change: on the command line, a run with a budget that
 used to end `error`/`budget` with no answer may now end `done`/`budget_wrapup`
-with one. `--budget-wrapup off` restores the old outcome.
+with one, and a run whose final turn is not accepted ends `error`/`budget`
+below its ceiling. **A caller that maps status `done` to "complete" reads a
+run that stopped early as complete**: it has to check for `stop_reason`
+`budget_wrapup`, or pin `--budget-wrapup` explicitly. `--budget-wrapup off`
+restores the old outcome.
 
 ### Cache reads at a weight
 

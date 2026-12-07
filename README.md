@@ -518,9 +518,9 @@ actual counters and effective limits in `result.usage` and `result.budget`.
 No subsequent model call is made. A provider failure has a different stop reason
 (or null), not `budget`.
 
-Before that, a run near its budget gets one final answer turn: once it has
-counted 85% of the budget (`--budget-wrapup`), or the next turn would not fit in
-what is left, tools are disabled and the model is told to answer now. An
+Before that, a run near its budget gets one final answer turn: once the run
+crosses 85% of the budget (`--budget-wrapup`), or the next turn is not expected
+to fit in what is left, tools are disabled and the model is told to answer now. An
 accepted answer ends `done` with `stop_reason=budget_wrapup`, so a caller can
 tell it stopped early. `--budget-wrapup off` stops at the budget with no final
 turn. `--budget-cache-read-weight 0.1` counts each cache read token as a tenth

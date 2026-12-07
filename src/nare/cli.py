@@ -1065,8 +1065,9 @@ def add_run_flags(parser: argparse.ArgumentParser) -> None:
         metavar="SHARE|off",
         default=os.environ.get("NARE_BUDGET_WRAPUP") or BUDGET_WRAPUP_DEFAULT,
         help=(
-            "with --budget-tokens or --budget-usd: once the run has counted this "
-            "share of its budget, or the next turn would not fit in what is left, "
+            "with --budget-tokens or --budget-usd: once this invocation crosses "
+            "this share of its budget, or the next turn is not expected to fit in "
+            "what is left, "
             "the next turn is its last. Tools are disabled and the model is told "
             "to answer now; an accepted answer ends done with stop_reason "
             "budget_wrapup. 0 < SHARE <= 1, or off to stop at the budget with no "

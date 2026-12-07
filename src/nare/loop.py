@@ -497,21 +497,45 @@ class BudgetWrapup:
     next turn becomes the final answer turn, and what the turns so far say the
     next one will cost.
 
-    The final turn has to fit in what is left, so it is also taken when the
-    counted tokens plus that projection reach the token limit, whatever the
-    share. The projection is the last request's counted input, plus the
-    transcript added since it (fresh input, counted in full), plus the output
-    cap: about the most one more request can count.
+    Two rules, checked before each turn:
+
+    - share: the invocation's counted tokens (or cost) cross `share` of the
+      limit. Only a crossing counts: an invocation that starts at or past the
+      share, a resume of a session that already got there, does not take its
+      final turn for that alone, so every resume does not open on one.
+    - headroom: the counted tokens plus the next request's projected cost
+      reach the token limit, whatever the share. The projection is what a turn
+      is expected to count, not the most it could: the last request's counted
+      input, plus the transcript added since it (fresh input, counted in
+      full), plus the largest output a turn of this invocation produced. Before
+      the invocation's first turn there is no output to go on, so it counts
+      none, and the rule fires on that turn only when the next request's input
+      alone would not fit.
     """
 
     share: float
-    output_cap: int | None = None
+    # Whether the invocation started below the share of each limit.
+    below_tokens: bool = True
+    below_usd: bool = True
     # The counted input of this invocation's last model request, and the
     # largest output any of its turns produced. None before its first turn.
     last_input: int | None = None
     largest_output: int = 0
-    # Set once the final turn was taken: a run gets one.
+    # Set once the final turn was taken: an invocation gets one.
     taken: bool = False
+
+    @classmethod
+    def start(cls, share: float, s: Session) -> BudgetWrapup:
+        """The wrap-up for an invocation that starts at the session's usage."""
+        token_limit = s.budget.get("tokens")
+        usd_limit = s.budget.get("usd")
+        return cls(
+            share,
+            below_tokens=token_limit is None or counted_tokens(s) < share * token_limit,
+            below_usd=usd_limit is None
+            or s.usage.cost is None
+            or s.usage.cost < share * usd_limit,
+        )
 
     def observe(self, before: Usage, after: Usage, weight: float) -> None:
         """Learn from one step: the usage before it and after it."""
@@ -524,14 +548,13 @@ class BudgetWrapup:
         )
 
     def reserve(self, s: Session, image_input: bool) -> int:
-        """What the next request may count: its input, then its output."""
+        """What the next request is expected to count: input, then output."""
         last = self.last_input if self.last_input is not None else s.last_input_tokens
         added = max(
             0,
             context_chars(s.messages, image_input=image_input) - s.last_input_chars,
         )
-        cap = self.output_cap if self.output_cap is not None else self.largest_output
-        return last + math.ceil(added / 4) + cap
+        return last + math.ceil(added / 4) + self.largest_output
 
     def due(self, s: Session, image_input: bool) -> dict[str, Any] | None:
         """The wrap-up record when the next turn should be the final one."""
@@ -545,12 +568,13 @@ class BudgetWrapup:
         reserve = self.reserve(s, image_input)
         reason: str | None = None
         if token_limit is not None:
-            if counted >= self.share * token_limit:
+            if self.below_tokens and counted >= self.share * token_limit:
                 reason = "share"
             elif counted + reserve >= token_limit:
                 reason = "headroom"
         if (
             reason is None
+            and self.below_usd
             and usd_limit is not None
             and s.usage.cost is not None
             and s.usage.cost >= self.share * usd_limit
@@ -1656,14 +1680,13 @@ async def step(
     # constrained turn withholds tools, so a summary of a run that offers tools
     # is never constrained.
     #
-    # A budget's final answer turn is constrained when the run asks for a
-    # constrained answer, since it is the answer; otherwise it keeps the tools
-    # with tool_choice none, as a summary does, so the cached prefix holds.
-    forced = wrapup and schema is not None and structured_output is not None
-    keep_tools = (summary or (wrapup and not forced)) and bool(offered)
-    constrained = not keep_tools and (
-        forced or _constrained(s, schema, structured_output, offered)
-    )
+    # A budget's final answer turn keeps them the same way, even in a run that
+    # asks for constrained answers: withholding them mid-run would change the
+    # prefix, so the turn would miss the prompt cache and count its whole input
+    # afresh, and signed thinking made with the tools would go stale. Its
+    # answer is checked against the schema as any free answer is.
+    keep_tools = (summary or wrapup) and bool(offered)
+    constrained = not keep_tools and _constrained(s, schema, structured_output, offered)
     if constrained:
         s.events.append(
             Event(
@@ -2389,16 +2412,8 @@ async def _run(
     capacity = fresh_queue(capacity)
     summary_tier = SummaryTier() if compaction == "summary" else None
     # Per invocation, as the limits above.
-    cap = getattr(transport, "max_tokens", None)
     wrapup_limit = (
-        BudgetWrapup(
-            budget_wrapup,
-            output_cap=(
-                cap
-                if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0
-                else None
-            ),
-        )
+        BudgetWrapup.start(budget_wrapup, session)
         if budget_wrapup is not None
         else None
     )
@@ -2423,8 +2438,9 @@ async def _run(
             remaining = max_turns - (session.turns - budget_from)
             summary = remaining <= 0
             # Near the budget, this turn is the final one: it takes the place
-            # of a turn the run would have made anyway, so it never spends
-            # more than running on would have. The turn-limit summary wins.
+            # of a turn the run would have made anyway, with the same prefix, so
+            # its input counts what that turn's would have. The turn-limit
+            # summary wins.
             wrapup = (
                 wrapup_limit.due(session, policy.image_input)
                 if wrapup_limit is not None and not summary

@@ -36,7 +36,15 @@ from nare.loop import (
     configure_budgets,
     run,
 )
-from nare.session import Session, Usage, counted_tokens, loads, new_session
+from nare.session import (
+    Session,
+    Usage,
+    counted_tokens,
+    dumps,
+    loads,
+    new_session,
+    reopen,
+)
 from nare.tools import Policy
 from nare.transport import Reply, ToolCall
 
@@ -50,9 +58,14 @@ FINDINGS = '{"findings": ["off by one in the loop"]}'
 
 
 class CappedProvider(FakeProvider):
-    """A fake with an output cap, as a transport given --max-tokens has."""
+    """A fake with a large output cap, as a transport given --max-tokens has."""
 
-    max_tokens = 1000
+    max_tokens = 64000
+
+
+def turn(path: Path, call_id: str, inputs: int, outputs: int = 1000) -> Reply:
+    """A read call that counted `inputs` in and `outputs` out."""
+    return replace(read_reply(path, call_id), usage=Usage(input=inputs, output=outputs))
 
 
 def read_reply(path: Path, call_id: str = "call_1") -> Reply:
@@ -137,11 +150,17 @@ async def test_a_schema_run_returns_its_findings_on_the_final_turn(
     assert session.output == {"findings": ["off by one in the loop"]}
 
 
-async def test_a_constrained_run_gets_a_constrained_final_turn(
+async def test_a_constrained_run_keeps_its_tools_on_the_final_turn(
     tmp_path: Path,
 ) -> None:
+    """Withholding the tools mid-run would change the prefix: a prompt cache
+    miss, and signed thinking made with the tools gone stale. The final turn
+    keeps them with tool_choice none, and its answer is checked as JSON."""
     path = source(tmp_path)
-    fake = StructuredProvider([read_reply(path), text_reply(FINDINGS)])
+    thinking = {"type": "thinking", "thinking": "look first", "signature": "sig"}
+    first = read_reply(path)
+    first = replace(first, content=[thinking, *first.content])
+    fake = StructuredProvider([first, text_reply(FINDINGS)])
     session = new_session("review")
 
     events = await drive(
@@ -154,12 +173,16 @@ async def test_a_constrained_run_gets_a_constrained_final_turn(
         budget_wrapup=0.03,
     )
 
-    # The answer turn is schema-constrained, so its tools are withheld.
-    assert fake.constraints[1] == SCHEMA
-    assert fake.calls[1][1] == []
+    # Same tools on the wire, not constrained, no tool may be called.
+    assert fake.constraints == [None, None]
+    assert fake.calls[1][1] == fake.calls[0][1] != []
+    assert fake.choices == [None, "none"]
+    # The signed thinking goes back with the tools it was made with.
+    sent = [b for m in fake.calls[1][0] for b in m.content]
+    assert thinking in sent
+    assert not any("structured_output" in e.detail for e in events)
     assert (session.status, session.stop_reason) == ("done", "budget_wrapup")
     assert session.output == {"findings": ["off by one in the loop"]}
-    assert any("structured_output" in e.detail for e in events)
 
 
 async def test_a_streamed_run_takes_the_final_turn_too(tmp_path: Path) -> None:
@@ -180,42 +203,161 @@ async def test_a_streamed_run_takes_the_final_turn_too(tmp_path: Path) -> None:
     assert (session.status, session.stop_reason) == ("done", "budget_wrapup")
 
 
-async def test_the_final_turn_leaves_room_for_the_output_cap(tmp_path: Path) -> None:
+async def test_the_final_turn_leaves_room_for_the_next_turn(tmp_path: Path) -> None:
     """A share alone cannot leave room for an answer, since one turn can count
-    more than what is left: the next turn's projected cost decides too."""
+    more than what is left: the next turn's expected cost decides too."""
     path = source(tmp_path)
-    fake = CappedProvider([read_reply(path), text_reply("answered")])
+    fake = FakeProvider(
+        [turn(path, "a", 40_000), turn(path, "b", 50_000), text_reply("answered")]
+    )
     session = new_session("review")
 
-    # 15 of 1020 is far below the share, but 15 counted, plus the next
-    # request's input, plus a 1000 token answer, would not fit.
+    # After two turns, 92k of 100k is below the share of 0.99, but the next
+    # turn's input (50k and growing) would not fit.
     events = await drive(
-        session, fake, tmp_path, budget_tokens=1020, budget_wrapup=0.99
+        session,
+        fake,
+        tmp_path,
+        budget_tokens=100_000,
+        budget_wrapup=0.99,
+        context_window=1_000_000,
     )
 
     (record,) = wrapups(events)
     assert record["reason"] == "headroom"
-    assert record["reserve"] >= 10 + 1000
-    assert fake.choices == [None, "none"]
+    assert record["counted_tokens"] == 92_000
+    assert record["reserve"] >= 50_000 + 1_000
+    assert fake.choices == [None, None, "none"]
     assert (session.status, session.stop_reason) == ("done", "budget_wrapup")
 
 
-async def test_without_an_output_cap_the_largest_output_is_reserved(
+async def test_the_first_turn_is_not_the_final_turn_for_a_large_output_cap(
     tmp_path: Path,
 ) -> None:
+    """The projection is what a turn is expected to count, not the most it
+    could: a 64k output cap does not make a 60k budget's first turn its last."""
+    fake = CappedProvider([text_reply("answered")])
+    session = new_session("review the change")
+
+    events = await drive(
+        session, fake, tmp_path, budget_tokens=60_000, budget_wrapup=0.85
+    )
+
+    assert wrapups(events) == []
+    assert fake.choices == [None]
+    assert (session.status, session.stop_reason) == ("done", "end_turn")
+
+
+async def test_a_large_output_cap_does_not_end_a_run_early(tmp_path: Path) -> None:
+    """Turns of 31k, 46k, 56k and 61k on a 300k budget: with the whole 64k cap
+    reserved, the final turn came at 65%. Reserving the outputs seen, the run
+    reaches its own answer."""
     path = source(tmp_path)
-    fake = FakeProvider(
-        [read_reply(path), read_reply(path, "call_2"), text_reply("done")]
+    fake = CappedProvider(
+        [
+            turn(path, "a", 30_000),
+            turn(path, "b", 45_000),
+            turn(path, "c", 55_000),
+            turn(path, "d", 60_000),
+            replace(text_reply("answer"), usage=Usage(input=62_000, output=2_000)),
+        ]
     )
     session = new_session("review")
 
     events = await drive(
-        session, fake, tmp_path, budget_tokens=1020, budget_wrapup=0.99
+        session,
+        fake,
+        tmp_path,
+        budget_tokens=300_000,
+        budget_wrapup=0.85,
+        context_window=1_000_000,
     )
 
     assert wrapups(events) == []
-    assert fake.choices == [None, None, None]
-    assert session.stop_reason == "end_turn"
+    assert fake.choices == [None] * 5
+    assert (session.status, session.stop_reason) == ("done", "end_turn")
+    assert session.usage.total_tokens == 258_000
+
+
+async def test_a_resume_past_the_share_does_not_open_on_a_final_turn(
+    tmp_path: Path,
+) -> None:
+    """Only a crossing in the invocation takes the final turn for the share,
+    so a resume of a session already past it runs with its tools."""
+    path = source(tmp_path)
+    session = new_session("review")
+    await drive(
+        session,
+        FakeProvider([turn(path, "a", 860, 5), text_reply("partial")]),
+        tmp_path,
+        budget_tokens=1000,
+        budget_wrapup=0.85,
+    )
+    assert (session.status, session.stop_reason) == ("done", "budget_wrapup")
+
+    resumed = loads(dumps(session))
+    reopen(resumed, "now read code.py and tell me more")
+    fake = FakeProvider([text_reply("more")])
+    events = await drive(
+        resumed, fake, tmp_path, budget_tokens=1000, budget_wrapup=0.85
+    )
+
+    assert wrapups(events) == []
+    assert fake.choices == [None]
+    assert (resumed.status, resumed.stop_reason) == ("done", "end_turn")
+
+
+async def test_a_resume_whose_next_turn_cannot_fit_takes_the_final_turn(
+    tmp_path: Path,
+) -> None:
+    """Past the share, a resume still takes the final turn when the next
+    request's input alone would not fit in what is left."""
+    path = source(tmp_path)
+    session = new_session("review")
+    await drive(
+        session,
+        FakeProvider([turn(path, "a", 860, 5), text_reply("partial")]),
+        tmp_path,
+        budget_tokens=1000,
+        budget_wrapup=0.85,
+    )
+    resumed = loads(dumps(session))
+    resumed.last_input_tokens = 200
+    reopen(resumed, "and the rest?")
+    fake = FakeProvider([text_reply("the rest")])
+
+    events = await drive(
+        resumed, fake, tmp_path, budget_tokens=1000, budget_wrapup=0.85
+    )
+
+    (record,) = wrapups(events)
+    assert record["reason"] == "headroom"
+    assert fake.choices == ["none"]
+    assert resumed.stop_reason == "budget_wrapup"
+
+
+async def test_a_resume_that_crosses_the_share_takes_the_final_turn(
+    tmp_path: Path,
+) -> None:
+    path = source(tmp_path)
+    session = new_session("review")
+    await drive(
+        session,
+        FakeProvider([text_reply("first round")]),
+        tmp_path,
+        budget_tokens=1000,
+    )
+    resumed = loads(dumps(session))
+    reopen(resumed, "look closer")
+    fake = FakeProvider([turn(path, "a", 850, 5), text_reply("closer")])
+
+    events = await drive(
+        resumed, fake, tmp_path, budget_tokens=1000, budget_wrapup=0.85
+    )
+
+    assert [r["reason"] for r in wrapups(events)] == ["share"]
+    assert fake.choices == [None, "none"]
+    assert resumed.stop_reason == "budget_wrapup"
 
 
 async def test_a_tool_call_on_the_final_turn_is_refused_and_ends_at_the_budget(
