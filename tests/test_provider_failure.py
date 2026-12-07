@@ -276,7 +276,7 @@ def test_a_refusal_reports_its_status(
 @pytest.mark.usefixtures("no_wait")
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("provider", ["openai", "anthropic"])
-@pytest.mark.parametrize("status", [502, 503, 504])
+@pytest.mark.parametrize("status", [502, 503, 504, 524])
 def test_a_gateway_failure_after_retries(
     route: tuple[str, dict[str, Any]],
     monkeypatch: pytest.MonkeyPatch,

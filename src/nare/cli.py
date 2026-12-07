@@ -875,7 +875,7 @@ def add_run_flags(parser: argparse.ArgumentParser) -> None:
         metavar="N",
         default=os.environ.get("NARE_REQUEST_RETRIES", RETRIES_DEFAULT),
         help="resend a model request up to N times after a transient failure "
-        "(timeout, dropped connection, HTTP 429/502/503/504/529); 0 never "
+        "(timeout, dropped connection, HTTP 429/502/503/504/524/529); 0 never "
         f"resends (default {RETRIES_DEFAULT}; env: NARE_REQUEST_RETRIES)",
     )
     parser.add_argument(
