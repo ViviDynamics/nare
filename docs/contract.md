@@ -181,6 +181,8 @@ changing what an existing flag does, as version 4 did for `--allowed-tools`
 | `--budget-tokens` | yes | | Cumulative session token budget ([Budgets and partial results](#budgets-and-partial-results)) |
 | `--budget-usd` | yes | | Cumulative session dollar budget |
 | `--max-budget-usd` | yes | | Claude Code's `--budget-usd` |
+| `--budget-wrapup` | yes | | Share of a budget at which the next turn is the final answer turn, tools disabled, or `off` (default `0.85`) ([Final answer turn before the budget](#final-answer-turn-before-the-budget)) |
+| `--budget-cache-read-weight` | yes | | The weight a cache read token counts at against `--budget-tokens`, 0 to 1 (default 1) ([Cache reads at a weight](#cache-reads-at-a-weight)) |
 | `--effort` | yes | `low`, `medium`, `high`, `xhigh`, `max` | Reasoning effort ([Reasoning effort](#reasoning-effort)) |
 | `--thinking-budget` | yes | | A fixed thinking budget, anthropic and bedrock only, for older models |
 | `--system` | yes | | Replace the default system prompt ([System prompt input](#system-prompt-input)) |
@@ -632,6 +634,7 @@ has a kind, which says what a caller can do about it:
 | stop_reason | Kind | Status | Meaning |
 | --- | --- | --- | --- |
 | `end_turn`, `stop_sequence`, `tool_use` | `finished` | `done`, `blocked` | Provider completed the turn. The loop decides `done` or `blocked` from whether the turn called tools, not from this value |
+| `budget_wrapup` | `limit` | `done` | The model answered on the final answer turn a near-spent token or USD budget allows (`--budget-wrapup`), and the answer was accepted. The task may be unfinished: a larger budget may find more ([Final answer turn before the budget](#final-answer-turn-before-the-budget)) |
 | `max_tokens` | `limit` | `error` | Provider cut the response off at the output cap (`--max-tokens`), or at the context window, and the cut-off budget (`--max-cutoffs`) is spent |
 | `repetition` | `limit` | `error` | The reply repeated one span until it was cut off, and the cut-off budget (`--max-cutoffs`) is spent |
 | `max_turns` | `limit` | `error` | Invocation's turn count limit reached (`--max-turns`) |
@@ -711,7 +714,8 @@ contract version.
 `total`, `cost` (dollars or null), and `estimated` (true when any cost was
 calculated from prices rather than reported by the backend). **`usage.total` is
 the token count to use**: the sum of the four token fields, equal to
-`budget.used_tokens` on every result, and what `--budget-tokens` counts. Adding
+`budget.used_tokens` on every result, and what `--budget-tokens` counts unless
+`--budget-cache-read-weight` is set ([Cache reads at a weight](#cache-reads-at-a-weight)). Adding
 `input` and `output` alone undercounts any run that used the prompt cache. Each
 `cost` event's `detail` has the same fields for its one model request, `total`
 included; the session file keeps the four counters without `total`. A summary
@@ -784,6 +788,107 @@ The outcome stays `error`/`max_turns` and includes a `continue` hint. The summar
 counts in `turns` and usage; it does not grant another tool turn.
 A completed/blocked crossing result is successful; reopening it with resume
 still applies the cumulative pre-call guard.
+
+### Final answer turn before the budget
+
+    nare run --yes --jsonl --budget-tokens 300000 --budget-wrapup 0.85 \
+      --schema findings.schema.json --session review.json "review the patch"
+
+A run stopped at its budget ends with whatever validated output it already
+holds, which for a review that never got to answer is nothing. So on the
+command line, a run with `--budget-tokens` or `--budget-usd` gets one final
+answer turn before the budget stops it. `--budget-wrapup SHARE`
+(`NARE_BUDGET_WRAPUP`, `budget_wrapup=` in the library) says when: before a
+turn, once the tokens the budget has counted reach `SHARE` of `--budget-tokens`
+(or the cost reaches `SHARE` of `--budget-usd`), or once the counted tokens plus
+what the next turn may count reach the token limit, whatever the share. What
+the next turn may count is the last request's counted input, plus the
+transcript added since it (counted in full, as fresh input), plus the output
+cap (`--max-tokens`, else the largest output a turn of this invocation
+produced). That second rule is what leaves room for the answer: a share alone
+cannot, since one turn of a long review can count more than 15% of its budget.
+
+`SHARE` is a number above 0 and at most 1, default `0.85`; `off` turns the turn
+off, and the run stops at the budget as before. The library default is `None`,
+off. Anything else never starts (exit 2). It is per invocation and not saved.
+
+On the final turn:
+
+1. A `progress` event comes first, its `detail.budget_wrapup` holding `reason`
+   (`share`, `headroom` or `usd`), `share`, `counted_tokens`, `used_tokens`,
+   `reserve` (what the next turn may count), and `tokens`, or `usd` and
+   `used_usd`, for the limits set.
+2. The model is told, in a user message, that the budget is nearly spent, that
+   tools are disabled, and to answer now with what it has found (with a
+   schema, as JSON that matches it).
+3. The request keeps the run's tool set with `tool_choice` none, as the
+   turn-limit summary does, so the prompt cache still matches. With `--schema`
+   and `--structured-output`, it is a schema-constrained answer turn instead,
+   tools withheld. A tool call the model makes anyway is refused and not run.
+4. An answer the run accepts (the schema, `--check-command` and any read
+   requirement) ends the run `done` with `stop_reason` `budget_wrapup`, its
+   answer in `result.output` (with a schema) and the `output` event, exit 0.
+5. Anything else ends the run as a budget stop always has: `error`,
+   `stop_reason` `budget`, with any validated output it already held. A turn
+   that calls a tool, or whose answer would need a correction, ends this way,
+   since the run gets one final turn. A turn that fails (a provider failure
+   after its retries, a cut-off reply past `--max-cutoffs`) ends as that
+   failure does.
+
+The final turn takes the place of a turn the run would have made anyway, below
+the budget, so it never counts more than running on would have. It can still
+cross the budget, and `done` wins on that turn as on any crossing turn. A run
+already at the budget makes no final turn. The turn-limit summary takes
+precedence: a run at `--max-turns` and near its budget in the same turn gets
+the summary. A resume past the share takes its final turn first.
+
+A caller tells an early finish from a full one by the stop reason:
+
+```python
+result = json.loads(events[-1])
+if result["status"] == "done" and result["stop_reason"] == "budget_wrapup":
+    findings = result["output"]  # accepted, but the run stopped early
+elif result["status"] == "error" and result["stop_reason"] == "budget":
+    findings = result["output"]  # may be None, as before
+```
+
+`budget_wrapup` is a `limit` kind that comes with status `done`, so a caller
+that treats an unknown stop reason by its status reads the answer as accepted.
+With the turn on, the result's `budget` carries `wrapup`, the share, when a
+token or USD limit is set. `nare contract` advertises the flag under
+`budget_wrapup`.
+
+**Decision: the command-line default is `0.85`, and the contract stays at
+version 4.** The flag, the stop reason, the event detail and the budget key are
+additive, and a changed default does not bump the version, as with
+`--max-cutoffs`. Behavior change: on the command line, a run with a budget that
+used to end `error`/`budget` with no answer may now end `done`/`budget_wrapup`
+with one. `--budget-wrapup off` restores the old outcome.
+
+### Cache reads at a weight
+
+    nare run --yes --jsonl --budget-tokens 300000 --budget-cache-read-weight 0.1 ...
+
+A long run re-sends the transcript it has built on every turn, and most of that
+comes back from the prompt cache. A cache read costs a fraction of fresh input,
+but `--budget-tokens` counts it in full, so the budget mostly measures
+re-reading the same prefix: on a review panel, about three quarters of the
+counted tokens were cache reads. `--budget-cache-read-weight WEIGHT`
+(`NARE_BUDGET_CACHE_READ_WEIGHT`, `cache_read_weight=` in the library) counts
+each cache read token as `WEIGHT` of a token against the token budget:
+
+    counted = input + output + cache_write + ceil(cache_read * WEIGHT)
+
+`WEIGHT` is a number from 0 to 1. The default, 1 (unset), counts every token in
+full, as nare always has; anything outside the range never starts (exit 2). The
+weight changes only what the budget counts. `usage` is reported unweighted, and
+`usage.total` and `budget.used_tokens` stay the raw sum. With a weight set, the
+result's `budget` also carries `cache_read_weight` and `counted_tokens`, what
+the budget counted, and a budget `error` names both numbers. The final answer
+turn above counts the same way. A weight is saved with the budget, so a resume
+counts as the run did; a resume that passes another weight replaces it. It does
+not change `--budget-usd`, which counts cost, where a cache read already has its
+own price. `nare contract` advertises the flag under `budget_cache_read_weight`.
 
 `--max-tool-calls N` (`max_tool_calls` in the library) caps the tool calls one
 invocation runs, as `--max-turns` caps its turns: one turn can hold many calls,
@@ -1577,15 +1682,18 @@ asyncio.run(main())
 | `max_turns` | 50 | 50 (`--max-turns`) | Turns in this invocation |
 | `max_corrections` | 1 | 1 (`--max-corrections`) | Corrections of a failing answer or an unmet read requirement, per run. A free correction does not count |
 | `max_cutoffs` | `None`: no correction, the run ends at the first cut-off reply | 2 (`--max-cutoffs`) | Corrections of replies cut off at the output cap or by repetition, per invocation |
+| `budget_wrapup` | `None`: no final answer turn, the run stops at its budget | `0.85` (`--budget-wrapup`, `NARE_BUDGET_WRAPUP`) | The share of a token or USD budget at which the next turn is the final answer turn ([Final answer turn before the budget](#final-answer-turn-before-the-budget)) |
+| `cache_read_weight` | `None`: a cache read counts in full | 1 (`--budget-cache-read-weight`, `NARE_BUDGET_CACHE_READ_WEIGHT`) | The weight a cache read token counts at against `budget_tokens` ([Cache reads at a weight](#cache-reads-at-a-weight)) |
 | `require_reads`, `require_read` and `require_cited_reads` | 0, `()` and `()` | 0 and none (`--require-reads`, `--require-read`, `--require-cited-reads`) | Hold the final answer until N distinct files, each named path, or each path the answer cites, has been read |
 | `cited_read_map` | `None` | none (`--cited-read-map`) | Which `--root`-relative path, or paths, satisfies each cited value; an unmapped value is compared as cited |
 | `compaction` | `"elide"` | `elide` (`--compaction`, `NARE_COMPACTION`) | What happens first when the context estimate reaches the trigger, 80% of the window by default ([Compaction modes](#compaction-modes)) |
 | `compaction_trigger` | `0.8` | `0.8` (`--compaction-trigger`, `NARE_COMPACTION_TRIGGER`) | The share of the window where compaction starts ([Compaction modes](#compaction-modes)) |
 | `compaction_target` | `0.6` | `0.6` (`--compaction-target`, `NARE_COMPACTION_TARGET`) | The share that elision stops at, below the trigger ([Compaction modes](#compaction-modes)) |
 
-`max_cutoffs` is the one default that differs in effect. A library call that
-passes nothing ends at the first cut-off reply, as nare did before the option
-existed. Pass `max_cutoffs=2` to match the command line. The read requirements
+`max_cutoffs` and `budget_wrapup` are the defaults that differ in effect. A
+library call that passes nothing ends at the first cut-off reply, as nare did
+before the option existed, and stops at its budget with no final answer turn.
+Pass `max_cutoffs=2` and `budget_wrapup=0.85` to match the command line. The read requirements
 need the `read` tool in the policy, and a path is relative to the policy's
 `root`, or absolute inside one of its `extra_roots`.
 

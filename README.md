@@ -399,7 +399,8 @@ turn, within the same correction allowance.
 
 Python callers can run the same loop in-process, with `nare.run` and
 `nare.step`, typed answers through `schema=` and `check=`, and caller tools.
-Its budget arguments default to the command line's except `max_cutoffs`, the
+Its budget arguments default to the command line's except `max_cutoffs` and
+`budget_wrapup`, the
 command line reads its defaults from `NARE_*` variables, and the library adds no
 default system prompt. With no `policy`, `nare.run` offers only `read`, `list`,
 `search` and `ask`, whether or not it gets an `approve` callable. Pass a policy
@@ -517,6 +518,16 @@ actual counters and effective limits in `result.usage` and `result.budget`.
 No subsequent model call is made. A provider failure has a different stop reason
 (or null), not `budget`.
 
+Before that, a run near its budget gets one final answer turn: once it has
+counted 85% of the budget (`--budget-wrapup`), or the next turn would not fit in
+what is left, tools are disabled and the model is told to answer now. An
+accepted answer ends `done` with `stop_reason=budget_wrapup`, so a caller can
+tell it stopped early. `--budget-wrapup off` stops at the budget with no final
+turn. `--budget-cache-read-weight 0.1` counts each cache read token as a tenth
+of a token against `--budget-tokens`, since a long run's budget is mostly
+re-read cached prefix; usage is still reported unweighted. See
+[Final answer turn before the budget](docs/contract.md#final-answer-turn-before-the-budget).
+
 The session saves cumulative usage and effective limits. On resume, explicit
 flags override environment settings, which override saved limits. Omitted
 limits retain the saved ceiling; they do not reset spending. An exhausted
@@ -538,6 +549,8 @@ and [offline CLI evidence](docs/evidence/41/README.md).
 | --- | --- | --- |
 | `--budget-tokens N` | `NARE_BUDGET_TOKENS` | Positive integer cumulative token limit |
 | `--budget-usd X` | `NARE_BUDGET_USD` | Finite positive cumulative dollar limit |
+| `--budget-wrapup SHARE` | `NARE_BUDGET_WRAPUP` | Share of a budget at which the next turn is the final answer turn, tools disabled: `0 < SHARE <= 1`, default `0.85`, or `off` |
+| `--budget-cache-read-weight W` | `NARE_BUDGET_CACHE_READ_WEIGHT` | Weight a cache read token counts at against `--budget-tokens`, `0` to `1`, default `1`; saved with the budget |
 | `--context-window N` | `NARE_CONTEXT_WINDOW` | Positive integer context window; otherwise backend, otherwise 32000 |
 | `--compaction MODE` | `NARE_COMPACTION` | `nare run` only: `elide` (default) or `summary`, what happens first at the compaction point (below). `nare tui` has no such flag and ignores the variable: it always elides |
 | `--compaction-trigger SHARE` | `NARE_COMPACTION_TRIGGER` | `nare run` only: the share of the window where compaction starts, default `0.8`. Must satisfy `0 < target < trigger <= 1` |

@@ -30,13 +30,26 @@ class ScriptedTransport:
         value = self.script.get("window")
         return int(value) if value is not None else None
 
-    async def turn(self, messages: list[Message], tools: list[dict[str, Any]]) -> Reply:
+    async def turn(
+        self,
+        messages: list[Message],
+        tools: list[dict[str, Any]],
+        *,
+        tool_choice: str | None = None,
+    ) -> Reply:
         input_chars = len(json.dumps([asdict(m) for m in messages]))
         self.calls.append(
             {
                 "max_tokens": self.max_tokens,
                 "messages": len(messages),
                 "input_chars": input_chars,
+                "tools": len(tools),
+                "tool_choice": tool_choice,
+                "last_user_text": [
+                    b.get("text")
+                    for b in messages[-1].content
+                    if b.get("type") == "text"
+                ],
             }
         )
         self.path.with_suffix(".calls.json").write_text(json.dumps(self.calls))

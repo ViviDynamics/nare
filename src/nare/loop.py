@@ -63,6 +63,8 @@ from nare.session import (
     Session,
     Usage,
     append_user_text,
+    budget_cache_read_weight,
+    counted_tokens,
     drop_signed_thinking,
 )
 from nare.tool_outcomes import ToolOutcome
@@ -102,6 +104,23 @@ WRAP_UP = "{} turns left: wrap up and summarise."
 TURN_LIMIT = (
     "Turn limit reached. Tools are disabled. Summarise what was done, "
     "what remains, and any processes left running."
+)
+
+# A run near its token or USD budget gets one final turn with tools disabled,
+# told to answer now, instead of being cut off with nothing: a review that has
+# read most of a change has findings worth keeping. The library default is
+# none, what an embedder that never asked for it has always got; the CLI
+# default is BUDGET_WRAPUP_DEFAULT, a share of the budget.
+BUDGET_WRAPUP_DEFAULT = 0.85
+BUDGET_WRAPUP = (
+    "The token budget for this run is nearly spent. Tools are disabled. Stop "
+    "investigating and give your final answer now, with what you have found so "
+    "far, and say what you did not get to."
+)
+BUDGET_WRAPUP_SCHEMA = (
+    "The token budget for this run is nearly spent. Tools are disabled. Stop "
+    "investigating and return your final answer now, as JSON that matches the "
+    "required schema, with what you have found so far."
 )
 
 # The constrained-answer modes a transport can be asked for. One today: the
@@ -325,6 +344,7 @@ def budget_record(
     max_corrections: int | None = None,
     max_cutoffs: int | None = None,
     cutoffs_from: int | None = None,
+    budget_wrapup: float | None = None,
 ) -> dict[str, Any]:
     """The limits a run had and what it used. The tool call cap and its count
     are per invocation, so only a caller that knows where the invocation
@@ -333,6 +353,12 @@ def budget_record(
     included, where the cap counts the corrections it allowed.
     """
     record = {**s.budget, "used_tokens": s.usage.total_tokens, "used_usd": s.usage.cost}
+    # With cache reads weighted, what the token budget counted differs from
+    # the raw total, so both are reported. Without, the record is unchanged.
+    if "cache_read_weight" in s.budget:
+        record["counted_tokens"] = counted_tokens(s)
+    if budget_wrapup is not None and ("tokens" in s.budget or "usd" in s.budget):
+        record["wrapup"] = budget_wrapup
     if max_tool_calls is not None:
         record["tool_calls"] = max_tool_calls
     if tool_calls_from is not None:
@@ -371,29 +397,66 @@ def check_max_tool_calls(value: int | None) -> None:
         raise ValueError("max_tool_calls must be a positive integer")
 
 
+def check_cache_read_weight(
+    value: float | None, name: str = "cache_read_weight"
+) -> None:
+    """A cache read weight is a number from 0 to 1, or None for unset."""
+    if value is None:
+        return
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not (math.isfinite(value) and 0 <= value <= 1)
+    ):
+        raise ValueError(f"{name} must be a number from 0 to 1")
+
+
 def configure_budgets(
     s: Session,
     tokens: int | None = None,
     usd: float | None = None,
+    cache_read_weight: float | None = None,
 ) -> None:
-    """Resolve overrides over saved ceilings without resetting usage."""
+    """Resolve overrides over saved ceilings without resetting usage.
+
+    A cache read weight is saved with the limits whose meaning it changes, so a
+    resume counts as the run did. Absent, a cache read counts in full.
+    """
     tokens = tokens if tokens is not None else s.budget.get("tokens")
     usd = usd if usd is not None else s.budget.get("usd")
+    weight = (
+        cache_read_weight
+        if cache_read_weight is not None
+        else s.budget.get("cache_read_weight")
+    )
     if tokens is not None:
         if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens <= 0:
             raise ValueError("budget_tokens must be a positive integer")
         s.budget["tokens"] = tokens
     if usd is not None:
         s.budget["usd"] = finite_number(usd, "budget_usd")
+    if weight is not None:
+        check_cache_read_weight(weight)
+        s.budget["cache_read_weight"] = float(weight)
+
+
+def _counted_text(s: Session) -> str:
+    weight = budget_cache_read_weight(s)
+    if weight == 1:
+        return f"used {s.usage.total_tokens}"
+    return (
+        f"counted {counted_tokens(s)} with cache reads at {weight:g} "
+        f"(used {s.usage.total_tokens})"
+    )
 
 
 def check_budget(s: Session) -> bool:
     token_limit = s.budget.get("tokens")
     usd_limit = s.budget.get("usd")
     reasons: list[str] = []
-    if token_limit is not None and s.usage.total_tokens >= token_limit:
+    if token_limit is not None and counted_tokens(s) >= token_limit:
         reasons.append(
-            f"token budget exhausted: used {s.usage.total_tokens}, limit {token_limit}"
+            f"token budget exhausted: {_counted_text(s)}, limit {token_limit}"
         )
     if usd_limit is not None:
         if s.usage.cost is None:
@@ -414,6 +477,108 @@ def check_budget(s: Session) -> bool:
         Event("error", s.error, {"budget": budget_record(s), "usage": s.usage.wire()})
     )
     return True
+
+
+def check_budget_wrapup(value: float | None, name: str = "budget_wrapup") -> None:
+    """A wrap-up share is a number above 0 and at most 1, or None for off."""
+    if value is None:
+        return
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not (math.isfinite(value) and 0 < value <= 1)
+    ):
+        raise ValueError(f"{name} must be a number above 0 and at most 1, or off")
+
+
+@dataclass
+class BudgetWrapup:
+    """--budget-wrapup for one invocation: the share of a budget at which the
+    next turn becomes the final answer turn, and what the turns so far say the
+    next one will cost.
+
+    The final turn has to fit in what is left, so it is also taken when the
+    counted tokens plus that projection reach the token limit, whatever the
+    share. The projection is the last request's counted input, plus the
+    transcript added since it (fresh input, counted in full), plus the output
+    cap: about the most one more request can count.
+    """
+
+    share: float
+    output_cap: int | None = None
+    # The counted input of this invocation's last model request, and the
+    # largest output any of its turns produced. None before its first turn.
+    last_input: int | None = None
+    largest_output: int = 0
+    # Set once the final turn was taken: a run gets one.
+    taken: bool = False
+
+    def observe(self, before: Usage, after: Usage, weight: float) -> None:
+        """Learn from one step: the usage before it and after it."""
+        output = after.output - before.output
+        if after == before or output < 0:
+            return
+        self.largest_output = max(self.largest_output, output)
+        self.last_input = max(
+            0, after.counted(weight) - before.counted(weight) - output
+        )
+
+    def reserve(self, s: Session, image_input: bool) -> int:
+        """What the next request may count: its input, then its output."""
+        last = self.last_input if self.last_input is not None else s.last_input_tokens
+        added = max(
+            0,
+            context_chars(s.messages, image_input=image_input) - s.last_input_chars,
+        )
+        cap = self.output_cap if self.output_cap is not None else self.largest_output
+        return last + math.ceil(added / 4) + cap
+
+    def due(self, s: Session, image_input: bool) -> dict[str, Any] | None:
+        """The wrap-up record when the next turn should be the final one."""
+        if self.taken:
+            return None
+        token_limit = s.budget.get("tokens")
+        usd_limit = s.budget.get("usd")
+        if token_limit is None and usd_limit is None:
+            return None
+        counted = counted_tokens(s)
+        reserve = self.reserve(s, image_input)
+        reason: str | None = None
+        if token_limit is not None:
+            if counted >= self.share * token_limit:
+                reason = "share"
+            elif counted + reserve >= token_limit:
+                reason = "headroom"
+        if (
+            reason is None
+            and usd_limit is not None
+            and s.usage.cost is not None
+            and s.usage.cost >= self.share * usd_limit
+        ):
+            reason = "usd"
+        if reason is None:
+            return None
+        record: dict[str, Any] = {
+            "reason": reason,
+            "share": self.share,
+            "counted_tokens": counted,
+            "used_tokens": s.usage.total_tokens,
+            "reserve": reserve,
+        }
+        if token_limit is not None:
+            record["tokens"] = token_limit
+        if usd_limit is not None:
+            record["usd"] = usd_limit
+            record["used_usd"] = s.usage.cost
+        return record
+
+
+def _wrapup_text(record: dict[str, Any]) -> str:
+    if record["reason"] == "usd":
+        spent = f"${record['used_usd']} of ${record['usd']}"
+    else:
+        spent = f"{record['counted_tokens']} of {record['tokens']} tokens counted"
+    return f"budget nearly spent ({spent}): final answer turn, tools disabled"
 
 
 # A turn the vendor cut off, or that the model refused, is not a finished one.
@@ -490,6 +655,10 @@ ASK_NOT_ALONE = (
 )
 SUMMARY_REFUSED = (
     "Tools are disabled for the turn-limit summary: this call was not run."
+)
+WRAPUP_REFUSED = (
+    "Tools are disabled for the final answer turn, since the budget is nearly "
+    "spent: this call was not run."
 )
 QUESTION_NUDGE = (
     "Your reply asks a question, but a text reply ends the session as finished, "
@@ -1398,6 +1567,7 @@ async def step(
     check: Check | None = None,
     tools: Sequence[Tool] = (),
     summary: bool = False,
+    wrapup: bool = False,
     question_nudge: bool = False,
     compaction: CompactionMode = COMPACTION_DEFAULT,
     summary_tier: SummaryTier | None = None,
@@ -1424,7 +1594,9 @@ async def step(
     # resume compacts on its first step anyway. Not once a summary has not
     # been applied in this invocation.
     spent = False
-    if compaction == "summary" and not summary and not tier.failed:
+    # Nor on a budget's final answer turn, which a summary request would
+    # only spend on.
+    if compaction == "summary" and not summary and not wrapup and not tier.failed:
         cap = getattr(transport, "max_tokens", None)
         plan = plan_summary(
             s,
@@ -1483,8 +1655,15 @@ async def step(
     # keeps the model from calling them, and any call it makes is refused. A
     # constrained turn withholds tools, so a summary of a run that offers tools
     # is never constrained.
-    keep_tools = summary and bool(offered)
-    constrained = not keep_tools and _constrained(s, schema, structured_output, offered)
+    #
+    # A budget's final answer turn is constrained when the run asks for a
+    # constrained answer, since it is the answer; otherwise it keeps the tools
+    # with tool_choice none, as a summary does, so the cached prefix holds.
+    forced = wrapup and schema is not None and structured_output is not None
+    keep_tools = (summary or (wrapup and not forced)) and bool(offered)
+    constrained = not keep_tools and (
+        forced or _constrained(s, schema, structured_output, offered)
+    )
     if constrained:
         s.events.append(
             Event(
@@ -1647,7 +1826,11 @@ async def step(
             return s
         if schema is None:
             if _nudge_question(
-                s, text, policy, enabled=question_nudge, summary=summary
+                s,
+                text,
+                policy,
+                enabled=question_nudge and not wrapup,
+                summary=summary,
             ):
                 return s
             if _hold_for_reads(s, reads, max_corrections):
@@ -1786,8 +1969,14 @@ async def step(
             # measurably slow because of it, and not before.
             refused = False
             for call in reply.tool_calls:
-                if summary:
-                    results.append(tool_result(call.id, SUMMARY_REFUSED, is_error=True))
+                if summary or wrapup:
+                    results.append(
+                        tool_result(
+                            call.id,
+                            WRAPUP_REFUSED if wrapup else SUMMARY_REFUSED,
+                            is_error=True,
+                        )
+                    )
                     continue
                 # Here as well as in dispatch: the deferral step's own calls
                 # never reach dispatch, and a refused call is not counted.
@@ -1926,6 +2115,7 @@ async def _live_step(
     reads: ReadRequirement = NO_READS,
     check: Check | None = None,
     summary: bool = False,
+    wrapup: bool = False,
     question_nudge: bool = False,
     compaction: CompactionMode = COMPACTION_DEFAULT,
     summary_tier: SummaryTier | None = None,
@@ -1977,6 +2167,7 @@ async def _live_step(
             check=check,
             diagnose=diagnose,
             summary=summary,
+            wrapup=wrapup,
             question_nudge=question_nudge,
             compaction=compaction,
             compaction_trigger=compaction_trigger,
@@ -2017,6 +2208,29 @@ async def _live_step(
         )
 
 
+def _end_wrapup(s: Session) -> None:
+    """End a run after its final answer turn. An accepted answer is `done`
+    with stop_reason `budget_wrapup`, so a caller can tell it finished early.
+    A turn that left the run working (a tool call, which was refused, or an
+    answer that needs a correction) ends as a budget stop always has, with
+    any validated output it holds; a turn that failed keeps its failure.
+    """
+    if s.status == "done":
+        s.stop_reason = "budget_wrapup"
+        return
+    if s.status != "working":
+        return
+    s.status = "error"
+    s.stop_reason = "budget"
+    s.error = (
+        "budget nearly spent, and the final answer turn did not end the run "
+        f"with an accepted answer: {_counted_text(s)}"
+    )
+    s.events.append(
+        Event("error", s.error, {"budget": budget_record(s), "usage": s.usage.wire()})
+    )
+
+
 async def _run(
     session: Session,
     *,
@@ -2043,13 +2257,16 @@ async def _run(
     compaction_target: float = TARGET,
     capacity: CapacityQueue | None = None,
     diagnose: Check | None = None,
+    budget_wrapup: float | None = None,
+    cache_read_weight: float | None = None,
 ) -> AsyncGenerator[Event, None]:
     """Advance the session to a terminal status, yielding events as they occur.
 
     The only place that catches broadly: a harness reports failures as events
     and a status, it does not hand a traceback to its caller.
     """
-    configure_budgets(session, budget_tokens, budget_usd)
+    check_budget_wrapup(budget_wrapup)
+    configure_budgets(session, budget_tokens, budget_usd, cache_read_weight)
     if context_window is not None and (
         isinstance(context_window, bool)
         or not isinstance(context_window, int)
@@ -2171,6 +2388,20 @@ async def _run(
     # Per run, as the limits above: a caller's queue is only its configuration.
     capacity = fresh_queue(capacity)
     summary_tier = SummaryTier() if compaction == "summary" else None
+    # Per invocation, as the limits above.
+    cap = getattr(transport, "max_tokens", None)
+    wrapup_limit = (
+        BudgetWrapup(
+            budget_wrapup,
+            output_cap=(
+                cap
+                if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0
+                else None
+            ),
+        )
+        if budget_wrapup is not None
+        else None
+    )
     while session.status == "working":
         # Before every model call, the first included: a root replaced between
         # turns, or before this invocation, ends the run without one.
@@ -2191,9 +2422,27 @@ async def _run(
         else:
             remaining = max_turns - (session.turns - budget_from)
             summary = remaining <= 0
+            # Near the budget, this turn is the final one: it takes the place
+            # of a turn the run would have made anyway, so it never spends
+            # more than running on would have. The turn-limit summary wins.
+            wrapup = (
+                wrapup_limit.due(session, policy.image_input)
+                if wrapup_limit is not None and not summary
+                else None
+            )
+            if wrapup is not None:
+                assert wrapup_limit is not None
+                wrapup_limit.taken = True
+                append_user_text(
+                    session,
+                    BUDGET_WRAPUP_SCHEMA if schema is not None else BUDGET_WRAPUP,
+                )
+                session.events.append(
+                    Event("progress", _wrapup_text(wrapup), {"budget_wrapup": wrapup})
+                )
             if summary:
                 append_user_text(session, TURN_LIMIT)
-            elif remaining <= WRAP_UP_TURNS:
+            elif wrapup is None and remaining <= WRAP_UP_TURNS:
                 warning = WRAP_UP.format(remaining)
                 # Only a run with tools, built-in or MCP, has anything to wrap
                 # up. A tool-free run's every turn is an answer: the text
@@ -2203,6 +2452,7 @@ async def _run(
                 if policy.schemas():
                     append_user_text(session, warning)
                 session.events.append(Event("progress", warning))
+            before = session.usage
             try:
                 if getattr(transport, "streaming", False):
                     while session.events:
@@ -2225,6 +2475,7 @@ async def _run(
                             check=check,
                             diagnose=diagnose,
                             summary=summary,
+                            wrapup=wrapup is not None,
                             question_nudge=question_nudge,
                             compaction=compaction,
                             compaction_trigger=compaction_trigger,
@@ -2253,6 +2504,7 @@ async def _run(
                         check=check,
                         diagnose=diagnose,
                         summary=summary,
+                        wrapup=wrapup is not None,
                         question_nudge=question_nudge,
                         compaction=compaction,
                         compaction_trigger=compaction_trigger,
@@ -2260,6 +2512,12 @@ async def _run(
                         summary_tier=summary_tier,
                         capacity=capacity,
                     )
+                if wrapup_limit is not None:
+                    wrapup_limit.observe(
+                        before, session.usage, budget_cache_read_weight(session)
+                    )
+                if wrapup is not None:
+                    _end_wrapup(session)
                 # A summary request that crossed a limit already ended the
                 # step with `budget`; checking again would report it twice.
                 if (
@@ -2342,6 +2600,8 @@ async def run(
     compaction_target: float = TARGET,
     capacity: CapacityQueue | None = None,
     diagnose: Check | None = None,
+    budget_wrapup: float | None = None,
+    cache_read_weight: float | None = None,
 ) -> AsyncGenerator[Event, None]:
     check_structured_output(transport, schema, structured_output)
     # Refused before any call: a bad registration is the caller's error, not a
@@ -2382,7 +2642,8 @@ async def run(
         )
     check_check(check, schema)
     check_check(diagnose, schema)
-    configure_budgets(session, budget_tokens, budget_usd)
+    check_budget_wrapup(budget_wrapup)
+    configure_budgets(session, budget_tokens, budget_usd, cache_read_weight)
     if context_window is not None and (
         isinstance(context_window, bool)
         or not isinstance(context_window, int)
@@ -2434,6 +2695,8 @@ async def run(
                     compaction=compaction,
                     compaction_trigger=compaction_trigger,
                     compaction_target=compaction_target,
+                    budget_wrapup=budget_wrapup,
+                    cache_read_weight=cache_read_weight,
                 )
             ) as stream:
                 async for event in stream:

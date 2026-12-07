@@ -636,6 +636,8 @@ class TuiApp(App[None]):
                 budget_tokens=self.args.budget_tokens,
                 context_window=self.args.context_window,
                 budget_usd=self.args.budget_usd,
+                budget_wrapup=getattr(self.args, "budget_wrapup", None),
+                cache_read_weight=getattr(self.args, "budget_cache_read_weight", None),
                 prices=self.prices,
                 mcp_servers=self.args.mcp_servers,
                 tools=self.args.command_tools,
@@ -1016,7 +1018,12 @@ def prepare(args: argparse.Namespace, transport: Transport | None = None) -> Tui
         adopt_system(args, session)
         add_instructions_event(args, session)
         # As in nare run: a bad saved budget exits 2, not in the worker.
-        configure_budgets(session, args.budget_tokens, args.budget_usd)
+        configure_budgets(
+            session,
+            args.budget_tokens,
+            args.budget_usd,
+            getattr(args, "budget_cache_read_weight", None),
+        )
     if transport is None:
         args.stream = True  # a person watches the turn arrive
         transport = transport_from_args(args)

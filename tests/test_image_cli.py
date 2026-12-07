@@ -172,7 +172,8 @@ def invoke_image(
         str(root / "session.json"),
     ]
     if budget is not None:
-        args += ["--budget-tokens", budget]
+        # The hard stop at the budget, without the final answer turn before it.
+        args += ["--budget-tokens", budget, "--budget-wrapup", "off"]
     if enabled:
         args.append("--image-input")
     if resume:

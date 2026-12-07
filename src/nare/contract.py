@@ -76,6 +76,10 @@ STOP_REASONS: tuple[tuple[str | None, StopReasonKind, tuple[Status, ...]], ...] 
     ("end_turn", "finished", ("done", "blocked")),
     ("stop_sequence", "finished", ("done", "blocked")),
     ("tool_use", "finished", ("done", "blocked")),
+    # The model answered on the final turn a budget allows (--budget-wrapup),
+    # so the answer is accepted but the run stopped early: a larger budget may
+    # find more.
+    ("budget_wrapup", "limit", ("done",)),
     ("max_tokens", "limit", ("error",)),
     ("repetition", "limit", ("error",)),
     ("max_turns", "limit", ("error",)),
@@ -178,6 +182,7 @@ def describe() -> dict[str, Any]:
     from nare.capacity import CEILING_DEFAULT, FLOOR_DEFAULT, QUIET_SECONDS_DEFAULT
     from nare.compact import COMPACTION_DEFAULT, COMPACTION_MODES, TARGET, TRIGGER
     from nare.loop import (
+        BUDGET_WRAPUP_DEFAULT,
         CAPACITY_REFUSALS_DEFAULT,
         CAPACITY_WAIT_DEFAULT,
         CUTOFF_REASONS,
@@ -268,6 +273,30 @@ def describe() -> dict[str, Any]:
             "result_field": "cutoffs",
             "session_field": "cutoffs",
             "budget_keys": ["cutoffs", "used_cutoffs"],
+        },
+        # Additive: one final answer turn, tools disabled, before a budget
+        # stops the run; and cache reads counted at a weight against it.
+        "budget_wrapup": {
+            "flag": "--budget-wrapup",
+            "env": "NARE_BUDGET_WRAPUP",
+            "default": BUDGET_WRAPUP_DEFAULT,
+            "library_default": None,
+            "off": "off",
+            "valid": "0 < share <= 1",
+            "per": "invocation",
+            "stop_reason": "budget_wrapup",
+            "status": "done",
+            "event": "progress",
+            "event_detail": "budget_wrapup",
+            "budget_keys": ["wrapup"],
+        },
+        "budget_cache_read_weight": {
+            "flag": "--budget-cache-read-weight",
+            "env": "NARE_BUDGET_CACHE_READ_WEIGHT",
+            "default": 1.0,
+            "valid": "0 <= weight <= 1",
+            "saved": True,
+            "budget_keys": ["cache_read_weight", "counted_tokens"],
         },
         # Additive: a cap on the tool calls one invocation runs.
         "tool_call_limit": {

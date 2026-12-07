@@ -65,6 +65,9 @@ def invoke(
         for k, v in os.environ.items()
         if not k.startswith(("NARE_BUDGET_", "NARE_PRICE_", "NARE_CONTEXT_"))
     }
+    # These tests pin the hard stop at the budget. The final answer turn
+    # before it, on by default, has its own tests (test_budget_wrapup.py).
+    process_env["NARE_BUDGET_WRAPUP"] = "off"
     process_env.update(env or {})
     proc = subprocess.run(
         [sys.executable, str(PROBE), str(script), "run", "--yes", "--jsonl", *args],
