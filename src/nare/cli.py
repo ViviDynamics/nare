@@ -58,6 +58,7 @@ from nare.contract import (
 from nare.corrections import SCHEMA_CORRECTIONS_DEFAULT
 from nare.events import Event, redact
 from nare.loop import (
+    BUDGET_WRAPUP_DEFAULT,
     CAPACITY_REFUSALS_DEFAULT,
     CAPACITY_WAIT_DEFAULT,
     CUTOFFS_DEFAULT,
@@ -71,6 +72,8 @@ from nare.loop import (
     RetryPolicy,
     budget_record,
     check_budget,
+    check_budget_wrapup,
+    check_cache_read_weight,
     check_structured_output,
     configure_budgets,
     final_text,
@@ -858,6 +861,18 @@ def _share_of(name: str) -> Callable[[str], float]:
     return share
 
 
+def _wrapup_share(text: str) -> float | None:
+    """A --budget-wrapup value: a share of the budget, or off."""
+    if text.strip().lower() == "off":
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"not a share or off: {text!r} (the flag, or NARE_BUDGET_WRAPUP when unset)"
+        ) from None
+
+
 def add_run_flags(parser: argparse.ArgumentParser) -> None:
     """The flags nare run and nare tui share, so the two cannot drift."""
     parser.add_argument(
@@ -1042,6 +1057,36 @@ def add_run_flags(parser: argparse.ArgumentParser) -> None:
         help="cumulative session dollar budget (env: NARE_BUDGET_USD)",
     )
     add_alias(parser, budget_usd, "--max-budget-usd", type=float)
+    # argparse applies type= to a string default, so an environment value is
+    # parsed here, as for --compaction-trigger.
+    parser.add_argument(
+        "--budget-wrapup",
+        type=_wrapup_share,
+        metavar="SHARE|off",
+        default=os.environ.get("NARE_BUDGET_WRAPUP") or BUDGET_WRAPUP_DEFAULT,
+        help=(
+            "with --budget-tokens or --budget-usd: once this invocation crosses "
+            "this share of its budget, or the next turn is not expected to fit in "
+            "what is left, "
+            "the next turn is its last. Tools are disabled and the model is told "
+            "to answer now; an accepted answer ends done with stop_reason "
+            "budget_wrapup. 0 < SHARE <= 1, or off to stop at the budget with no "
+            f"final turn (default {BUDGET_WRAPUP_DEFAULT}; env: NARE_BUDGET_WRAPUP)"
+        ),
+    )
+    parser.add_argument(
+        "--budget-cache-read-weight",
+        type=float,
+        metavar="WEIGHT",
+        default=os.environ.get("NARE_BUDGET_CACHE_READ_WEIGHT"),
+        help=(
+            "count each cache read token as WEIGHT of a token against "
+            "--budget-tokens, 0 to 1. Usage is reported unweighted; the result's "
+            "budget.counted_tokens is what the budget counted. Saved with the "
+            "budget (default 1, every token in full; "
+            "env: NARE_BUDGET_CACHE_READ_WEIGHT)"
+        ),
+    )
     parser.add_argument(
         "--effort",
         choices=EFFORTS,
@@ -1529,6 +1574,8 @@ def validate_run_args(args: argparse.Namespace) -> Prices | None:
         raise ValueError("--context-window must be a positive integer")
     if args.budget_usd is not None:
         finite_number(args.budget_usd, "--budget-usd")
+    check_budget_wrapup(args.budget_wrapup, "--budget-wrapup")
+    check_cache_read_weight(args.budget_cache_read_weight, "--budget-cache-read-weight")
     if args.request_timeout is not None and not (
         math.isfinite(args.request_timeout) and args.request_timeout > 0
     ):
@@ -1738,6 +1785,7 @@ def result_record(
     cutoffs_from: int | None = None,
     reads_required: bool = False,
     timing: RequestTimingTotals | None = None,
+    budget_wrapup: float | None = None,
 ) -> dict[str, Any]:
     """The `result` line a run ends with, as data. `nare run --jsonl` prints it
     after the events; `nare -p --output-format json` prints it alone."""
@@ -1754,6 +1802,7 @@ def result_record(
             max_corrections=max_corrections,
             max_cutoffs=max_cutoffs,
             cutoffs_from=cutoffs_from,
+            budget_wrapup=budget_wrapup,
         ),
         # Every correction the run made, free or charged, with the
         # distinct errors it answered. Present only when there was one.
@@ -1933,6 +1982,8 @@ async def _execute(
                 budget_tokens=args.budget_tokens,
                 context_window=args.context_window,
                 budget_usd=args.budget_usd,
+                budget_wrapup=args.budget_wrapup,
+                cache_read_weight=args.budget_cache_read_weight,
                 prices=prices,
                 mcp_servers=args.mcp_servers,
                 mcp_allow_all=getattr(args, "mcp_allow_all", args.tools is None),
@@ -2014,6 +2065,7 @@ async def _execute(
         cutoffs_from=cutoffs_from,
         reads_required=reads_required,
         timing=timing,
+        budget_wrapup=args.budget_wrapup,
     )
     return EXIT_CODES.get(session.status, EXIT_CODES["error"])
 
@@ -2373,7 +2425,9 @@ def prepare_run(
             )
     session = _load_or_new(args)
     adopt_system(args, session)
-    configure_budgets(session, args.budget_tokens, args.budget_usd)
+    configure_budgets(
+        session, args.budget_tokens, args.budget_usd, args.budget_cache_read_weight
+    )
     if check_budget(session):
         # Already-spent sessions report their artifacts even when provider
         # construction would fail (for example, credentials were removed).

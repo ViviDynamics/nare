@@ -6,6 +6,7 @@ import base64
 import binascii
 import copy
 import json
+import math
 import os
 import re
 import tempfile
@@ -97,6 +98,19 @@ class Usage:
     def total_tokens(self) -> int:
         """Disjoint provider-normalized categories, counted once."""
         return self.input + self.output + self.cache_read + self.cache_write
+
+    def counted(self, cache_read_weight: float = 1.0) -> int:
+        """The tokens a token budget counts: `total_tokens` with cache reads at
+        `cache_read_weight`. At the default weight of 1 it is `total_tokens`.
+        A fractional cache read rounds up, so a weight never undercounts."""
+        if cache_read_weight == 1:
+            return self.total_tokens
+        return (
+            self.input
+            + self.output
+            + self.cache_write
+            + math.ceil(self.cache_read * cache_read_weight)
+        )
 
     def wire(self) -> dict[str, Any]:
         """The usage object of a result line or an event: the counters plus
@@ -235,6 +249,19 @@ class Session:
     nare: str = NARE_VERSION
     events: list[Event] = field(default_factory=list, compare=False)
     version: int = SESSION_VERSION
+
+
+def budget_cache_read_weight(s: Session) -> float:
+    """The weight a session's token budget gives a cache read: what
+    --budget-cache-read-weight saved in `budget`, else 1, which counts a cache
+    read in full as nare always has."""
+    weight = s.budget.get("cache_read_weight")
+    return 1.0 if weight is None else float(weight)
+
+
+def counted_tokens(s: Session) -> int:
+    """The tokens a session's token budget has counted so far."""
+    return s.usage.counted(budget_cache_read_weight(s))
 
 
 def nare_home() -> Path | None:

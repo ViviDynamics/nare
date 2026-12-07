@@ -12,6 +12,7 @@ from typing import Any, Literal
 from nare.session import (
     Message,
     Session,
+    counted_tokens,
     sent_back,
     unanswered,
     without_sent_thinking,
@@ -353,7 +354,7 @@ def plan_summary(
     if request_tokens + bound >= window:
         return None
     limit = s.budget.get("tokens")
-    if limit is not None and s.usage.total_tokens + request_tokens + bound >= limit:
+    if limit is not None and counted_tokens(s) + request_tokens + bound >= limit:
         return None
     return SummaryPlan(cut, turns, replaced_chars, request, request_tokens, bound)
 
