@@ -49,6 +49,12 @@ SCHEMA = {
 FINDINGS = '{"findings": ["off by one in the loop"]}'
 
 
+class CappedProvider(FakeProvider):
+    """A fake with an output cap, as a transport given --max-tokens has."""
+
+    max_tokens = 1000
+
+
 def read_reply(path: Path, call_id: str = "call_1") -> Reply:
     return tool_reply("read", {"path": str(path)}, call_id=call_id)
 
@@ -178,8 +184,7 @@ async def test_the_final_turn_leaves_room_for_the_output_cap(tmp_path: Path) -> 
     """A share alone cannot leave room for an answer, since one turn can count
     more than what is left: the next turn's projected cost decides too."""
     path = source(tmp_path)
-    fake = FakeProvider([read_reply(path), text_reply("answered")])
-    fake.max_tokens = 1000  # type: ignore[attr-defined]
+    fake = CappedProvider([read_reply(path), text_reply("answered")])
     session = new_session("review")
 
     # 15 of 1020 is far below the share, but 15 counted, plus the next
@@ -372,9 +377,10 @@ def test_the_share_is_checked() -> None:
     check_budget_wrapup(None)
     check_budget_wrapup(1)
     check_budget_wrapup(0.5)
-    for bad in (0, -0.1, 1.5, float("nan"), float("inf"), True, "0.5"):
+    bad_values: list[Any] = [0, -0.1, 1.5, float("nan"), float("inf"), True, "0.5"]
+    for bad in bad_values:
         with pytest.raises(ValueError, match="budget_wrapup"):
-            check_budget_wrapup(bad)  # type: ignore[arg-type]
+            check_budget_wrapup(bad)
 
 
 async def test_run_refuses_a_bad_share_before_any_call(tmp_path: Path) -> None:
