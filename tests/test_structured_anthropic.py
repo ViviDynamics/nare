@@ -256,7 +256,13 @@ def test_a_refused_schema_exits_two_before_any_request(
 
 def test_the_contract_lists_every_constraining_provider() -> None:
     structured = describe()["structured_output"]
-    assert structured["providers"] == ["anthropic", "bedrock", "openai"]
+    assert structured["providers"] == [
+        "anthropic",
+        "bedrock",
+        "openai",
+        "vanik",
+        "vanik-staging",
+    ]
     assert structured["anthropic_not_enforced_at_decode"] == [
         "minimum",
         "maximum",

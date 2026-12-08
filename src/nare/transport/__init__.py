@@ -31,6 +31,9 @@ CREDENTIAL_ENV = frozenset(
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
         "OPENAI_API_KEY",
+        # Vanik AI, production and staging.
+        "VANIK_API_KEY",
+        "VANIK_STAGING_API_KEY",
         # Claude on Bedrock: the static keys, the session token (and its legacy
         # name), the bearer token, and the variables that point the chain at a
         # token file or a container credential. The files themselves are not
@@ -195,7 +198,8 @@ class ProviderStatusError(RuntimeError):
 # no model output and no charge exist. It is admission, not a failed attempt,
 # and it is queued on its own rail (loop.CapacityQueue), never spent from the
 # request retry budget. A transport declares the markers in its error text that
-# say "capacity" (its `capacity_markers`); only a 429 carrying one qualifies.
+# say "capacity" (its `capacity_markers`); only a status the transport names
+# (its `capacity_statuses`, 429 unless it says otherwise) carrying one qualifies.
 CAPACITY_STATUS = 429
 
 
@@ -205,26 +209,33 @@ class Capacity:
 
     marker: str
     retry_after: float | None = None
+    status: int = CAPACITY_STATUS
 
 
 def capacity_refusal(
-    exc: BaseException, markers: tuple[str, ...], *, emitted: bool
+    exc: BaseException,
+    markers: tuple[str, ...],
+    *,
+    emitted: bool,
+    statuses: tuple[int, ...] = (CAPACITY_STATUS,),
 ) -> Capacity | None:
     """Whether `exc` is a capacity refusal that may be queued.
 
     `emitted` says the attempt already handed anything to the caller (a stream
     item). Once a response has started it is never queued, whatever it says.
+    `statuses` are the HTTP statuses the provider refuses for capacity with;
+    a marker under any other status is not a refusal.
     """
     if emitted or not markers:
         return None
     current: BaseException | None = exc
     while current is not None:
         status = getattr(current, "status_code", None)
-        if type(status) is int and status == CAPACITY_STATUS:
+        if type(status) is int and status in statuses:
             text = str(current)
             for marker in markers:
                 if marker in text:
-                    return Capacity(marker, _retry_after(current))
+                    return Capacity(marker, _retry_after(current), status)
         current = current.__cause__
     return None
 
@@ -482,6 +493,10 @@ def make_transport(
     with the AWS credential chain in place of an API key. `region` applies to it
     alone, and `base_url`, when given, overrides its runtime endpoint.
 
+    `vanik` is the openai arm for the Vanik AI inference API, and
+    `vanik-staging` the same arm pointed at its staging deployment. Each has
+    its own key. `base_url`, when given, overrides the endpoint.
+
     `fake` replays the JSON script at `replay` and talks to nothing, which is
     how a caller tests its integration with no key and no network. The
     vendor options mean nothing to it and are ignored.
@@ -553,6 +568,28 @@ def make_transport(
                 cache_breakpoints=cache_breakpoints,
                 request_timeout=request_timeout,
             )
+        case "vanik" | "vanik-staging":
+            if thinking_budget is not None:
+                raise ValueError(
+                    "thinking_budget requires the anthropic or bedrock provider"
+                )
+            if proxy_num_retries is not None:
+                raise ValueError("proxy_num_retries requires the openai provider")
+            from nare.transport.vanik import VanikTransport
+
+            return VanikTransport(
+                model=model,
+                staging=kind == "vanik-staging",
+                base_url=base_url,
+                api_key=api_key,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                effort=effort,
+                system=system,
+                streaming=streaming,
+                image_input=image_input,
+                request_timeout=request_timeout,
+            )
         case "fake":
             if replay is None:
                 raise ValueError("the fake provider requires a replay script")
@@ -562,7 +599,7 @@ def make_transport(
         case _:
             raise ValueError(
                 f"unknown provider {kind!r}; nare supports: anthropic, bedrock, "
-                "openai, fake"
+                "openai, vanik, vanik-staging, fake"
             )
 
 

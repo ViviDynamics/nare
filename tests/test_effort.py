@@ -179,6 +179,16 @@ def test_the_contract_lists_the_levels_per_rail() -> None:
                 "thinking": {"type": "adaptive"},
             },
             "openai": {"request": {"reasoning_effort": "LEVEL"}, "meaning": "server"},
+            "vanik": {
+                "request": {"reasoning_effort": "LEVEL"},
+                "meaning": "server",
+                "sent_as": {"max": "xhigh"},
+            },
+            "vanik-staging": {
+                "request": {"reasoning_effort": "LEVEL"},
+                "meaning": "server",
+                "sent_as": {"max": "xhigh"},
+            },
         },
         "thinking_budget": {
             "flag": "--thinking-budget",

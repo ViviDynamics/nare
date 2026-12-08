@@ -1143,6 +1143,9 @@ async def _with_retries(
     """
     classify = getattr(transport, "transient", None) or transient
     markers: tuple[str, ...] = getattr(transport, "capacity_markers", ())
+    statuses: tuple[int, ...] = getattr(
+        transport, "capacity_statuses", (CAPACITY_STATUS,)
+    )
     limiter = capacity.limiter if capacity is not None else None
 
     async def admitted() -> Reply:
@@ -1160,7 +1163,10 @@ async def _with_retries(
         except Exception as exc:
             if capacity is not None:
                 refusal = capacity_refusal(
-                    exc, markers, emitted=emitted is not None and emitted.any
+                    exc,
+                    markers,
+                    emitted=emitted is not None and emitted.any,
+                    statuses=statuses,
                 )
                 if refusal is not None:
                     if limiter is not None:
@@ -1184,7 +1190,7 @@ async def _with_retries(
                         s.capacity_wait += wait
                         event = Event(
                             "progress",
-                            f"capacity refusal (HTTP {CAPACITY_STATUS}, "
+                            f"capacity refusal (HTTP {refusal.status}, "
                             f"{refusal.marker}); queued {queued} for {wait:g}s, "
                             "then resent unchanged",
                             {
@@ -1194,7 +1200,7 @@ async def _with_retries(
                                     "waited": queued_wait,
                                     "refusals": capacity.refused,
                                     "refusals_limit": capacity.max_refusals,
-                                    "status": CAPACITY_STATUS,
+                                    "status": refusal.status,
                                     "reason": refusal.marker,
                                 }
                             },

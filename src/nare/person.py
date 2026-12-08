@@ -385,7 +385,7 @@ def auth_main(argv: list[str]) -> int:
             has, where = credentials.source(provider)
             found = found or (has and provider == chosen)
             marker = "*" if provider == chosen else " "
-            print(f"{marker} {provider:9} {where}")
+            print(f"{marker} {provider:13} {where}")
         return 0 if found else 1
     except ValueError as exc:
         print(f"nare: {exc}", file=sys.stderr)

@@ -318,9 +318,11 @@ def test_contract_describes_structured_output() -> None:
             "anthropic": ["json_schema"],
             "bedrock": ["json_schema"],
             "openai": ["json_schema", "json_object", "tool_call"],
+            "vanik": ["json_schema", "json_object", "tool_call"],
+            "vanik-staging": ["json_schema", "json_object", "tool_call"],
         },
         "requires": "--schema",
-        "providers": ["anthropic", "bedrock", "openai"],
+        "providers": ["anthropic", "bedrock", "openai", "vanik", "vanik-staging"],
         "constrained_turns": ["schema_correction", "tool_free_run"],
         "anthropic_not_enforced_at_decode": describe()["structured_output"][
             "anthropic_not_enforced_at_decode"
@@ -428,6 +430,8 @@ def test_contract_describes_the_bash_environment() -> None:
             "AWS_SESSION_TOKEN",
             "AWS_WEB_IDENTITY_TOKEN_FILE",
             "OPENAI_API_KEY",
+            "VANIK_API_KEY",
+            "VANIK_STAGING_API_KEY",
         ],
         "opt_in_flag": "--bash-credentials",
         "policy_field": "bash_credentials",

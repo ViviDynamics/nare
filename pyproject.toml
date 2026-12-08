@@ -62,7 +62,7 @@ exclude = ["^benchmarks/cases/"]
 asyncio_mode = "auto"
 testpaths = ["tests", "benchmarks/tests"]
 markers = [
-  "live: hits the real Anthropic API; needs ANTHROPIC_API_KEY",
+  "live: hits a real provider API; needs its key (ANTHROPIC_API_KEY, VANIK_STAGING_API_KEY)",
   "docker: needs a working docker daemon",
   "sandbox: runs the OS sandbox for bash; skipped where none is available",
 ]

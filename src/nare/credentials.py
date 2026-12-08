@@ -22,7 +22,20 @@ from pathlib import Path
 from nare.session import nare_home, private_folder
 
 # The providers a key can be stored for, and the variable that overrides it.
-KEY_ENV = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
+KEY_ENV = {
+    "anthropic": "ANTHROPIC_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "vanik": "VANIK_API_KEY",
+    "vanik-staging": "VANIK_STAGING_API_KEY",
+}
+
+# What a missing-key line calls each provider's key.
+KEY_NAMES = {
+    "anthropic": "Anthropic",
+    "openai": "OpenAI-compatible",
+    "vanik": "Vanik",
+    "vanik-staging": "Vanik staging",
+}
 
 
 def credentials_path() -> Path | None:
@@ -158,7 +171,7 @@ def missing_key_line(provider: str) -> str | None:
             return None
     except ValueError as exc:
         return str(exc)
-    name = "Anthropic" if provider == "anthropic" else "OpenAI-compatible"
+    name = KEY_NAMES[provider]
     return (
         f"no {name} API key: run nare auth login"
         + ("" if provider == "anthropic" else f" --provider {provider}")

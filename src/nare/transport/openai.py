@@ -598,20 +598,28 @@ class OpenAITransport:
             forced_answer = response_schema is not None and response_mode == "tool_call"
             malformed_answer = False
             data: list[str] = []
+            # The SSE event name, which a server may set for an error frame.
+            event: str | None = None
             async for line in response.aiter_lines():
+                if line.startswith("event:"):
+                    event = line[6:].strip()
+                    continue
                 if line.startswith("data:"):
                     data.append(line[5:].lstrip(" "))
                     continue
                 if line or not data:
+                    if not line:
+                        event = None
                     continue
                 frame = "\n".join(data)
-                data = []
+                frame_event, event, data = event, None, []
                 if frame == "[DONE]":
                     done = True
                     break
                 raw = json.loads(frame)
-                if raw.get("error"):
-                    raise RuntimeError(f"stream provider error: {raw['error']}")
+                frame_error = self._frame_failure(frame_event, raw)
+                if frame_error is not None:
+                    raise frame_error
                 if raw.get("usage") is not None:
                     usage = raw["usage"]
                 for choice in raw.get("choices", []):
@@ -702,6 +710,15 @@ class OpenAITransport:
                 # The stop was ours, so the provider's finish reason says nothing.
                 reply = replace(reply, stop_reason="repetition")
         yield reply
+
+    def _frame_failure(
+        self, event: str | None, raw: dict[str, Any]
+    ) -> Exception | None:
+        """The error a stream frame carries, or None for a frame of the reply.
+        `event` is the frame's SSE event name, when the server gave one."""
+        if raw.get("error"):
+            return RuntimeError(f"stream provider error: {raw['error']}")
+        return None
 
     def _failure(self, response: httpx2.Response) -> ProviderStatusError:
         """The proxy's own reason, plus the option to turn off when the
