@@ -92,6 +92,43 @@ releases older than the installer are installed. nare is not on PyPI, so
     # from source, at a tag
     pip install "git+https://github.com/ViviDynamics/nare@$V"
 
+**From the container image's dist directory.** The image runs Python 3.12,
+so a build on another Python cannot copy nare's installed environment out of
+it. It can copy the release's own wheel: every image after 2026.12.2 keeps it
+in `/opt/nare-dist/`, with a `requirements.txt` that pins nare's base runtime
+dependencies (no extras) with their hashes, exported from the release's
+`uv.lock`:
+
+    /opt/nare-dist/nare-<version>-py3-none-any.whl
+    /opt/nare-dist/requirements.txt
+
+An image named in `COPY --from` is pulled with the build's other images, so
+the install itself fetches from pypi.org and files.pythonhosted.org and from
+nothing else: no clone, no release download, no fetch from github.com. Pin the
+image by digest (`docker buildx imagetools inspect
+ghcr.io/vividynamics/nare:<version>` prints it), so the bytes cannot change
+under the tag:
+
+    FROM python:3.14-slim
+    COPY --from=ghcr.io/astral-sh/uv:0.13.5 /uv /usr/local/bin/uv
+    COPY --from=ghcr.io/vividynamics/nare:<version>@sha256:<digest> /opt/nare-dist/ /tmp/nare-dist/
+    ENV UV_PYTHON_DOWNLOADS=never
+    RUN uv venv --python /usr/local/bin/python3 /opt/nare \
+        && uv pip install --python /opt/nare/bin/python --require-hashes \
+           -r /tmp/nare-dist/requirements.txt \
+        && uv pip install --python /opt/nare/bin/python --no-deps \
+           /tmp/nare-dist/nare-<version>-py3-none-any.whl \
+        && rm -rf /tmp/nare-dist
+    ENV PATH=/opt/nare/bin:$PATH
+
+`--require-hashes` refuses any dependency that is not the exact file the lock
+names, and `--no-deps` keeps the wheel from pulling anything the file does not
+list. `UV_PYTHON_DOWNLOADS=never` keeps uv on the base image's Python rather
+than downloading one. The release workflow installs these two files this way,
+on Python 3.12 and 3.14, before it pushes the image, and again from the
+published image after. The `tui` and `bedrock` extras are not in the file; a
+caller that needs one adds its packages with their own hashes.
+
 ## Providers
 
 Two model rails, and a third for Claude on AWS. `--provider anthropic` (the

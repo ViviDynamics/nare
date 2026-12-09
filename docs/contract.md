@@ -593,6 +593,14 @@ only works if a version keeps naming the same code, so:
 - **A version's container image is pushed once.** A rerun of the release
   workflow that finds `ghcr.io/vividynamics/nare:<version>` already published
   leaves it, and `latest`, alone.
+- **The image carries its release's wheel at a fixed path.** From the first
+  release after 2026.12.2, `ghcr.io/vividynamics/nare:<version>` holds
+  `/opt/nare-dist/nare-<version>-py3-none-any.whl` and
+  `/opt/nare-dist/requirements.txt`, the base runtime dependencies pinned with
+  their hashes, so a build on another Python installs that release with
+  `COPY --from` and the package index alone (README, "Other ways to
+  install"). A later release may add files there; it does not
+  move or remove these two.
 - **Versions only move forward.** CalVer `YYYY.M.N` is minted from the
   existing tags, which are never deleted, so a later release always compares
   greater than an earlier one.
