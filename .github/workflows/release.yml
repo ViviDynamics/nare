@@ -195,6 +195,19 @@ jobs:
           version='${{ needs.release.outputs.version }}'
           ls "dist/nare-${version}-py3-none-any.whl" "dist/nare-${version}.tar.gz"
 
+      # The image keeps these two at /opt/nare-dist/, so a caller on another
+      # Python installs this release from the package index alone (README).
+      # From the tag's own uv.lock, so the pins are the ones this release was
+      # tested with.
+      - name: Export the runtime requirements, hash-locked
+        run: .github/scripts/image_dist.sh requirements dist/requirements.txt
+
+      # Before the push: a version's image is pushed once, so a dist directory
+      # a caller cannot install from has to stop the release here. 3.12 is the
+      # image's own Python; 3.14 is what a caller's newer base brings.
+      - name: Install from the image's dist files, on Python 3.12 and 3.14
+        run: .github/scripts/image_dist.sh check dist '${{ needs.release.outputs.version }}' 3.12 3.14
+
       - name: Set up QEMU for the arm64 half
         uses: docker/setup-qemu-action@v3
 
@@ -227,6 +240,7 @@ jobs:
           docker buildx build \
             --platform linux/amd64,linux/arm64 \
             --build-arg "WHEEL=dist/nare-${version}-py3-none-any.whl" \
+            --build-arg "REQUIREMENTS=dist/requirements.txt" \
             -t "${image}:${version}" -t "${image}:latest" \
             --push .
 
@@ -242,3 +256,23 @@ jobs:
             echo "image reports ${printed}, release is ${version}" >&2
             exit 1
           fi
+
+      # What a caller's `COPY --from` gets: the two files, read back out of
+      # the published image and installed the way the README says.
+      - name: Check the published image carries its dist files
+        shell: bash
+        run: |
+          set -euo pipefail
+          version='${{ needs.release.outputs.version }}'
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/nare"
+          out="${RUNNER_TEMP}/nare-dist"
+          container="$(docker create "${image}:${version}")"
+          docker cp "${container}:/opt/nare-dist/" "$out"
+          docker rm "$container" >/dev/null
+          listed="$(ls "$out" | sort | tr '\n' ' ')"
+          expected="nare-${version}-py3-none-any.whl requirements.txt "
+          if [ "$listed" != "$expected" ]; then
+            echo "/opt/nare-dist/ holds ${listed}, expected ${expected}" >&2
+            exit 1
+          fi
+          .github/scripts/image_dist.sh check "$out" "$version" 3.12 3.14
