@@ -131,11 +131,12 @@ caller that needs one adds its packages with their own hashes.
 
 ## Providers
 
-Two model rails, and a third for Claude on AWS. `--provider anthropic` (the
-default) speaks Anthropic's API and reads `ANTHROPIC_API_KEY`. `--provider
+Two model rails, with named providers on top of them. `--provider anthropic`
+(the default) speaks Anthropic's API and reads `ANTHROPIC_API_KEY`. `--provider
 openai` speaks Chat Completions, which is also what a LiteLLM proxy, vLLM,
 llama.cpp and Ollama speak, and reads `OPENAI_API_KEY`; point it anywhere with
-`--base-url`. `--provider bedrock` is the Anthropic rail reached through AWS.
+`--base-url`. `--provider bedrock` is the Anthropic rail reached through AWS,
+and `--provider vanik` is the Chat Completions rail on the Vanik AI API.
 
 To keep a key without exporting it in every shell, store it once:
 
@@ -195,6 +196,38 @@ verified there. Still open on AWS: streaming, prompt-cache counters, cut-off sto
 reasons, a fixed thinking budget on Haiku 4.5, and bash credential withholding
 ([#301](https://github.com/ViviDynamics/nare/issues/301), tracking
 [#269](https://github.com/ViviDynamics/nare/issues/269)).
+
+### Vanik AI
+
+`--provider vanik` calls the [Vanik AI](https://vanikai.com) inference API at
+`https://api.vanikai.com/v1` and reads `VANIK_API_KEY`. `--provider
+vanik-staging` is the same provider on the staging deployment,
+`https://api.vanikai.dev/v1`, with its own key in `VANIK_STAGING_API_KEY`,
+since the two deployments issue separate keys. Vanik is invitation-only; its
+console issues the API keys. `nare auth login --provider vanik` (or
+`vanik-staging`) stores one, as for the other providers.
+
+    nare run --yes --provider vanik --model glm-5.3-flash "..."
+    nare run --yes --model vanik-staging/glm-5.3-flash "..."
+
+Vanik speaks Chat Completions, so tools, reasoning, structured output and
+usage are the openai rail's. What the provider adds:
+
+- Vanik's error envelope is read, on a response and inside a stream, and an
+  error Vanik marks `retriable: false` is never resent.
+- Its two refusals before dispatch, `429 parallel_limit_exceeded` and `503
+  no_eligible_offer`, queue under `--capacity-queue`.
+- Every request is streamed on the wire, because only a stream carries
+  keepalives through the edge. `--stream` still decides whether you see deltas.
+- `--effort max` is sent as `xhigh`, Vanik's highest level.
+- Image input is refused: Vanik is text-only.
+- No context window is discovered yet; pass `--context-window` when it matters.
+  Without `--max-tokens`, the output cap is the model's default on Vanik.
+
+`--base-url` overrides either endpoint. The live test, `uv run pytest -m live
+tests/test_vanik_transport.py`, runs one turn and one tool call against
+staging when `VANIK_STAGING_API_KEY` is set (`VANIK_STAGING_MODEL` picks the
+model).
 
 For a LiteLLM proxy, `--proxy-num-retries 0` sends `num_retries: 0` on every
 OpenAI-compatible request, including streamed and schema-constrained turns.

@@ -170,7 +170,7 @@ FORK_HELP = (
 )
 
 
-PROVIDERS = ("anthropic", "bedrock", "openai", "fake")
+PROVIDERS = ("anthropic", "bedrock", "openai", "vanik", "vanik-staging", "fake")
 PERMISSION_MODES = ("default", "acceptEdits", "plan", "bypassPermissions")
 ASK_FOR_APPROVAL = ("never", "on-request")
 SANDBOX_MODES = ("read-only", "workspace-write", "danger-full-access")
@@ -999,8 +999,9 @@ def add_run_flags(parser: argparse.ArgumentParser) -> None:
         default=os.environ.get("NARE_PROVIDER", "anthropic"),
         help="model provider: anthropic, bedrock for Claude on Amazon Bedrock "
         "(AWS credentials, --region), or openai for anything speaking Chat "
-        "Completions, including a proxy or a local server via --base-url, or "
-        "fake to replay a --replay script with no key or network "
+        "Completions, including a proxy or a local server via --base-url, "
+        "vanik for the Vanik AI API (vanik-staging for its staging deployment), "
+        "or fake to replay a --replay script with no key or network "
         "(env: NARE_PROVIDER)",
     )
     parser.add_argument(

@@ -1,0 +1,240 @@
+"""Vanik AI: the openai rail, with Vanik's errors, capacity refusals and limits.
+
+Vanik serves OpenAI Chat Completions, so the request, streaming, tool calls,
+reasoning, structured output and usage are the openai rail's. What differs:
+
+- Errors are a flat envelope, `{"code", "message", "retriable", "details"}`,
+  not `{"error": {...}}`. In a stream an error is an `event: error` frame with
+  that envelope and no `[DONE]` after it. `retriable: false` is never resent.
+- Two refusals happen before dispatch and may queue under --capacity-queue:
+  `429 parallel_limit_exceeded` (the key's concurrency limit) and
+  `503 no_eligible_offer` (no host can serve the model now).
+- `reasoning_effort` stops at `xhigh`, so `max` is sent as `xhigh`.
+- The edge cuts off a response with no first byte for 100 seconds, and only a
+  stream carries keepalives, so every request is streamed on the wire. Whether
+  the caller sees deltas is still --stream's choice.
+- Text only: image input is refused at startup.
+- There is no LiteLLM `/v1/model/info`, and Vanik's model listing reports no
+  context window, so none is discovered; --context-window sets one.
+
+`vanik` is production; `vanik-staging` is the same rail on the staging
+deployment, with its own key, since the two deployments issue separate keys.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from contextlib import aclosing
+from typing import Any
+
+import httpx2
+
+from nare.accounting import Prices
+from nare.session import Message
+from nare.transport import (
+    Effort,
+    ProviderStatusError,
+    Reply,
+    Transient,
+    transient,
+)
+from nare.transport.openai import OpenAITransport
+
+PRODUCTION_BASE_URL = "https://api.vanikai.com/v1"
+STAGING_BASE_URL = "https://api.vanikai.dev/v1"
+
+# The variable each deployment's key is read from.
+KEY_ENV = {"vanik": "VANIK_API_KEY", "vanik-staging": "VANIK_STAGING_API_KEY"}
+
+# nare's effort levels Vanik does not take, as the nearest level it does.
+EFFORTS: dict[Effort, Effort] = {"max": "xhigh"}
+
+
+class VanikError(ProviderStatusError):
+    """Vanik refused a request with its error envelope."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int,
+        code: str,
+        retriable: bool,
+        retry_after: str | None = None,
+    ) -> None:
+        super().__init__(message, status_code=status_code, retry_after=retry_after)
+        self.code = code
+        self.retriable = retriable
+
+
+class VanikStreamError(RuntimeError):
+    """An error frame inside a stream that had already answered 200."""
+
+    def __init__(self, message: str, *, code: str, retriable: bool) -> None:
+        super().__init__(message)
+        self.code = code
+        self.retriable = retriable
+
+
+def envelope(text: str) -> dict[str, Any] | None:
+    """Vanik's error envelope, or None when `text` is not one."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if isinstance(data, dict) and isinstance(data.get("code"), str):
+        return data
+    return None
+
+
+def describe(found: dict[str, Any]) -> str:
+    """An envelope as the error text carries it: the code, the message, and
+    the details when there are any."""
+    text = f"{found['code']}: {found.get('message') or 'no message'}"
+    details = found.get("details")
+    if details:
+        text += f" (details: {json.dumps(details, sort_keys=True)})"
+    return text
+
+
+class VanikTransport(OpenAITransport):
+    supports_image_input = False
+    capacity_markers: tuple[str, ...] = ("parallel_limit_exceeded", "no_eligible_offer")
+    capacity_statuses: tuple[int, ...] = (429, 503)
+
+    def __init__(
+        self,
+        *,
+        model: str,
+        staging: bool = False,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        effort: Effort | None = None,
+        system: str | None = None,
+        http_client: httpx2.AsyncClient | None = None,
+        streaming: bool = False,
+        image_input: bool = False,
+        request_timeout: float | None = None,
+    ) -> None:
+        self.provider = "vanik-staging" if staging else "vanik"
+        if image_input:
+            raise ValueError(
+                f"{self.provider} accepts text only: image input is refused, "
+                "so drop --image-input"
+            )
+        env = KEY_ENV[self.provider]
+        key = api_key or os.environ.get(env)
+        if not key:
+            raise ValueError(
+                f"no API key: set {env} in the environment, or run nare auth "
+                f"login --provider {self.provider} (there is no --api-key flag; "
+                "argv is world-readable)"
+            )
+        super().__init__(
+            model=model,
+            base_url=base_url or (STAGING_BASE_URL if staging else PRODUCTION_BASE_URL),
+            api_key=key,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            effort=effort,
+            system=system,
+            http_client=http_client,
+            streaming=streaming,
+            image_input=False,
+            request_timeout=request_timeout,
+        )
+        if self.effort is not None:
+            self.effort = EFFORTS.get(self.effort, self.effort)
+
+    async def context_window(self) -> int | None:
+        # Vanik's model listing reports no window yet, and LiteLLM's
+        # /v1/model/info is not there to ask.
+        return None
+
+    async def prices(self) -> Prices | None:
+        return None
+
+    def transient(self, exc: BaseException) -> Transient | None:
+        """The openai rail's rule, except that Vanik's own word wins: an
+        envelope that says `retriable: false` is never resent, and a retriable
+        error frame inside a stream is resent as a dropped stream."""
+        current: BaseException | None = exc
+        while current is not None:
+            if isinstance(current, VanikError | VanikStreamError):
+                if not current.retriable:
+                    return None
+                if isinstance(current, VanikStreamError):
+                    return Transient("stream")
+                break
+            current = current.__cause__
+        return transient(exc)
+
+    async def turn(
+        self,
+        messages: list[Message],
+        tools: list[dict[str, Any]],
+        *,
+        response_schema: dict[str, Any] | None = None,
+        tool_choice: str | None = None,
+        response_mode: str = "json_schema",
+    ) -> Reply:
+        # Streamed on the wire whatever --stream says, for the keepalives.
+        async with aclosing(
+            self.stream_turn(
+                messages,
+                tools,
+                response_schema=response_schema,
+                tool_choice=tool_choice,
+                response_mode=response_mode,
+            )
+        ) as items:
+            async for item in items:
+                if isinstance(item, Reply):
+                    return item
+        raise RuntimeError("stream ended without a reply")
+
+    def _frame_failure(
+        self, event: str | None, raw: dict[str, Any]
+    ) -> Exception | None:
+        """An `event: error` frame, or a frame that is an envelope rather than
+        a chunk, ends the stream with Vanik's reason."""
+        found = (
+            raw if "choices" not in raw and isinstance(raw.get("code"), str) else None
+        )
+        if found is None and event != "error":
+            return super()._frame_failure(event, raw)
+        if found is None:
+            return VanikStreamError(
+                f"{self.provider} stream error: {json.dumps(raw)}",
+                code="unknown",
+                retriable=False,
+            )
+        return VanikStreamError(
+            f"{self.provider} stream error: {describe(found)}",
+            code=found["code"],
+            retriable=found.get("retriable") is True,
+        )
+
+    def _failure(self, response: httpx2.Response) -> ProviderStatusError:
+        found = envelope(response.text)
+        if found is None:
+            # Not Vanik's own answer: an edge error page, such as a 524.
+            return super()._failure(response)
+        status = response.status_code
+        message = (
+            f"{self.provider} chat completion failed with HTTP {status} "
+            f"{describe(found)}"
+        )
+        trace = response.headers.get("x-trace-id")
+        if trace:
+            message += f" [trace {trace}]"
+        return VanikError(
+            message,
+            status_code=status,
+            code=found["code"],
+            retriable=found.get("retriable") is True,
+            retry_after=response.headers.get("retry-after"),
+        )

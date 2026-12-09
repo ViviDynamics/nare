@@ -170,7 +170,7 @@ changing what an existing flag does, as version 4 did for `--allowed-tools`
 | `--capacity-shared-dir` | yes | | A local directory where nare processes that name it share one limit per route. Needs `--capacity-adaptive` |
 | `--proxy-num-retries` | yes | | Send `num_retries` to an OpenAI-compatible proxy |
 | `--cache-breakpoints` | no | | Mark prompt-cache breakpoints on the openai rail ([Prompt-cache breakpoints](#prompt-cache-breakpoints)) |
-| `--provider` | yes | `anthropic`, `bedrock`, `openai`, `fake` | Model provider (`bedrock` is Claude on Amazon Bedrock, signed with AWS credentials) |
+| `--provider` | yes | `anthropic`, `bedrock`, `openai`, `vanik`, `vanik-staging`, `fake` | Model provider (`bedrock` is Claude on Amazon Bedrock, signed with AWS credentials; `vanik` is the Vanik AI API and `vanik-staging` its staging deployment) |
 | `--replay` | yes | | JSON script of replies `--provider fake` replays ([Scripted runs](#scripted-runs)) |
 | `--model` | yes | | Model name, also `-m`. `provider/model` picks the provider too when neither `--provider`, `NARE_PROVIDER` nor `--base-url` names one ([Other tools' spellings](#other-tools-spellings)) |
 | `--base-url` | yes | | Override the provider endpoint (on `bedrock`, the Bedrock runtime endpoint) |
@@ -1981,7 +1981,8 @@ at decode time on the anthropic rail.
 
 `bash` runs with nare's environment minus the provider credentials nare reads
 for its own requests: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
-`OPENAI_API_KEY`, and on the bedrock rail the AWS credential variables:
+`OPENAI_API_KEY`, `VANIK_API_KEY`, `VANIK_STAGING_API_KEY`, and on the
+bedrock rail the AWS credential variables:
 `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`,
 `AWS_SECURITY_TOKEN`, `AWS_BEARER_TOKEN_BEDROCK`, `AWS_WEB_IDENTITY_TOKEN_FILE`,
 `AWS_CONTAINER_AUTHORIZATION_TOKEN` and `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`.
@@ -2370,6 +2371,7 @@ A time a rail or mode cannot measure is null:
 | --- | --- | --- | --- | --- |
 | openai, anthropic, bedrock | yes | measured | measured | measured |
 | openai, anthropic, bedrock | no | measured | null: the body is one response, with no first token apart from the rest | measured |
+| vanik, vanik-staging | either | measured | measured: every request is streamed on the wire | measured |
 | fake (`--replay`) | either | the reply's `timing`, else 0 | the reply's `timing`, else 0 with `--stream` and null without | the reply's `timing`, else 0 |
 
 `generation_seconds` follows from the other two on every rail. A summary
@@ -2484,12 +2486,19 @@ constrained. Transient means:
 | HTTP 429, 502, 503, 504, 524, 529 | `status` |
 | anthropic and bedrock rails: HTTP 500, which is Anthropic's `api_error` | `status` |
 | anthropic and bedrock rails: an `overloaded_error` sent mid-stream | `overloaded` |
+| vanik rails: an `event: error` frame mid-stream whose envelope says `retriable: true` | `stream` |
 
 Everything else is permanent and ends the run on the first attempt: a 400,
 401, 403, 404 or 422, any other status, a stream that finished but lacks its
 usage or stop reason, and an error frame inside an openai-rail stream, whose
 meaning nare cannot tell. On the openai rail a 500 is permanent, because
 behind a proxy it is as often a translation failure that resending repeats.
+
+On the vanik rails Vanik's error envelope, `{"code", "message", "retriable",
+"details"}`, has the last word: a response or stream error frame that says
+`retriable: false` is permanent whatever its status, so a `503` that Vanik
+calls final is not resent. An answer that is not an envelope, such as an edge
+error page, follows the table.
 
 The budget is per model request, not per run, so a long run that meets a
 failure every few turns does not run out early.
@@ -2603,7 +2612,9 @@ nare run --yes --jsonl --provider openai --capacity-queue \
 
 A provider or proxy can refuse a request for capacity before it dispatches
 anything: HTTP 429 with a capacity marker, such as LiteLLM's
-`max_parallel_requests` once its deployment is full. The model produced
+`max_parallel_requests` once its deployment is full, or Vanik's `429
+parallel_limit_exceeded` (the key's concurrency limit) and `503
+no_eligible_offer` (no host can serve the model now). The model produced
 nothing and nothing was charged, so waiting and sending the same request again
 is not a second attempt at the answer. `--capacity-queue` does exactly that.
 It is off by default, and it is not a retry: it has its own budget, `--request-retries 0`
@@ -2612,9 +2623,12 @@ keeps its meaning, and a refused request spends none of the retry budget.
 A refusal qualifies only when all of these hold:
 
 - the transport declares the marker. The openai rail declares
-  `max_parallel_requests`; the anthropic and bedrock rails declare none, so
+  `max_parallel_requests`; the vanik rails declare `parallel_limit_exceeded`
+  and `no_eligible_offer`; the anthropic and bedrock rails declare none, so
   they never queue;
-- it is HTTP 429 and its error text carries that marker;
+- it has a status the transport refuses for capacity with (429 on the openai
+  rail, 429 or 503 on the vanik rails) and its error text carries that marker.
+  The contract's `capacity_queue.refusals` lists each pair;
 - no response has started. On a streamed turn, nothing has reached the caller
   yet, so a refusal after the first stream item is never queued.
 
@@ -2643,6 +2657,8 @@ its own timestamp:
                          "refusals_limit": 50, "status": 429,
                          "reason": "max_parallel_requests"}}}
 ```
+
+`status` is the refusal's own: 503 for Vanik's `no_eligible_offer`.
 
 The `result` line and the session file carry `capacity_refusals` (the count over
 the session's life) and `capacity_wait_seconds`. Neither is part of `turns`,
@@ -2747,6 +2763,7 @@ refusal does (`status=error`, `stop_reason` null, not retried).
 | anthropic | `output_config: {"effort": LEVEL}` and `thinking: {"type": "adaptive"}` | No `budget_tokens`. Adaptive thinking is sent because Opus 4.7 and 4.8 do not think without it; where thinking is always on it is the same as omitting it |
 | bedrock | `output_config: {"effort": LEVEL}` and `thinking: {"type": "adaptive"}` | The same request as the anthropic rail, sent to Bedrock. Accepted by a self-hosted Bedrock-compatible endpoint; not yet confirmed against AWS Bedrock ([#301](https://github.com/ViviDynamics/nare/issues/301)) |
 | openai | `reasoning_effort: LEVEL` | Passed through. What a level means belongs to the server behind `--base-url`: one server may map an unknown level to its most expensive setting |
+| vanik, vanik-staging | `reasoning_effort: LEVEL`, with `max` sent as `xhigh` | Vanik's levels stop at `xhigh` and it refuses one it does not list. It maps each level onto the model's own |
 
 Current Claude models refuse a fixed thinking budget with a 400. The older
 models that still need one (for example Haiku 4.5) are reached with

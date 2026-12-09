@@ -579,7 +579,16 @@ def test_the_contract_advertises_the_queue() -> None:
         "refusals": "--capacity-refusals",
     }
     assert entry["default"]["enable"] is False
-    assert entry["providers"] == ["openai"]
+    assert entry["providers"] == ["openai", "vanik", "vanik-staging"]
+    vanik = [
+        {"status": 429, "marker": "parallel_limit_exceeded"},
+        {"status": 503, "marker": "no_eligible_offer"},
+    ]
+    assert entry["refusals"] == {
+        "openai": [{"status": 429, "marker": MARKER}],
+        "vanik": vanik,
+        "vanik-staging": vanik,
+    }
     flags = describe()["flags"]
     assert flags["--capacity-queue"] == {"takes_value": False, "choices": None}
     assert flags["--capacity-refusals"]["takes_value"] is True
