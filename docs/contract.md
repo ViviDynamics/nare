@@ -143,7 +143,7 @@ changing what an existing flag does, as version 4 did for `--allowed-tools`
 | `--output-schema` | yes | | Codex's `--schema`; also takes the schema inline, as JSON |
 | `--structured-output` | yes | `json_schema`, `json_object`, `tool_call` | Select supported answer encoding, on the anthropic, bedrock and openai rails ([Schema-constrained answers](#schema-constrained-answers)) |
 | `--max-tool-calls` | yes | | Run at most this many tool calls in this invocation ([Budgets and partial results](#budgets-and-partial-results)) |
-| `--max-corrections` | yes | | Share this many corrections across schema, read, command and work checks, default 1 ([Schema corrections](#schema-corrections)) |
+| `--max-corrections` | yes | | Share this many corrections across answer, schema, read, command and work checks, default 1 ([Schema corrections](#schema-corrections)) |
 | `--require-unchanged` | yes | | Check the contents and permissions of a file under the root, repeatable ([Work verification](#work-verification)) |
 | `--verify-command` | yes | | Check the final workspace with a trusted JSON argv ([Work verification](#work-verification)) |
 | `--verify-timeout` | yes | | Seconds per verifier attempt, default 30 ([Work verification](#work-verification)) |
@@ -151,6 +151,7 @@ changing what an existing flag does, as version 4 did for `--allowed-tools`
 | `--allow-check-in-root` | no | | Run a `--check-command` that names a file inside `--root` or an `--add-root` although the run allows `write`, `edit` or `bash`; needs `--check-command` ([A check from the command line](#a-check-from-the-command-line)) |
 | `--check-timeout` | yes | | How long `--check-command` may run on one answer, default 30 seconds ([A check from the command line](#a-check-from-the-command-line)) |
 | `--max-cutoffs` | yes | | Correct up to this many replies cut off at the output cap or by repeating one span, in this invocation ([Cut-off replies](#cut-off-replies)) |
+| `--require-answer` | no | | Require final text and correct missing tool calls ([Answer requirements](#answer-requirements)) |
 | `--require-commands` | no | | Require one exact shell command or numbered series from the current prompt ([Command requirements](#command-requirements)) |
 | `--require-reads` | yes | | Hold the final answer until the run has read at least this many distinct files ([Read requirements](#read-requirements)) |
 | `--require-read` | yes | | Hold the final answer until the run has read this path, relative to `--root`; repeatable ([Read requirements](#read-requirements)) |
@@ -659,7 +660,7 @@ has a kind, which says what a caller can do about it:
 | `commands_required` | `answer` | `error` | A required command has yet to run and the correction budget is spent |
 | `verification_failed` | `answer` | `error` | Work verification failed and the correction budget is spent |
 | `reads_required` | `answer` | `error` | A final answer came before the reads `--require-reads`, `--require-read` or `--require-cited-reads` demand, and the correction budget is spent |
-| `no_answer` | `answer` | `error` | The model sent reasoning and no answer, which is what a proxy that drops one of them produces |
+| `no_answer` | `answer` | `error` | The model sent reasoning alone, or `--require-answer` exhausted corrections for missing text or a missing tool call |
 | `interrupted` | `stopped` | `error` | SIGTERM or SIGINT stopped the run (see Run deadline and stop signals) |
 | null | `failure` | `error` | No completed response: the provider call raised (a transport failure, after any retries), or nare did. `failure` says which, and how (see [Provider failures](#provider-failures)) |
 | `mcp` | `failure` | `error` | An MCP server failed to start, list its tools, or close (see MCP tool sources) |
@@ -1808,10 +1809,11 @@ asyncio.run(main())
 | Option | Library default | Command line default | What it allows |
 | --- | --- | --- | --- |
 | `max_turns` | 50 | 50 (`--max-turns`) | Turns in this invocation |
-| `max_corrections` | 1 | 1 (`--max-corrections`) | Corrections for schema, read, command and work requirements, per run. A free correction does not count |
+| `max_corrections` | 1 | 1 (`--max-corrections`) | Corrections for answer, schema, read, command and work requirements, per run. A free correction does not count |
 | `max_cutoffs` | `None`: no correction, the run ends at the first cut-off reply | 2 (`--max-cutoffs`) | Corrections of replies cut off at the output cap or by repetition, per invocation |
 | `budget_wrapup` | `None`: no final answer turn, the run stops at its budget | `0.85` (`--budget-wrapup`, `NARE_BUDGET_WRAPUP`) | The share of a token or USD budget at which the next turn is the final answer turn ([Final answer turn before the budget](#final-answer-turn-before-the-budget)) |
 | `cache_read_weight` | `None`: a cache read counts in full | 1 (`--budget-cache-read-weight`, `NARE_BUDGET_CACHE_READ_WEIGHT`) | The weight a cache read token counts at against `budget_tokens` ([Cache reads at a weight](#cache-reads-at-a-weight)) |
+| `require_answer` | `False` | off (`--require-answer`) | Correct missing final text or a tool-use stop without a call |
 | `require_commands` | `False` | off (`--require-commands`) | Check one exact shell command or numbered series |
 | `verify`, `require_unchanged` | `None`, `()` | off (`--verify-command`, `--require-unchanged`) | Check the work before accepting an answer |
 | `require_reads`, `require_read` and `require_cited_reads` | 0, `()` and `()` | 0 and none (`--require-reads`, `--require-read`, `--require-cited-reads`) | Hold the final answer until N distinct files, each named path, or each path the answer cites, has been read |
@@ -2403,6 +2405,28 @@ any tool's input refuses every tool call in that reply.
 
 `nare contract` describes the check under `tool_arguments`, including
 `repeated_keys`.
+
+## Answer requirements
+
+Use `--require-answer` or `run(..., require_answer=True)` to require at
+least one non-whitespace character in the final text. On a completed turn
+with no calls, Nare requests a replacement for blank or reasoning-only
+replies. A `tool_use` stop without a call also needs a replacement, even if
+it included text. A real tool call can still arrive without any text.
+Refusals, cutoffs and provider schema failures keep their own handling.
+
+Each rejected turn counts toward usage and turn limits. Nare keeps it out
+of the saved conversation, output and caller checks. Streamed progress
+may already have appeared. The next turn retains completed tool results.
+Each replacement spends one shared `--max-corrections` allowance (default 1)
+and records kind `answer` with an `answer_correction` progress detail.
+Exhaustion ends the run with `error` and `no_answer`. A turn-limit summary
+or budget wrap-up cannot start another correction.
+
+The option is off by default. Without it, a run can accept blank text,
+and reasoning alone still ends with `no_answer`. The option checks for
+the presence of text. Use a schema or verifier to check its contents.
+`nare contract` describes this option under `answer_requirement`.
 
 ## Command requirements
 
@@ -3246,7 +3270,8 @@ alternative's errors.
 one run. The default, 1, is one correction and then `schema_violation`. A
 correction is free, and does not count against N, when the answer has fewer
 distinct errors than every earlier failing answer in the run. Free corrections
-need N above 1, and `--max-corrections` requires a schema, read, command or work check.
+need N above 1, and `--max-corrections` requires an answer, schema, read,
+command or work check.
 
 Each correction names the errors an earlier answer made that this one no longer
 makes, and asks the model to keep those fixes. The result's `budget` gains

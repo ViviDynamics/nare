@@ -1343,6 +1343,30 @@ def _correct_answer(
     return s
 
 
+_ANSWER_MISSING = "The last reply had no answer text."
+_CALL_MISSING = "The last reply signaled tool use but supplied no tool call."
+_ANSWER_HINT = " Return the complete answer. Do not repeat completed actions."
+
+
+def _hold_for_answer(s: Session, reason: str, limit: int) -> None:
+    """Keep any active schema constraint and charge the shared budget."""
+    granted = charge(s, [reason], limit, comparable=False, kind="answer")
+    if granted is None:
+        s.status = "error"
+        s.stop_reason = "no_answer"
+        s.error = reason
+        s.events.append(Event("error", reason))
+        return
+    append_user_text(s, reason + _ANSWER_HINT)
+    s.events.append(
+        Event(
+            "progress",
+            f"answer correction {granted.number} (charged)",
+            {"answer_correction": record(granted)},
+        )
+    )
+
+
 def _hold_for_commands(s: Session, hint: str, limit: int) -> None:
     """A correction must still offer tools. Never log the caller's command."""
     s.schema_retried = False
@@ -1485,6 +1509,8 @@ _NOTICES = frozenset(
     {
         QUESTION_NUDGE,
         TURN_LIMIT,
+        _ANSWER_MISSING + _ANSWER_HINT,
+        _CALL_MISSING + _ANSWER_HINT,
         *(WRAP_UP.format(n) for n in range(1, WRAP_UP_TURNS + 1)),
         *_CUTOFF_GUIDANCE.values(),
         *(guidance + _CALLS_NOT_RUN for guidance in _CUTOFF_GUIDANCE.values()),
@@ -1765,6 +1791,7 @@ async def step(
     capacity: CapacityQueue | None = None,
     diagnose: Check | None = None,
     sums: ToolSums | None = None,
+    require_answer: bool = False,
 ) -> Session:
     # As run() does: a caller that drives step() itself with a typo is told,
     # rather than getting elide.
@@ -1988,6 +2015,21 @@ async def step(
             max_corrections,
             comparable=False,
         )
+    # Account for the turn, but never save an unusable assistant message or
+    # let text from a missing tool call become validated partial output.
+    if (
+        require_answer
+        and not reply.tool_calls
+        and reply.stop_reason not in _UNFINISHED
+        and (reply.stop_reason == "tool_use" or not _final_text(reply.content).strip())
+    ):
+        s.events.append(_cost_event(usage, reply=reply))
+        s.stop_reason = reply.stop_reason
+        if stop_for_replaced_root(s, policy) or summary or wrapup:
+            return s
+        missing = _CALL_MISSING if reply.stop_reason == "tool_use" else _ANSWER_MISSING
+        _hold_for_answer(s, missing, max_corrections)
+        return s
     # A cut-off reply is corrected while the invocation's budget lasts. The
     # decision is made before the reply is kept: an empty one has nothing to
     # keep, and an empty assistant turn is one the vendors reject on resume.
@@ -2399,6 +2441,7 @@ async def _live_step(
     capacity: CapacityQueue | None = None,
     diagnose: Check | None = None,
     sums: ToolSums | None = None,
+    require_answer: bool = False,
 ) -> AsyncGenerator[Event, None]:
     queue: asyncio.Queue[Event] = asyncio.Queue()
     buffers: dict[Literal["progress", "thinking"], LiveText] = {
@@ -2441,6 +2484,7 @@ async def _live_step(
             cutoffs=cutoffs,
             reads=reads,
             commands=commands,
+            require_answer=require_answer,
             sums=sums,
             work=work,
             check=check,
@@ -2529,6 +2573,7 @@ async def _run(
     max_cutoffs: int | None = None,
     reads: ReadRequirement = NO_READS,
     commands: CommandCheck | None = None,
+    require_answer: bool = False,
     work: WorkCheck | None = None,
     check: Check | None = None,
     inbox: Callable[[], list[str]] | None = None,
@@ -2750,6 +2795,7 @@ async def _run(
                             cutoffs,
                             reads,
                             commands=commands,
+                            require_answer=require_answer,
                             sums=sums,
                             work=work,
                             check=check,
@@ -2782,6 +2828,7 @@ async def _run(
                         cutoffs=cutoffs,
                         reads=reads,
                         commands=commands,
+                        require_answer=require_answer,
                         sums=sums,
                         work=work,
                         check=check,
@@ -2872,6 +2919,7 @@ async def run(
     max_cutoffs: int | None = None,
     require_reads: int = 0,
     require_commands: bool = False,
+    require_answer: bool = False,
     verify: Check | None = None,
     require_unchanged: Sequence[str] = (),
     require_read: Sequence[str] = (),
@@ -2990,6 +3038,7 @@ async def run(
                     max_cutoffs=max_cutoffs,
                     reads=reads,
                     commands=commands,
+                    require_answer=require_answer,
                     work=work,
                     check=check,
                     diagnose=diagnose,

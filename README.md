@@ -458,6 +458,18 @@ such as `Policy()` to offer `write`, `edit` and `bash`; `approve` then gates eac
 call the policy allows.
 See [calling nare from Python](docs/contract.md#calling-nare-from-python).
 
+### Requiring an answer
+
+If a provider sometimes returns a successful response with no text, add
+`--require-answer` to request a replacement before reporting success.
+
+    nare run --tools none --require-answer "What is 19 + 23?"
+
+The default allowance is one correction. A second empty reply ends with
+`no_answer`. This also covers a tool-use stop that supplied no call.
+See [answer requirements](docs/contract.md#answer-requirements) for the
+shared budget and Python option.
+
 ### Checking shell commands
 
 When the exact invocation matters, add `--require-commands` to `nare run`.

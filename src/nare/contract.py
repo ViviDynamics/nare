@@ -346,6 +346,14 @@ def describe() -> dict[str, Any]:
             "stop_reason": "verification_failed",
             "budget": "--max-corrections",
         },
+        "answer_requirement": {
+            "flag": "--require-answer",
+            "argument": "require_answer",
+            "default": False,
+            "correction": {"kind": "answer", "budget": "--max-corrections"},
+            "event_detail": "answer_correction",
+            "stop_reason": "no_answer",
+        },
         "command_requirements": {
             "flag": "--require-commands",
             "argument": "require_commands",

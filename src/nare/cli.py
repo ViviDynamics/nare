@@ -472,10 +472,9 @@ def add_run_command_flags(run_parser: argparse.ArgumentParser) -> None:
         type=int,
         metavar="N",
         help=(
-            "allow N corrections across schema, reads, commands and verification "
-            "(default 1). A correction is free, and does not count, when the "
-            "answer has fewer distinct errors than any earlier one; free corrections "
-            "need N above 1. Each correction names the earlier fixes to keep"
+            "allow N corrections across answer, schema, read, command and work "
+            "checks (default 1). With N above 1 a schema correction is free "
+            "when the answer has fewer distinct errors than any earlier one"
         ),
     )
     run_parser.add_argument(
@@ -542,6 +541,12 @@ def add_run_command_flags(run_parser: argparse.ArgumentParser) -> None:
             "or repetition. 0 ends at the first cut "
             f"(default {CUTOFFS_DEFAULT})"
         ),
+    )
+    run_parser.add_argument(
+        "--require-answer",
+        action="store_true",
+        help="require nonblank answer text and correct a tool-use stop without "
+        "a call (shares --max-corrections)",
     )
     run_parser.add_argument(
         "--require-commands",
@@ -1988,11 +1993,12 @@ async def _execute(
     reads_required = bool(
         args.require_reads or args.require_read or args.require_cited_reads
     )
-    # All three checks spend the same correction budget.
+    # All completion checks spend the same correction budget.
     corrections_budget = (
         corrections_limit
         if schema is not None
         or reads_required
+        or args.require_answer
         or args.require_commands
         or args.verifier is not None
         or args.require_unchanged
@@ -2040,6 +2046,7 @@ async def _execute(
                 compaction_target=args.compaction_target,
                 require_reads=args.require_reads or 0,
                 require_commands=args.require_commands,
+                require_answer=args.require_answer,
                 verify=args.verifier,
                 require_unchanged=args.require_unchanged,
                 require_read=args.require_read or (),
@@ -2446,13 +2453,14 @@ def prepare_run(
         args.max_corrections is not None
         and schema is None
         and not reads_required
+        and not args.require_answer
         and not args.require_commands
         and args.verify_command is None
         and not args.require_unchanged
     ):
         raise ValueError(
             "--max-corrections requires --schema or a read requirement "
-            "or --require-commands or work verification"
+            "or --require-answer or --require-commands or work verification"
         )
     args.verifier = None
     if args.verify_command is not None:
