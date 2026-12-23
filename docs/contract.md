@@ -995,7 +995,20 @@ version](#what-changes-the-version)), so a caller that depends on one compares
 | `elide` (default) | Elide old tool results, then old `write` and `edit` inputs, toward 60% | `context` if the estimate still reaches the window |
 | `summary` | The model summarizes its turns before the last two, and the summary replaces them | When no summary was applied, elide exactly as `elide` does; then the same `context` stop |
 
-In `elide` mode every request is the one nare sent before the option existed.
+**MCP and caller tool results.** Some tools consume a cursor or have side
+effects. When eliding their results, Nare avoids suggesting a repeat call.
+Successful results under 256 characters usually stay intact. For longer
+results, Nare applies its redaction rules before taking up to 1,024 characters
+from the beginning, the end and lines whose first word is uncommon after
+an optional timestamp. The excerpts stay inside the original tool result.
+They can miss important values. Keep a separate record if you need every line.
+
+These excerpts share an 8,192-character limit, counting the marker and JSON
+escaping across the active transcript, including after a resume. The
+[numbered command](#numbered-commands) excerpts have a separate limit and
+get space first. New excerpts together use at most half the estimated space
+left in the window after elision. If the window later fills, even short
+receipts and saved excerpts can give way. A summary may replace them too.
 
 **When a summary is asked for.** All of these must hold: at least one whole
 turn lies between the task and the last two turns; those turns hold, by the

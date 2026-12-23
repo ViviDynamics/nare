@@ -679,6 +679,13 @@ changed; the compaction event counts the blocks removed. If estimated context
 still reaches the window, nare stops with `stop_reason=context` without
 calling the model. This character-based estimate can undercount; a provider
 can still reject context as `max_tokens`.
+
+Some tools hand out a page only once. When Nare shortens an MCP or caller
+tool result, it can keep the beginning, the end and uncommon lines from a
+repetitive log. Short receipts usually stay intact. These
+[excerpts](docs/contract.md#compaction-modes) can miss details or give way
+under pressure. Save important values as you go.
+
 With a configured base URL, window discovery uses `/v1/model/info` with a
 5 second timeout; failures use 32000. The lookup runs once per process for each
 gateway and model, failures included. Direct endpoints make no discovery request.
