@@ -42,6 +42,12 @@ jobs:
       - run: bin/build
         env:
           NARE_REQUIRE_SANDBOX: "1"
+      # A fresh install can resolve SDK 2.x while the project lock tests 1.x.
+      - name: Check Anthropic and Bedrock with the newer SDK
+        run: >-
+          uv run --locked --isolated --with 'anthropic[bedrock]==2.25.0'
+          python -m pytest -q tests/test_transport.py tests/test_bedrock_transport.py
+          tests/test_structured_anthropic.py
 
   sandbox-macos:
     # The Seatbelt profile has no other CI coverage. NARE_REQUIRE_SANDBOX makes a

@@ -490,6 +490,48 @@ async def test_a_turn_is_sigv4_signed_and_normalized_like_anthropic() -> None:
 
 
 @pytest.mark.usefixtures("aws_keys")
+@pytest.mark.parametrize(
+    "model",
+    [
+        "anthropic.claude-3-5-sonnet-20241022-v2:0",
+        OPUS,
+        "eu.anthropic.claude-haiku-4-5-20251001-v1:0",
+        "arn:aws:bedrock:us-east-1:1:inference-profile/global.anthropic.claude-opus-4-6-v1",
+        "global.anthropic.claude-sonnet-4-6",
+    ],
+)
+async def test_older_models_keep_the_bedrock_version_when_streaming(model: str) -> None:
+    captured: list[httpx2.Request] = []
+    t = build(model=model, streaming=True, http_client=server(captured, stream=True))
+    await t.turn(PROMPT, [], response_schema=SCHEMA)
+    (request,) = captured
+    assert request.headers["authorization"].startswith("AWS4-HMAC-SHA256")
+    body = json.loads(request.content)
+    assert body["anthropic_version"] == "bedrock-2023-05-31"
+    assert body["output_config"]["format"]["type"] == "json_schema"
+
+
+@pytest.mark.usefixtures("aws_keys")
+@pytest.mark.parametrize(
+    "model",
+    [
+        "global.anthropic.claude-opus-4-7",
+        "anthropic.claude-sonnet-5-6",
+        "arn:aws:bedrock:us-east-1:1:application-inference-profile/abc",
+    ],
+)
+async def test_other_bedrock_models_keep_the_installed_sdk_default(model: str) -> None:
+    captured: list[httpx2.Request] = []
+    client = AsyncAnthropicBedrock(aws_region="us-east-1", http_client=server(captured))
+    await client.messages.create(
+        model=model, max_tokens=64, messages=[{"role": "user", "content": "hi"}]
+    )
+    await build(model=model, http_client=server(captured)).turn(PROMPT, [])
+    original, actual = (json.loads(r.content) for r in captured)
+    assert actual["anthropic_version"] == original["anthropic_version"]
+
+
+@pytest.mark.usefixtures("aws_keys")
 async def test_effort_reaches_the_wire() -> None:
     captured: list[httpx2.Request] = []
     t = build(effort="high", http_client=server(captured))
@@ -658,6 +700,41 @@ async def test_streaming_decodes_the_aws_event_stream() -> None:
         reply.usage.cache_read,
         reply.usage.cache_write,
     ) == (7, 5, 3, 2)
+
+
+@pytest.mark.usefixtures("aws_keys")
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_failed_schema_discards_even_complete_tool_calls(streaming: bool) -> None:
+    reason = "schema_enforcement_failed"
+    events = [
+        {**e, "delta": {"stop_reason": reason, "stop_sequence": None}}
+        if e["type"] == "message_delta"
+        else e
+        for e in STREAM_EVENTS
+    ]
+    raw = json.dumps({**CANNED_BODY, "stop_reason": reason}).encode()
+    client = server([], stream=streaming, events=events, raw=raw)
+    reply = await build(streaming=streaming, http_client=client).turn(PROMPT, TOOLS)
+    assert reply.stop_reason == "schema_violation"
+    assert reply.content == []
+    assert reply.tool_calls == []
+    assert reply.usage.output == (5 if streaming else 50)
+
+
+@pytest.mark.usefixtures("aws_keys")
+async def test_an_open_tool_block_is_discarded_on_schema_failure() -> None:
+    events = [
+        {**e, "delta": {"stop_reason": "schema_enforcement_failed"}}
+        if e["type"] == "message_delta"
+        else e
+        for e in with_arguments(STREAM_EVENTS, '{"path": "unfinished')
+        if not (e["type"] == "content_block_stop" and e["index"] == 2)
+    ]
+    t = build(streaming=True, http_client=server([], stream=True, events=events))
+    reply = await t.turn(PROMPT, TOOLS)
+    assert reply.stop_reason == "schema_violation"
+    assert not reply.content and not reply.tool_calls
+    assert reply.usage.output == 5
 
 
 @pytest.mark.usefixtures("aws_keys")

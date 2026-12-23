@@ -655,7 +655,7 @@ has a kind, which says what a caller can do about it:
 | `timeout` | `limit` | `error` | Invocation's wall clock limit reached (`--timeout`; see Run deadline and stop signals) |
 | `tool_calls` | `limit` | `error` | Invocation's tool call cap reached (`--max-tool-calls`), and the model called a tool again after being told to answer |
 | `refusal` | `answer` | `error` | Provider refused to continue |
-| `schema_violation` | `answer` | `error` | A structured answer that fails once the run's correction budget is spent (`--max-corrections`, default one correction) |
+| `schema_violation` | `answer` | `error` | A structured answer failed after the correction budget was spent (`--max-corrections`, default one correction), or the provider failed schema enforcement without an answer schema to correct |
 | `commands_required` | `answer` | `error` | A required command has yet to run and the correction budget is spent |
 | `verification_failed` | `answer` | `error` | Work verification failed and the correction budget is spent |
 | `reads_required` | `answer` | `error` | A final answer came before the reads `--require-reads`, `--require-read` or `--require-cited-reads` demand, and the correction budget is spent |
@@ -3503,6 +3503,20 @@ The OpenAI rail also supports two explicit answer encodings on those same turns:
   Usage, refusal, truncation and streaming repetition handling are preserved.
 
 Anthropic and Bedrock support `json_schema` only. No mode is substituted silently.
+
+On these providers, [`schema_enforcement_failed`](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches)
+can end an HTTP 200 response. Nare counts the turn and usage, discards all
+of its content and runs none of its tools. This also applies if some JSON
+or a tool call looks complete. Live deltas may already have reached the
+caller. Only the final result establishes success.
+
+With an answer schema, this failure uses the same correction allowance as a
+local validation error. It always costs one correction if granted. The error
+code is `schema_enforcement_failed`. Once the allowance is spent, or if
+there is no answer schema, the run ends with `status` `error` and
+`stop_reason` `schema_violation`. A transport reply uses `schema_violation`
+for this stop reason too. The failed message stays out of the transcript
+on the correction turn and on resume.
 
 Two kinds of turn are constrained:
 

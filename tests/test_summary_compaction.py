@@ -383,6 +383,17 @@ async def test_a_refusal_is_not_applied_as_the_summary() -> None:
     assert s.status == "done"
 
 
+async def test_failed_schema_summary_counts_against_the_budget() -> None:
+    s = at_trigger()
+    failed = summary_reply("discard", stop_reason="schema_violation")
+    fake = FakeProvider([failed, text_reply("never sent")])
+    events = await drain(s, fake, compaction="summary", budget_usd=1.0)
+    [detail] = summary_events(events)
+    assert detail["status"] == "failed" and detail["text"] is None
+    assert s.summaries == [] and s.usage.output == failed.usage.output
+    assert len(fake.calls) == 1 and s.stop_reason == "budget"
+
+
 async def test_a_failed_summary_request_names_its_error_and_falls_back() -> None:
     elided, summarized = at_trigger(), at_trigger()
     plain = FakeProvider([text_reply("done")])
