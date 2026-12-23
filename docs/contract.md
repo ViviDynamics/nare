@@ -1120,6 +1120,17 @@ any of these conditions.
 A stream closes as soon as a check detects a loop. A finished reply that
 resumed varied text after repeating is judged by its final tail.
 
+For streaming Chat Completions, Nare also checks the arguments of each
+`read` call for a repeating tail once they exceed 4,096 characters. A match
+stops the entire reply as `repetition`, including any other tool calls.
+This argument check skips all other tools, so `write` and `edit` can carry
+repetitive file contents.
+
+When a Chat Completions reply contains tool calls, `cost.detail.argument_chars`
+lists the number of characters in each raw argument string in call order.
+This includes incomplete JSON up to the point the stream closed. The cost
+event omits the argument values.
+
 Each cut-off is a `progress` event with a `cutoff` detail (`kind`, the
 `output_tokens` the reply used, `attempt`, `limit`, `corrected`). The result
 records `cutoffs`, the session's count of cut-off replies over its life, and

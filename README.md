@@ -628,6 +628,10 @@ and the reply's tool calls do not run. Past N the run ends `error` with
 `stop_reason=max_tokens` or `repetition`. `result.cutoffs` counts the cut-off replies
 over the session's life, and `result.budget.used_cutoffs` the ones this invocation saw.
 
+In a Chat Completions stream, Nare also checks for repetition once a
+`read` call's arguments exceed 4,096 characters. This check skips `write`
+and `edit` because files can contain repetitive text.
+
 `--timeout SECONDS` bounds one `nare run` by wall clock. At the deadline, or on
 SIGTERM or SIGINT, nare stops the call in flight, kills the bash commands the
 run started, saves the session and writes the result line with

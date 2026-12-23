@@ -152,6 +152,8 @@ class Reply:
     # Set by a rail that measured the request; None from one that did not
     # (a caller's own transport), which the cost event reports as null.
     timing: Timing | None = None
+    # Raw argument lengths in tool-call order, including incomplete JSON.
+    argument_chars: list[int] | None = None
 
 
 @dataclass(frozen=True)
