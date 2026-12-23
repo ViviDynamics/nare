@@ -1097,13 +1097,28 @@ record once and return the complete answer. The reply's tool calls do not run,
 as they never do on a cut-off turn. An empty cut-off reply is not kept in the
 transcript.
 
-A reply is `repetition` when its last 2048 characters repeat one span of at
-most 256 characters (at least eight copies), or when the same test holds with
-each run of digits folded to one digit over the last 4096 characters, which
-catches a loop that counts upward. A stream is read only until the loop shows,
-so the output cap is not paid for. A reply that repeats and then closes is not
-flagged, and a long list of records that differ only in their numbers can be
-read as a loop (about 4 KB of them).
+A reply longer than 2,048 characters is `repetition` when its tail meets
+any of these conditions.
+
+- The last 2,048 characters repeat a span of at most 256 characters.
+- A short loop has occasional interruptions. The last 256 characters repeat
+  a span of at most 32 characters, and the last 2,048 characters contain at
+  least 14 non-overlapping copies of the final 128 characters.
+- A phrase repeats with changing separators and then settles into a cycle.
+  The last 512 characters match a cycle of at most 96 characters, with at
+  least eight complete copies. A 32-character fragment sampled near the
+  end must occur at least five times without overlap in each of the four
+  512-character blocks of the last 2,048 characters.
+- After each run of digits is folded to one digit, the last 4,096 characters
+  repeat a span of at most 256 characters. This catches a loop that counts
+  upward. Long lists of records that differ only in their numbers can also
+  trigger this check.
+- A passage of up to 4,096 characters repeats verbatim at least eight times,
+  with the last 4,096 characters matching the text one passage earlier.
+  Numbers must match exactly in this check.
+
+A stream closes as soon as a check detects a loop. A finished reply that
+resumed varied text after repeating is judged by its final tail.
 
 Each cut-off is a `progress` event with a `cutoff` detail (`kind`, the
 `output_tokens` the reply used, `attempt`, `limit`, `corrected`). The result
