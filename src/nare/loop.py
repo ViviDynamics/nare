@@ -81,6 +81,7 @@ from nare.tools import (
     route_deferred,
     tool_result,
 )
+from nare.totals import SUM_NOTICE, ToolSums
 from nare.transport import (
     CAPACITY_STATUS,
     Delta,
@@ -1437,8 +1438,8 @@ _NOTICES = frozenset(
         *(guidance + _CALLS_NOT_RUN for guidance in _CUTOFF_GUIDANCE.values()),
     }
 )
-# The notices whose end is filled in: the reads owed, the schema's complaints.
-_NOTICE_LEADS = (READS_HELD, VERIFY_HELD, CORRECTION_LEAD)
+# Notices with details specific to the turn.
+_NOTICE_LEADS = (READS_HELD, VERIFY_HELD, CORRECTION_LEAD, SUM_NOTICE)
 
 
 def loop_notice(text: str) -> bool:
@@ -1706,6 +1707,7 @@ async def step(
     compaction_target: float = TARGET,
     capacity: CapacityQueue | None = None,
     diagnose: Check | None = None,
+    sums: ToolSums | None = None,
 ) -> Session:
     # As run() does: a caller that drives step() itself with a typo is told,
     # rather than getting elide.
@@ -2111,6 +2113,7 @@ async def step(
     # name for a call that mcp_call ran, the call's own name otherwise.
     named: dict[str, str] = {}
     outcomes: dict[str, ToolOutcome] = {}
+    external_results: list[tuple[str, str]] = []
     requested = commands.pending if commands else None
     unanswered = "tool dispatch failed"
     try:
@@ -2195,6 +2198,8 @@ async def step(
                     on_outcome=partial(outcomes.__setitem__, call.id),
                     on_bash=commands.ran if commands else None,
                 )
+                if sums and to_run.name in policy.external and not result["is_error"]:
+                    external_results.append((to_run.name, result["content"]))
                 if (
                     commands
                     and isinstance(expected, CommandSeries)
@@ -2283,6 +2288,8 @@ async def step(
         # unapproved or malformed ask came back as an error and asked nothing.
         s.status = "blocked"
         s.questions = questions_from(reply.tool_calls)
+    if sums and external_results and (notice := sums.update(external_results)):
+        append_user_text(s, notice)
     return s
 
 
@@ -2312,6 +2319,7 @@ async def _live_step(
     compaction_target: float = TARGET,
     capacity: CapacityQueue | None = None,
     diagnose: Check | None = None,
+    sums: ToolSums | None = None,
 ) -> AsyncGenerator[Event, None]:
     queue: asyncio.Queue[Event] = asyncio.Queue()
     buffers: dict[Literal["progress", "thinking"], LiveText] = {
@@ -2354,6 +2362,7 @@ async def _live_step(
             cutoffs=cutoffs,
             reads=reads,
             commands=commands,
+            sums=sums,
             work=work,
             check=check,
             diagnose=diagnose,
@@ -2580,6 +2589,7 @@ async def _run(
     # Per invocation too, for the same reason.
     tool_calls = ToolCallLimit(max_tool_calls) if max_tool_calls is not None else None
     cutoffs = CutoffLimit(max_cutoffs) if max_cutoffs is not None else None
+    sums = ToolSums.requested(session.request) if policy.external else None
     # Per run, as the limits above: a caller's queue is only its configuration.
     capacity = fresh_queue(capacity)
     summary_tier = SummaryTier() if compaction == "summary" else None
@@ -2661,6 +2671,7 @@ async def _run(
                             cutoffs,
                             reads,
                             commands=commands,
+                            sums=sums,
                             work=work,
                             check=check,
                             diagnose=diagnose,
@@ -2692,6 +2703,7 @@ async def _run(
                         cutoffs=cutoffs,
                         reads=reads,
                         commands=commands,
+                        sums=sums,
                         work=work,
                         check=check,
                         diagnose=diagnose,

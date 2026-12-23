@@ -2497,8 +2497,8 @@ def prepare_run(
         # A spent budget can skip run() entirely on resume.
         session.output = None
         session.verification = {"status": "unchecked"}
+    session.request = getattr(args, "task_prompt", session.request)
     if args.require_commands:
-        session.request = getattr(args, "command_prompt", session.request)
         CommandCheck.build(session.request, bash="bash" in policy.tools)
         session.output = None
     adopt_system(args, session)
