@@ -118,6 +118,48 @@ async def test_an_openai_stream_that_loops_in_reasoning_is_stopped_too() -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("channel", ["content", "reasoning_content"])
+async def test_a_stream_repeating_a_whole_passage_is_closed_early(channel: str) -> None:
+    # The runaway GLM stream had a 1,779-character cycle. Recreate its size
+    # and irregular boundaries without keeping any of the original response.
+    passage = "".join(f"Check setting {i:04x}.\n" for i in range(100))[:1779]
+    text = "Looking at the settings.\n" + passage * 100
+    frames = [
+        sse({"choices": [{"delta": {channel: text[i : i + 23]}}]})
+        for i in range(0, len(text), 23)
+    ]
+    body = Counted(frames)
+
+    reply = await openai_transport(stream_handler(body), streaming=True).turn(
+        user(), []
+    )
+
+    assert reply.stop_reason == "repetition"
+    assert 8 * len(passage) <= body.pulled * 23 < 12 * len(passage)
+    assert body.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel", ["content", "reasoning_content"])
+async def test_short_phrases_can_change_period_mid_stream(channel: str) -> None:
+    phrase = "I will check the pending operation again now."
+    text = "".join(phrase + ending for ending in (" ... ", " ", "\n", "\n\n") * 9)
+    text += (phrase + " ... ") * 80
+    body = Counted(
+        [
+            sse({"choices": [{"delta": {channel: text[i : i + 13]}}]})
+            for i in range(0, len(text), 13)
+        ]
+    )
+    reply = await openai_transport(stream_handler(body), streaming=True).turn(
+        user(), []
+    )
+    assert reply.stop_reason == "repetition"
+    assert body.pulled * 13 < 3300
+    assert body.closed
+
+
+@pytest.mark.asyncio
 async def test_a_stream_that_drops_on_a_loop_is_repetition_not_a_retry() -> None:
     # No final marker: a dropped connection would normally be resent, but a
     # resend of a looping reply loops again, so the reply is reported as the
