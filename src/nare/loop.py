@@ -94,6 +94,7 @@ from nare.transport import (
     Transient,
     Transport,
     capacity_refusal,
+    context_rejection,
     provider_failure,
     transient,
 )
@@ -1782,11 +1783,6 @@ async def step(
         return s
     input_messages = len(s.messages)
     input_chars = context_chars(s.messages, image_input=policy.image_input)
-    model_messages = (
-        s.messages
-        if policy.image_input
-        else _without_images(s.messages, policy.image_model)
-    )
     offered = policy.schemas()
     # A summary keeps this turn's tools on the wire, so the request's prefix
     # matches the turn before it: signed thinking binds to the tools array, and
@@ -1824,7 +1820,7 @@ async def step(
 
     emitted = _Emitted()
 
-    async def attempt() -> Reply:
+    async def attempt(model_messages: list[Message]) -> Reply:
         if streamed:
             reply = None
             async with aclosing(
@@ -1860,16 +1856,54 @@ async def step(
             else transport.turn(model_messages, offered)
         )
 
-    reply = await _with_retries(
-        s,
-        transport,
-        attempt,
-        retry,
-        on_event,
-        capacity=capacity,
-        emitted=emitted,
-        constrained=constrained,
-    )
+    async def request(messages: list[Message]) -> Reply:
+        if not policy.image_input:
+            messages = _without_images(messages, policy.image_model)
+        return await _with_retries(
+            s,
+            transport,
+            partial(attempt, messages),
+            retry,
+            on_event,
+            capacity=capacity,
+            emitted=emitted,
+            constrained=constrained,
+        )
+
+    try:
+        reply = await request(s.messages)
+    except Exception as exc:
+        if not retry.retries or emitted.any or not context_rejection(exc):
+            raise
+        # Try a single smaller input. Copy the command references with the
+        # messages so elision can still recognize the exact result blocks.
+        messages, command_results = deepcopy(
+            (s.messages, commands.results if commands else [])
+        )
+        reduced = compact(
+            replace(s, messages=messages),
+            context_window,
+            image_input=policy.image_input,
+            point=point,
+            command_results=command_results,
+            rejected=True,
+        )
+        if reduced is None or reduced.after >= reduced.before:
+            raise
+        reply = await request(messages)
+        # Commit only after a reply. A second refusal or cancellation must
+        # leave the original history available for resume.
+        s.messages = messages
+        if commands:
+            commands.results = command_results
+        input_chars = context_chars(messages, image_input=policy.image_input)
+        s.events.append(
+            Event(
+                "progress",
+                "provider rejected context, " + _compaction_text(reduced),
+                {"compaction": asdict(reduced), "context_recovery": True},
+            )
+        )
     s.last_input_tokens = (
         reply.usage.input + reply.usage.cache_read + reply.usage.cache_write
     )

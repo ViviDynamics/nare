@@ -186,11 +186,40 @@ class ProviderStatusError(RuntimeError):
     """A provider answered a model request with an HTTP error status."""
 
     def __init__(
-        self, message: str, *, status_code: int, retry_after: str | None = None
+        self,
+        message: str,
+        *,
+        status_code: int,
+        retry_after: str | None = None,
+        code: str | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.retry_after = retry_after
+        self.code = code
+
+
+def context_rejection(exc: Exception) -> bool:
+    """Only an explicit input refusal. Error text may quote the prompt."""
+    if getattr(exc, "status_code", None) not in (400, 422):
+        return False
+    if isinstance(exc, ProviderStatusError):
+        return exc.code in (
+            "context_length_exceeded",
+            "context_window_exceeded",
+            "prompt_too_long",
+        )
+    # The Messages SDK exposes the error object or its enclosing response.
+    body = getattr(exc, "body", None)
+    if not isinstance(body, dict):
+        return False
+    error = body.get("error", body)
+    return (
+        isinstance(error, dict)
+        and error.get("type") == "invalid_request_error"
+        and isinstance(error.get("message"), str)
+        and error["message"].startswith("prompt is too long:")
+    )
 
 
 # A capacity refusal: the provider turned the request away before dispatch, so

@@ -939,6 +939,36 @@ turns; a file without it loads with 0. `nare contract` advertises the cap under
 `tool_call_limit`. The flag, the stop reason, the budget keys and the session
 field are additive and keep the contract version.
 
+### Context recovery
+
+The provider can reject a prompt that looked small enough locally. Before
+any streamed text or thinking arrives, Nare recognizes these HTTP 400 or
+422 responses.
+
+* Chat Completions returns `context_length_exceeded`,
+  `context_window_exceeded` or `prompt_too_long` in `error.code` or, if
+  absent, `error.type`.
+* Messages returns an `invalid_request_error` whose message starts with
+  `prompt is too long:`.
+
+With retries enabled, Nare can make **one smaller request per turn** even
+below the compaction trigger. It applies the usual elision rules, including
+the two protected recent turns, to a copy. It aims for the target divided
+by the trigger, normally 75% of the rejected estimate, capped at the usual
+target. It keeps the same tools and answer constraints. It runs no tool,
+approval or summary call to do this, even in summary mode.
+
+If the estimate does not shrink, the original failure stands. If the
+smaller request fails, its failure is reported and the history from before
+the recovery is kept for resume. After a reply, the shorter history is
+saved and a `progress` event carries `detail.context_recovery=true` and
+`detail.compaction`. Estimates cannot guarantee a fit.
+
+The changed input is a new model request with its own transient retry
+budget. Only transient resends increment `retries`. The rejected input adds
+no usage or turn. Set `--request-retries 0` to disable both recovery and
+transient retries.
+
 ### Compaction modes
 
     nare run --yes --jsonl --compaction summary --session run.json "..."
@@ -2693,7 +2723,9 @@ constrained. Transient means:
 | anthropic and bedrock rails: HTTP 500, which is Anthropic's `api_error` | `status` |
 | anthropic and bedrock rails: an `overloaded_error` sent mid-stream | `overloaded` |
 
-Everything else is permanent and ends the run on the first attempt: a 400,
+An explicit prompt length refusal can trigger
+[context recovery](#context-recovery) with a smaller input.
+Other failures are permanent and end the run on the first attempt, including a 400,
 401, 403, 404 or 422, any other status, a stream that finished but lacks its
 usage or stop reason, and an error frame inside an openai-rail stream, whose
 meaning nare cannot tell. On the openai rail a 500 is permanent, because

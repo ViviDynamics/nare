@@ -214,6 +214,12 @@ timeout, a dropped connection, a stream that ends early, or HTTP 429, 502,
 retry is a `progress` event, and the `result` line counts them in `retries`.
 See [provider retries](docs/contract.md#provider-retries-and-the-request-timeout).
 
+If the provider says the prompt is too long before it starts answering,
+Nare can shorten older tool history and try once with a smaller request.
+It keeps the last two turns and never repeats a tool call to recover.
+`--request-retries 0` disables this fallback. See
+[context recovery](docs/contract.md#context-recovery).
+
 A provider or proxy that refuses a request for capacity before it dispatches
 anything (HTTP 429 with a capacity marker) can be waited out with
 `--capacity-queue`, which resends the same request. It is off by default and is

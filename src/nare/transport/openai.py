@@ -716,9 +716,19 @@ class OpenAITransport:
         """
         status = response.status_code
         hint = CACHE_BREAKPOINTS_HINT if self.cache_breakpoints and status < 500 else ""
+        code = None
+        if status in (400, 422):
+            try:
+                body = response.json()
+            except (ValueError, RecursionError):
+                body = None
+            error = body.get("error") if isinstance(body, dict) else None
+            if isinstance(error, dict):
+                code = error.get("code") or error.get("type")
         return ProviderStatusError(
             f"chat completion failed with HTTP {status}: {error_body(response)}{hint}",
             status_code=status,
+            code=code if isinstance(code, str) else None,
             retry_after=response.headers.get("retry-after"),
         )
 
