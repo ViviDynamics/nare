@@ -2360,8 +2360,13 @@ that may share a turn. Say `one at a time` or `one by one` to wait for
 each result. Nare reports the next expected command after each batch.
 Asking to read the results before writing holds `write` and `edit` until
 the final result has returned. A separate reminder then asks the model to
-preserve the requested format. It leaves tool output intact and does not
-check the resulting file.
+preserve the requested format. Nare does not check the resulting file.
+
+When compaction elides a successful numbered command's long output, Nare
+can keep up to the first and last 128 characters after redaction. Excerpts
+stay in their original tool results and share a limit of 4,096 JSON-encoded
+characters. They can disappear when space runs out. A summary can also
+replace them. Save important output separately if you need it in full.
 
 ### What counts
 

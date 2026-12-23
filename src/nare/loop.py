@@ -29,7 +29,7 @@ from nare import mcp_defer as deferral
 from nare.accounting import Prices, finite_number, turn_usage
 from nare.caller_tools import Tool, external_tools
 from nare.capacity import Change, Grant, RouteLimiter
-from nare.commands import CommandCheck
+from nare.commands import CommandCheck, CommandSeries
 from nare.compact import (
     COMPACTION_DEFAULT,
     COMPACTION_MODES,
@@ -1675,7 +1675,13 @@ async def step(
                 capacity=capacity,
             )
     if report is None:
-        report = compact(s, context_window, image_input=policy.image_input, point=point)
+        report = compact(
+            s,
+            context_window,
+            image_input=policy.image_input,
+            point=point,
+            command_results=commands.results if commands else (),
+        )
     if report is not None:
         report = replace(report, mode=compaction)
         s.events.append(
@@ -2083,6 +2089,7 @@ async def step(
                 to_run = call if routed is None else routed.call
                 assert to_run is not None
                 named[call.id] = to_run.name
+                expected = commands.pending if commands else None
                 result = await dispatch(
                     to_run,
                     policy,
@@ -2095,13 +2102,21 @@ async def step(
                 )
                 if (
                     commands
-                    and commands.pending
+                    and isinstance(expected, CommandSeries)
+                    and commands.pending is not expected
+                    and not result["is_error"]
+                ):
+                    commands.results.append(result)
+                if (
+                    commands
+                    and expected
+                    and commands.pending is expected
                     and call.name == "bash"
-                    and call.args.get("command") == commands.pending.text
+                    and call.args.get("command") == expected.text
                 ):
                     # The call did not run (e.g. approval denied). Later calls
                     # were checked assuming this step would have run.
-                    problem = commands.pending.hint
+                    problem = expected.hint
                 results.append(result)
                 if "image" in result:
                     image = result["image"]

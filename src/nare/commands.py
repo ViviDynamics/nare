@@ -7,8 +7,9 @@ not arbitrary shell rewrites. Permissions and sandboxing remain independent.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 from nare.shell_words import _commands
 from nare.tools import READ_ONLY_TOOLS
@@ -184,6 +185,8 @@ class CommandCheck:
     """Progress belongs to one invocation, never to the transcript."""
 
     pending: ExactCommand | CommandSeries | None
+    # References to actual blocks, since providers may reuse tool call IDs.
+    results: list[dict[str, Any]] = field(default_factory=list, repr=False)
 
     @classmethod
     def build(cls, request: str | None, *, bash: bool) -> CommandCheck:

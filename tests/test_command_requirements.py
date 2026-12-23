@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,7 @@ from fake_provider import (
 )
 from nare import Policy, new_session, run
 from nare.cli import main
-from nare.session import Session, dumps, loads, reopen
+from nare.session import Session, Usage, dumps, loads, reopen
 from nare.transport import Reply
 
 SERIES = (
@@ -360,3 +361,45 @@ async def test_ambiguous_or_invalid_requirements_never_silently_downgrade(
 ) -> None:
     with pytest.raises(ValueError, match="require-commands"):
         await drive(tmp_path, task, [])
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_numbered_results_keep_edges_inside_tool_blocks_when_elided(
+    tmp_path: Path, stream: bool
+) -> None:
+    (tmp_path / "log.py").write_text(
+        "import sys\nn = sys.argv[1]\nprint('FIRST-' + n)\n"
+        "print('API_KEY=syntheticfixture987654321')\n"
+        "print('x' * 4900)\nprint('LAST-' + n)\n"
+    )
+    task = (
+        "Run python3 log.py N for each N from 1 through 6, one at a time. "
+        "Read all results before writing."
+    )
+    # Reused tool IDs must not turn unrelated output into a selected result.
+    (tmp_path / "other.py").write_bytes((tmp_path / "log.py").read_bytes())
+    steps = [
+        bash("python3 other.py setup"),
+        *[bash(f"python3 log.py {i}") for i in range(1, 7)],
+    ]
+    s = await drive(
+        tmp_path,
+        task,
+        [*[replace(step, usage=Usage()) for step in steps], text_reply("Saved")],
+        stream=stream,
+        context_window=5500,
+    )
+    assert s.status == "done"
+    results = [
+        b["content"]
+        for m in s.messages
+        for b in m.content
+        if b["type"] == "tool_result"
+    ]
+    assert results[0].startswith("[elided by nare:") and "LAST-setup" not in results[0]
+    assert results[1].startswith("[elided by nare:")
+    assert "syntheticfixture" not in results[1]
+    assert len(results[1]) < 512
+    for i, text in enumerate(results[1:], 1):
+        assert f"FIRST-{i}" in text and f"LAST-{i}" in text
+    assert all("LAST-" not in b.get("text", "") for m in s.messages for b in m.content)

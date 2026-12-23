@@ -9,6 +9,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal
 
+from nare.events import redact
 from nare.session import (
     Message,
     Session,
@@ -20,6 +21,9 @@ from nare.session import (
 
 PREFIX = "[elided by nare:"
 SUMMARY_PREFIX = "[summary by nare:"
+_EXCERPT = " Excerpt follows.]\n"
+_RERUN = " Rerun the tool if you need it.]"
+_EXCERPT_LIMIT = 4096
 
 # Compaction starts at TRIGGER of the window and elision stops at TARGET.
 TRIGGER = 0.8
@@ -192,6 +196,7 @@ def compact(
     *,
     image_input: bool = True,
     point: CompactionPoint = DEFAULT_POINT,
+    command_results: Sequence[dict[str, Any]] = (),
 ) -> CompactionReport | None:
     before = estimate(s, image_input=image_input)
     if before < window * point.trigger:
@@ -205,6 +210,8 @@ def compact(
         for b in m.content
         if b.get("type") == "tool_use"
     }
+    selected = {id(block) for block in command_results}
+    excerpts: list[tuple[dict[str, Any], str]] = []
     elided = 0
     thinking = 0
     turn = 0
@@ -228,12 +235,22 @@ def compact(
                 content.startswith(PREFIX) and not (image_input and "image" in block)
             ):
                 continue
-            stub = (
-                f"{PREFIX} {len(content)} chars of output from turn {turn}. "
-                "Rerun the tool if you need it.]"
-            )
+            header = f"{PREFIX} {len(content)} chars of output from turn {turn}."
+            stub = header + _RERUN
             if len(stub) >= len(content) and not (image_input and "image" in block):
                 continue
+            if id(block) in selected and len(content) > 512:
+                # Redact while matches still have both boundaries. Never move
+                # tool output into a user instruction or copy the whole log.
+                clean = redact(content)
+                edges = (
+                    clean
+                    if len(clean) <= 256
+                    else clean[:128] + "\n[...]\n" + clean[-128:]
+                )
+                preview = header + _EXCERPT + edges
+                if len(json.dumps(preview)) < len(json.dumps(content)):
+                    excerpts.append((block, preview))
             block["content"] = stub
             if image_input:
                 block.pop("image", None)
@@ -243,6 +260,33 @@ def compact(
         s, window, protected_from, image_input=image_input, point=point
     )
     thinking += dropped
+    # Two protected turns alone can exceed the target. Allow at most half of
+    # the headroom left in the window after ordinary elision. Count JSON
+    # escaping as the estimator does, across the whole sequence.
+    if excerpts:
+        room = math.floor(2 * (window - estimate(s, image_input=image_input)))
+        used = sum(
+            len(json.dumps(b["content"]))
+            for b in command_results
+            if b["content"].startswith(PREFIX) and _EXCERPT in b["content"]
+        )
+        for block, preview in reversed(excerpts):
+            cost = len(json.dumps(preview))
+            extra = cost - len(json.dumps(block["content"]))
+            if 0 < extra <= room and used + cost <= _EXCERPT_LIMIT:
+                block["content"] = preview
+                room -= extra
+                used += cost
+    # Earlier excerpts are expendable if a later turn fills the window.
+    if selected and estimate(s, image_input=image_input) >= window:
+        for i, message in enumerate(s.messages[:protected_from]):
+            for block in message.content:
+                if id(block) in selected and block["content"].startswith(PREFIX):
+                    header, sep, _ = block["content"].partition(_EXCERPT)
+                    if sep:
+                        block["content"] = header + _RERUN
+                        elided += 1
+                        thinking += _drop_thinking(s, i)
     # A model-written summary, when the mode asks for one, is planned by
     # plan_summary(), applied by apply_summary() and requested by loop.step().
     return (

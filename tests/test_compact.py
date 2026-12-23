@@ -95,6 +95,32 @@ def test_oldest_elision_preserves_protected_blocks_and_pairs() -> None:
     assert compact(s, 8000) is None  # no repeated stubbing
 
 
+def test_command_excerpts_account_for_escaping_and_give_way_to_later_turns() -> None:
+    s = new_session("go")
+    s.messages = transcript()
+    results = [s.messages[i].content[0] for i in (2, 4)]
+    for block in results:
+        # Each edge character costs 12 characters in the JSON estimate.
+        block["content"] = "\U0001f40d" * 128 + "x" * 2000 + "\U0001f40d" * 128
+    tight = copy.deepcopy(s)
+    report = compact(s, 8000, command_results=results)
+    assert report is not None and report.elided == 2
+    kept = [b["content"] for b in results if "Excerpt follows." in b["content"]]
+    assert len(kept) == 1 and 2048 < len(json.dumps(kept[0])) <= 4096
+    assert report.after == estimate(s)
+
+    # With less room the ordinary stubs still fit. Both paths must use them,
+    # even if an earlier compaction already kept an excerpt.
+    assert compact(
+        tight, 4800, command_results=[tight.messages[i].content[0] for i in (2, 4)]
+    )
+    assert estimate(tight) < 4800 < estimate(s)
+    again = compact(s, 4800, command_results=results)
+    assert again is not None and again.after == estimate(s) < 4800
+    assert s.messages == tight.messages
+    assert all("Rerun the tool" in b["content"] for b in results)
+
+
 def test_below_threshold_leaves_transcript_intact() -> None:
     s = new_session("go")
     s.messages = transcript()
