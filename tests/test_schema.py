@@ -140,6 +140,39 @@ def test_nested_documents_are_one_document() -> None:
     assert extract_json('Result: {"a": {"b": [1]}} ok') == {"a": {"b": [1]}}
 
 
+@pytest.mark.parametrize(
+    ("text", "closer", "where"),
+    [
+        ('labels": ["fruit", "other"]}', "}", "line 1, column 28"),
+        (' ["fruit", "other"] \r\n  }', "}", "line 2, column 3"),
+        ('{"name": "ada"}]', "]", "line 1, column 16"),
+        ('answer": {"name": "ada"}\n} More text.', "}", "line 2, column 1"),
+        ('value": [1], "note": "a } inside a string"\n}', "}", "line 2, column 1"),
+        ('{"name": "ada"}, null, 3\n]', "]", "line 2, column 1"),
+        ('names": ["ada"],\n}', "}", "line 2, column 1"),
+    ],
+)
+def test_a_value_inside_a_document_missing_its_start_is_refused(
+    text: str, closer: str, where: str
+) -> None:
+    with pytest.raises(ValueError) as caught:
+        extract_json(text)
+
+    assert f"unmatched {closer!r} at {where}" in str(caught.value)
+    assert "resend the whole answer" in str(caught.value)
+
+
+def test_closers_in_strings_or_prose_do_not_disqualify_an_answer() -> None:
+    assert extract_json('Result: ["}"], with ] in the note.') == ["}"]
+    assert extract_json('Result: {"a": "]"}, 2 items were skipped.') == {"a": "]"}
+    assert extract_json('Result: [1], "}" means close.') == [1]
+
+
+def test_a_cut_off_fragment_cannot_supply_a_partial_answer() -> None:
+    with pytest.raises(ValueError, match="unmatched"):
+        extract_json('names": ["ada"]}', cut_off=True)
+
+
 def test_two_documents_are_refused_naming_both_positions() -> None:
     with pytest.raises(ValueError, match="two JSON documents") as caught:
         extract_json('{"a": 1} {"a": 2}')

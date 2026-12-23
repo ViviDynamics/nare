@@ -3461,6 +3461,16 @@ refusal says which it was, so the correction turn tells the model what to fix:
 | Text after the document that starts a document the answer ends inside | `the answer has text after the JSON document that starts an incomplete JSON document at character N` |
 | A document with an object that repeats a key, at any depth, on any of the routes above | `findings[0].scope: duplicate key: file`, one clause per repeat, naming the key and the path to its object (`duplicate key: a` at the root). The answer is not read with the last value of the repeated key |
 
+If the opening characters of a reply go missing, a nested value can look like
+a complete answer. For example, `labels": ["fruit", "other"]}` contains a valid
+array, but the unmatched `}` signals a damaged document. When extracting JSON
+from prose, nare checks for a stray `}` or `]` after the value, including
+after intervening scalar members. It stops at prose and ignores brackets
+inside strings. An unmatched closing bracket produces `invalid_json` with its
+line and column. The usual correction allowance applies, and the model is
+asked to resend the whole answer. The inner value cannot become output or
+reach a caller's answer checks.
+
 Character positions count from 0 in the final turn's text; lines and columns
 count from 1. Prose after the document may hold braces or brackets that are not
 JSON (`{braces}`); one that does decode, such as a citation `[1]`, counts as a

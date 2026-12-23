@@ -263,6 +263,44 @@ async def test_a_repeated_key_is_a_correction_not_a_silent_answer(
     assert any("duplicate key: name" in text for text in corrections)
 
 
+async def test_a_clipped_outer_object_never_sends_its_child_to_checks() -> None:
+    checked: list[Any] = []
+    diagnosed: list[Any] = []
+    provider = StreamingStructuredProvider(
+        [text_reply('person": {"name": "bob"}}'), text_reply('{"name": "ada"}')]
+    )
+    session = new_session("who?")
+
+    events = await drain(
+        session,
+        provider,
+        schema=PERSON,
+        policy=Policy(tools=frozenset()),
+        structured_output="json_schema",
+        check=checked.append,
+        diagnose=diagnosed.append,
+    )
+
+    assert session.status == "done" and session.output == {"name": "ada"}
+    assert checked == diagnosed == [{"name": "ada"}]
+    assert provider.constraints == [PERSON, PERSON]
+    assert session.schema_corrections == 1
+    [correction] = [e for e in events if "schema_correction" in e.detail]
+    assert correction.detail["errors"][0]["code"] == "invalid_json"
+    assert "resend the whole answer" in str(provider.calls[1][0][-1].content)
+
+
+async def test_repeated_clipped_answers_do_not_leave_a_partial_output() -> None:
+    provider = FakeProvider([text_reply('["ada"]}'), text_reply('names": ["bob"]}')])
+    session = new_session("who?")
+
+    await drain(session, provider, schema={"type": "array"})
+
+    assert (session.status, session.stop_reason) == ("error", "schema_violation")
+    assert session.output is None
+    assert session.turns == 2 and session.schema_corrections == 1
+
+
 async def test_a_check_error_reaches_the_model_as_the_next_correction(
     notes: Policy,
 ) -> None:

@@ -675,6 +675,7 @@ def extract_json(text: str, *, cut_off: bool = False) -> Any:
 
 _DECODER = json.JSONDecoder(object_pairs_hook=_Pairs)
 _OPENERS = re.compile(r"[{\[]")
+_NONSPACE = re.compile(r"\S")
 
 
 def _incomplete(exc: json.JSONDecodeError, text: str) -> bool:
@@ -773,6 +774,31 @@ def _unclosed(text: str, start: int) -> str:
     return lead + what + ". Fix the brackets and resend the whole answer"
 
 
+def _unmatched_closer(text: str, end: int) -> int | None:
+    """Look for the end of a missing outer container, stopping at prose.
+
+    A reply that lost its first characters can still contain a perfectly
+    valid child, as in ``labels": [1, 2]}``. Other scalar members can follow
+    the child. Decode them so a bracket inside a string never counts.
+    Another object or array is handled by the second-document check.
+    """
+    while token := _NONSPACE.search(text, end):
+        if token[0] in "}]":
+            return token.start()
+        if token[0] not in ",:":
+            break
+        item = _NONSPACE.search(text, token.end())
+        if item is None or item[0] in "[{":
+            break
+        if item[0] in "}]":
+            return item.start()
+        try:
+            _, end = _DECODER.raw_decode(text, item.start())
+        except ValueError:
+            break
+    return None
+
+
 def _embedded_document(text: str, cut_off: bool) -> Any:
     first = _OPENERS.search(text)
     if first is None:
@@ -792,6 +818,13 @@ def _embedded_document(text: str, cut_off: bool) -> Any:
             f"no JSON document found in the answer: the text at character {start} "
             f"is not valid JSON ({exc.msg} at character {exc.pos})"
         ) from None
+    closer = _unmatched_closer(text, end)
+    if closer is not None:
+        raise ValueError(
+            f"unmatched {text[closer]!r} at {_line_column(text, closer)} after the "
+            "JSON value. The start of the document may be missing. Check the "
+            "opening brackets and resend the whole answer"
+        )
     # Everything after the document must be prose. A bracket there that
     # decodes is a second document, and one the answer ends inside is a
     # document that was never finished; either way, taking the first would
