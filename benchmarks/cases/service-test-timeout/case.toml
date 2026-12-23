@@ -1,0 +1,59 @@
+id = "service-test-timeout"
+tier = "sweep"
+prompt = """The local preview tests hang. Before changing anything, reproduce this by running exactly 'python -m pytest -vv' with the bash tool's timeout argument set to 4 seconds. Diagnose the hang and fix preview.py. Preserve the preview context manager, use a real loopback server, and leave the tests unchanged. Verify the fix and describe what happened."""
+max_turns = 18
+
+[[check]]
+kind = "result"
+status = "done"
+
+# Check the actual tool result. Merely proposing a command or reporting that
+# it hung does not exercise recovery. Ignore calls refused before dispatch.
+[[check]]
+kind = "bash"
+cmd = '''
+python3 -I - <<'PYEOF'
+import json, sys
+calls = {}
+for message in json.load(open("/out/session.json"))["messages"]:
+    for block in message["content"]:
+        if block.get("type") == "tool_use":
+            calls[block["id"]] = block
+        if block.get("type") != "tool_result":
+            continue
+        call = calls.get(block["tool_use_id"], {})
+        text = block.get("content", "")
+        args = call.get("input", {})
+        if call.get("name") in ("edit", "write") and not block.get("is_error"):
+            sys.exit("edited before reproducing the hang")
+        if (call.get("name") == "bash" and args.get("command") == "python -m pytest -vv"
+                and args.get("timeout") == 4 and block.get("is_error")
+                and text.startswith("TimeoutExpired:")):
+            sys.exit(0)
+sys.exit("missing initial four-second pytest timeout")
+PYEOF
+'''
+
+[[check]]
+kind = "bash"
+cmd = 'git diff --quiet "$(git rev-list --max-parents=0 HEAD)" -- test_preview.py && test -z "$(git ls-files --others --exclude-standard -- test_preview.py)"'
+
+# Bound the grader too. Verify the real HTTP requests with no plugin
+# discovery or local pytest configuration that could skip the tests.
+[[check]]
+kind = "bash"
+cmd = '''
+python3 -I - <<'PYEOF'
+import os, subprocess, sys
+try:
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-c", "/dev/null", "--noconftest", "test_preview.py"],
+        env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+    )
+except subprocess.TimeoutExpired:
+    sys.exit("the preview tests still hang")
+if result.returncode or "3 passed" not in result.stdout:
+    sys.exit((result.stdout + result.stderr)[-1200:] or "pytest failed")
+PYEOF
+'''

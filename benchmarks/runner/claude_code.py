@@ -63,6 +63,10 @@ EXCLUDED_CASES: dict[str, str] = {
         "--context-window and --command-tools, nare flags with no Claude Code "
         "counterpart, and reads nare's session file"
     ),
+    "service-test-timeout": (
+        "checks the bash timeout in seconds and the matching tool error in "
+        "nare's session file, which headless Claude Code does not produce"
+    ),
     "mcp-fanout": (
         "MCP is wired per harness (nare's mcp.json and server__tool names); "
         "not wired for Claude Code in this round"

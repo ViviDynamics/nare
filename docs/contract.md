@@ -2325,6 +2325,22 @@ any tool's input refuses every tool call in that reply.
 `nare contract` describes the check under `tool_arguments`, including
 `repeated_keys`.
 
+## Recovering from a shell timeout
+
+The `bash` tool's `timeout` is in seconds and defaults to 120. When it
+expires, Nare kills the shell's process group and allows up to one more
+second to drain the output pipes. The model receives an `is_error` result
+starting with `TimeoutExpired:` and the time limit. Each available stream
+includes up to 2,000 characters of partial output, with [redaction](#the-redaction-rule-set)
+applied before keeping the beginning and end. Buffered output or a child
+holding a pipe open can leave no diagnostics.
+
+The result warns that the command may have changed files. For a recognized
+pytest command it also suggests inspecting fixtures and isolating one test
+with a traceback timer. Nare never retries the command automatically.
+A program that exits with code 124 has an ordinary exit status. The tool
+timeout is independent of provider retries and the whole-run deadline.
+
 ## The tool output cap
 
 Every tool result's text is held to 30000 characters (`nare contract` prints

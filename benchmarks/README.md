@@ -773,20 +773,28 @@ The matrix judge is `claude-haiku-5-5` (#239). Each baseline records its judge
 in `[meta]`, and `run --matrix` refuses a matrix whose baselines name more than
 one judge, so re-bless every matrix model together when the judge changes.
 
-**The sweep tier (#43)** is opt-in too. A case in it is the instrument for one
-experiment, not a measure of general quality: `deploy-feed-window` exists to
-rank compaction points, and a model's pass rate on it only means something next
-to its rate at another point. `sweep` runs only when named, `bin/bench run
---tier sweep`, and `full` never includes it, so the matrix and its baselines
-do not grow by a case nobody asked to measure. It has no baselines:
-`bin/bench bless --tier sweep` exits 2, and a sweep run ends with a reminder
-to compare points rather than a hint to bless. Its defaults are those of
-`full`: five repetitions and a 15-minute timeout.
+**The sweep tier (#43)** is opt-in too. Each case measures a specific
+experiment. Use `deploy-feed-window` to compare compaction points and
+`service-test-timeout` to compare recovery from a hung HTTP test.
+Run it explicitly with `bin/bench run --tier sweep`. The `full` tier
+excludes these cases. The sweep tier has no baselines, so
+`bin/bench bless --tier sweep` exits 2. It defaults to five repetitions
+and a 15-minute timeout.
+
+To exercise recovery, run the same command on each build.
+
+    bin/bench run --tier sweep --case service-test-timeout -- --effort low
+
+The case checks that `python -m pytest -vv` timed out with the bash tool's
+limit set to four seconds before a successful edit or write. It reruns
+the original HTTP tests under a separate deadline.
+The transcript also shows whether the model inspected the fixture and
+tried one test with a short timeout. These steps help explain the result
+and do not affect the grade.
 
 `bin/bench verify` with no `--tier` checks every case, extended and sweep
-included. CI runs `bin/bench verify --tier full`, which reaches neither, so run
-`bin/bench verify --tier extended` or `--tier sweep` after changing one of their
-cases.
+included. CI checks the full and extended tiers. Run
+`bin/bench verify --tier sweep` after changing a sweep case.
 
 | Case | Tier | What it measures |
 | --- | --- | --- |
@@ -797,6 +805,7 @@ cases.
 | `context-overflow` | full | eight logs read in separate calls, on the default window |
 | `context-overflow-small-window` | full | the same task on a 48,000-token window, one read at a time, so it compacts |
 | `deploy-feed-window` | sweep | a paged feed that hands each page out once, about 0.6 of a 64,000-token window: sixteen live builds among decoys |
+| `service-test-timeout` | sweep | reproduce a four-second pytest timeout, then repair the local preview server without changing the tests |
 | `edit-docstring` | smoke | adds a docstring that says what the function does |
 | `expense-tracker-cli` | full | builds a small CLI with tests, and stops |
 | `fix-failing-test` | smoke | fixes the code, not the test |
