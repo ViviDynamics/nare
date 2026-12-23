@@ -248,6 +248,8 @@ class Session:
     contract: int = CONTRACT_VERSION
     nare: str = NARE_VERSION
     events: list[Event] = field(default_factory=list, compare=False)
+    # Only new_session and reopen supply the instruction for this invocation.
+    request: str | None = field(default=None, init=False, repr=False, compare=False)
     version: int = SESSION_VERSION
 
 
@@ -467,6 +469,7 @@ def _first_prompt(session: Session) -> str:
 
 def new_session(prompt: str, session_id: str | None = None) -> Session:
     s = Session(id=session_id or uuid.uuid4().hex)
+    s.request = prompt
     append_user_text(s, prompt)
     return s
 
@@ -514,6 +517,7 @@ def dumps(s: Session) -> str:
     """
     raw = asdict(s)
     raw.pop("events")
+    raw.pop("request")
     if not raw["mcp_loaded"]:
         raw.pop("mcp_loaded")
     if raw["started_at"] is None:
@@ -597,6 +601,7 @@ def loads(text: str) -> Session:
         )
     # An older contract with this one's session shape: it is this nare's now.
     raw["contract"] = CONTRACT_VERSION
+    raw.pop("request", None)
     # Popped like version: once loaded, a session holds only valid thinking.
     vetted = raw.pop("stale_thinking_dropped", False) is True
     try:
@@ -680,6 +685,7 @@ def reopen(s: Session, text: str | None = None) -> None:
     `ask` or follows up in the TUI. `output` is kept: an exhausted resume still
     reports the partial findings it already holds.
     """
+    s.request = text
     calls = unanswered(s.messages)
     if calls:
         # Whether the call ran is unknown: the model is told so, and checks.

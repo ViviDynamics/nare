@@ -90,6 +90,7 @@ STOP_REASONS: tuple[tuple[str | None, StopReasonKind, tuple[Status, ...]], ...] 
     ("refusal", "answer", ("error",)),
     ("schema_violation", "answer", ("error",)),
     ("reads_required", "answer", ("error",)),
+    ("commands_required", "answer", ("error",)),
     ("no_answer", "answer", ("error",)),
     ("interrupted", "stopped", ("error",)),
     (None, "failure", ("error",)),
@@ -335,6 +336,18 @@ def describe() -> dict[str, Any]:
             "result": "corrections",
         },
         # Additive: reads a final answer must rest on, held as corrections.
+        "command_requirements": {
+            "flag": "--require-commands",
+            "argument": "require_commands",
+            "requires": "bash",
+            "source": "current prompt only",
+            "forms": ["exact command", "numbered series"],
+            "correction": {
+                "kind": "commands",
+                "budget": "shared with schema and read corrections",
+            },
+            "stop_reason": "commands_required",
+        },
         "read_requirements": {
             "flags": ["--require-reads", "--require-read"],
             "requires": "read",
