@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from nare.tool_outcomes import ToolOutcome
 from nare.tools import (
     MAX_TOOL_OUTPUT,
     TOOL_SCHEMAS,
@@ -115,6 +116,94 @@ async def test_bash_captures_stderr() -> None:
 async def test_bash_times_out() -> None:
     with pytest.raises(subprocess.TimeoutExpired):
         await run_bash("sleep 5", timeout=1)
+
+
+async def test_timeout_preserves_both_streams_and_does_not_rerun(
+    tmp_path: Path,
+) -> None:
+    command = "echo once >> attempts; echo started; echo blocked >&2; sleep 30"
+    with pytest.raises(subprocess.TimeoutExpired) as failure:
+        await run_bash(command, timeout=1, cwd=str(tmp_path))
+    assert failure.value.output == b"started\n"
+    assert failure.value.stderr == b"blocked\n"
+    assert (tmp_path / "attempts").read_text() == "once\n"
+
+
+async def test_timeout_stops_waiting_for_a_pipe_held_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Simulate an inherited pipe without leaving an escaped child behind.
+    communicate = asyncio.subprocess.Process.communicate
+    drained = asyncio.Event()
+    pending: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+    async def held_open(proc: asyncio.subprocess.Process) -> tuple[bytes, bytes]:
+        result = await communicate(proc)
+        drained.set()
+        await pending
+        return result
+
+    monkeypatch.setattr(asyncio.subprocess.Process, "communicate", held_open)
+    with pytest.raises(subprocess.TimeoutExpired):
+        await asyncio.wait_for(run_bash("sleep 30", timeout=1), timeout=5)
+    assert drained.is_set() and pending.cancelled()
+
+
+async def test_bash_timeout_keeps_bounded_redacted_diagnostics(tmp_path: Path) -> None:
+    call = ToolCall(
+        "slow",
+        "bash",
+        {
+            "command": (
+                "echo first-test; printf '%20000s' x; echo last-test; "
+                "echo 'API_KEY=hunter2hunter2' >&2; echo waiting >&2; sleep 30"
+            ),
+            "timeout": 1,
+        },
+    )
+    outcomes: list[ToolOutcome] = []
+    result = await dispatch(call, Policy(root=tmp_path), on_outcome=outcomes.append)
+    assert result["is_error"] and result["content"].startswith("TimeoutExpired:")
+    assert len(result["content"]) <= 5000
+    assert "first-test" in result["content"] and "last-test" in result["content"]
+    assert "stdout cut here" in result["content"] and "waiting" in result["content"]
+    assert "[redacted]" in result["content"] and "hunter2" not in result["content"]
+    assert "partial" in result["content"].lower()
+    assert [o.code for o in outcomes] == ["bash_timeout"]
+
+
+async def test_program_exit_124_is_not_a_tool_timeout(tmp_path: Path) -> None:
+    call = ToolCall("exit", "bash", {"command": "echo TimeoutExpired; exit 124"})
+    outcomes: list[ToolOutcome] = []
+    result = await dispatch(call, Policy(root=tmp_path), on_outcome=outcomes.append)
+    assert result["content"] == "exit 124\nTimeoutExpired"
+    assert not outcomes and not result["is_error"]
+
+
+@pytest.mark.parametrize(
+    ("command", "pytest_ran"),
+    [
+        ("python -m pytest -vv", True),
+        ("pytest -q 2>&1 | tail -10", True),
+        ("uv run pytest", True),
+        ("echo pytest; sleep 5", False),
+        ("./slow.sh", False),
+    ],
+)
+async def test_timeout_guidance_depends_on_the_command(
+    command: str, pytest_ran: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def hang(**kwargs: Any) -> None:
+        raise subprocess.TimeoutExpired(kwargs["command"], kwargs["timeout"])
+
+    monkeypatch.setattr("nare.tools.bash_outcome", hang)
+    call = ToolCall("hang", "bash", {"command": command, "timeout": 4})
+    result = await dispatch(call, Policy())
+    text = result["content"]
+    assert result["is_error"] and text.startswith("TimeoutExpired:")
+    assert "4 seconds" in text and "partial changes" in text
+    assert command not in text
+    assert ("faulthandler_timeout" in text) == pytest_ran
 
 
 def test_ask_returns_an_acknowledgement() -> None:

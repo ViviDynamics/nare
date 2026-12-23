@@ -36,6 +36,7 @@ from nare.events import redact
 from nare.mcp import ExternalTool
 from nare.roots import RootPins
 from nare.schema import validate
+from nare.shell_words import _commands
 from nare.tool_outcomes import ToolOutcome
 from nare.transport import CREDENTIAL_ENV, ToolCall
 
@@ -432,6 +433,44 @@ SELF_KILL_HINT = (
     "like `nex[t]-server`, or kill by `$!`."
 )
 
+BASH_TIMEOUT = ToolOutcome("tool_error", "bash_timeout")
+
+
+def _runs_pytest(command: str) -> bool:
+    # A filename or an argument mentioning pytest is not a test invocation.
+    commands = _commands(command)
+    if not commands:
+        return False
+    words = commands[0]
+    program = Path(words[0]).name
+    return (
+        program == "pytest"
+        or (program in {"python", "python3"} and words[1:3] == ["-m", "pytest"])
+        or (program == "uv" and words[1:3] == ["run", "pytest"])
+    )
+
+
+def _timeout_message(command: str, exc: subprocess.TimeoutExpired) -> str:
+    # The command is already in the tool call. Repeating it here can drown
+    # out the last test name or stack frame, especially with a heredoc.
+    lines = [f"TimeoutExpired: bash timed out after {exc.timeout} seconds."]
+    for label, data in (("stdout", exc.output), ("stderr", exc.stderr)):
+        if data:
+            text = data.decode(errors="replace") if isinstance(data, bytes) else data
+            lines.append(f"Partial {label}:\n" + _cut_middle(redact(text), 2000, label))
+    lines.append(
+        "The command may have made partial changes. Inspect the current state "
+        "before retrying. If the timeout was expected, continue with the task."
+    )
+    if _runs_pytest(command):
+        lines.append(
+            "If pytest hung, inspect the last test and its fixtures. Check setup "
+            "and teardown for blocking calls. To locate a stall, run one test "
+            "by path::name with -vv -o faulthandler_timeout=5 and a short bash "
+            'tool timeout such as "timeout": 15. Rerun the suite after the fix.'
+        )
+    return "\n".join(lines)
+
 
 @dataclass(frozen=True)
 class BashOutcome:
@@ -722,8 +761,11 @@ async def _run_shell(
         # exist, raises its own error, so dispatch reports it.
         raise started
     proc = started
+    # Cancelling communicate() loses everything it has already read. Keep
+    # draining both pipes until the group is killed, then collect the output.
+    communication = asyncio.create_task(proc.communicate())
     try:
-        out, err = await asyncio.wait_for(proc.communicate(), timeout)
+        out, err = await asyncio.wait_for(asyncio.shield(communication), timeout)
         # In here so a cancel during the probe kills the group too: the call
         # then never returns, so dispatch never hears of the group.
         lingers = await _lingers(proc.pid)
@@ -733,12 +775,20 @@ async def _run_shell(
         # prctl(PR_SET_CHILD_SUBREAPER), then listing /proc/self/task/*/children.
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
-        await proc.wait()
         if isinstance(exc, TimeoutError):
-            # Raised, not returned: dispatch turns it into an is_error result,
-            # so the model still sees the timeout and can adapt.
-            raise subprocess.TimeoutExpired(command, timeout) from None
+            # An escaped child can keep a pipe open even after the group
+            # died. Bound the drain as well as the command.
+            out = err = b""
+            with contextlib.suppress(TimeoutError, OSError):
+                out, err = await asyncio.wait_for(communication, 1)
+            raise subprocess.TimeoutExpired(
+                command, timeout, output=out, stderr=err
+            ) from None
+        await proc.wait()
         raise
+    finally:
+        if not communication.done():
+            communication.cancel()
     output = _cap_streams(
         out.decode(errors="replace"), err.decode(errors="replace")
     ).strip()
@@ -2045,7 +2095,14 @@ async def dispatch(
             text, record = await asyncio.to_thread(page, **args)
             output = text
         elif call.name == "bash":
-            outcome = await bash_outcome(**args)
+            try:
+                outcome = await bash_outcome(**args)
+            except subprocess.TimeoutExpired as exc:
+                if on_outcome is not None:
+                    on_outcome(BASH_TIMEOUT)
+                return tool_result(
+                    call.id, _timeout_message(args["command"], exc), is_error=True
+                )
             if outcome.group is not None and left_running is not None:
                 left_running(outcome.group, group_label(str(args["command"])))
             return tool_result(call.id, outcome.text, is_error=outcome.failed)

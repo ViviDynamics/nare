@@ -1,0 +1,10 @@
+{
+  "messages": [
+    {"role": "assistant", "content": [
+      {"type": "tool_use", "id": "run", "name": "bash", "input": {"command": "python -m pytest -vv", "timeout": 4}}
+    ]},
+    {"role": "user", "content": [
+      {"type": "tool_result", "tool_use_id": "run", "is_error": true, "content": "TimeoutExpired: bash timed out after 4 seconds."}
+    ]}
+  ]
+}
