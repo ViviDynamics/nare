@@ -795,6 +795,11 @@ A caller can also register its own tools. The Python API takes `nare.Tool` value
 command for each call. Both follow the tool allowlist and the approval seam. See
 [caller tools](docs/contract.md#caller-tools).
 
+For a task like "Look up each price and write the sum to prices.txt",
+Nare adds the numbers returned by each MCP or caller tool. The model sees
+the original results, the [running total](docs/contract.md#sums-of-tool-results)
+and the number of successful calls. Repeated lookups count again.
+
 A caller check works the same way: `check=` in Python, or `nare run --schema
 answer.json --check-command '["python3", "/path/to/check.py"]'` for a caller that cannot
 import nare. The command reads the answer and the run's reads as JSON and prints a list

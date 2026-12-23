@@ -1465,6 +1465,33 @@ keys are not inherited. HTTP uses only explicitly configured headers. No model
 sampling callback or credential sharing is enabled. Remote servers remain owned
 by their hosts; nare terminates its connection, not their server process.
 
+## Sums of tool results
+
+For example, ask "Look up each price and report the total." If the same
+tool returns `0.10` and `0.20`, the model sees both results followed by
+`prices (2 successful calls): sum = 0.3`. The model still needs to check
+that it used the right inputs. A repeated lookup counts again.
+
+`nare run` and Python's `run()` look for the English words `sum`, `total`
+or `add up` in the current task. This is a keyword hint. It skips common
+negations such as "do not sum" and filenames such as `total.txt`.
+Optional piped context after a task cannot enable it. Each invocation
+starts fresh, including after a resume.
+
+Nare adds successful results separately for each MCP or caller tool,
+including tools called through `mcp_call`. It uses the numbers as returned,
+without rounding. It accepts signed integers and fixed-point decimals
+with up to 64 digits on each side of the point. It also accepts a single
+`result` field such as `{"result": "7"}`. A matching text and structured
+copy from MCP counts once. Failed calls contribute nothing. A successful
+result containing prose, conflicting copies or other ambiguous data ends
+the running sum for that tool for the rest of the invocation.
+
+After each batch, a text block gives up to six updates for tools with
+at least two successful calls. The original results stay in order.
+This adds no tool calls and changes no permissions. The hint does not
+validate the final answer.
+
 ## Caller tools
 
 A caller adds tools the model can call beside the built-ins, in one of two ways.
