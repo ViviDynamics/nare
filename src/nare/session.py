@@ -250,6 +250,10 @@ class Session:
     events: list[Event] = field(default_factory=list, compare=False)
     # Only new_session and reopen supply the instruction for this invocation.
     request: str | None = field(default=None, init=False, repr=False, compare=False)
+    # The current invocation's verdict never describes a reopened workspace.
+    verification: dict[str, Any] = field(
+        default_factory=dict, init=False, compare=False
+    )
     version: int = SESSION_VERSION
 
 
@@ -518,6 +522,7 @@ def dumps(s: Session) -> str:
     raw = asdict(s)
     raw.pop("events")
     raw.pop("request")
+    raw.pop("verification")
     if not raw["mcp_loaded"]:
         raw.pop("mcp_loaded")
     if raw["started_at"] is None:
@@ -602,6 +607,8 @@ def loads(text: str) -> Session:
     # An older contract with this one's session shape: it is this nare's now.
     raw["contract"] = CONTRACT_VERSION
     raw.pop("request", None)
+    # A raw dataclass snapshot may contain a verdict from another workspace.
+    raw.pop("verification", None)
     # Popped like version: once loaded, a session holds only valid thinking.
     vetted = raw.pop("stale_thinking_dropped", False) is True
     try:
@@ -686,6 +693,7 @@ def reopen(s: Session, text: str | None = None) -> None:
     reports the partial findings it already holds.
     """
     s.request = text
+    s.verification = {}
     calls = unanswered(s.messages)
     if calls:
         # Whether the call ran is unknown: the model is told so, and checks.

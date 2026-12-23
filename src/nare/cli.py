@@ -29,6 +29,7 @@ from nare.caller_tools import (
     check_file_in_roots,
     command_check,
     command_tools,
+    command_verifier,
     parse_check_command,
 )
 from nare.capacity import (
@@ -57,7 +58,7 @@ from nare.contract import (
     describe,
 )
 from nare.corrections import SCHEMA_CORRECTIONS_DEFAULT
-from nare.events import Event, redact
+from nare.events import Event, redact, redact_value
 from nare.loop import (
     BUDGET_WRAPUP_DEFAULT,
     CAPACITY_REFUSALS_DEFAULT,
@@ -102,6 +103,7 @@ from nare.transport import (
     declared_concurrency,
     make_transport,
 )
+from nare.verification import validate_files
 
 log = logging.getLogger(__name__)
 
@@ -470,11 +472,31 @@ def add_run_command_flags(run_parser: argparse.ArgumentParser) -> None:
         type=int,
         metavar="N",
         help=(
-            "allow N corrections for schema, read and command requirements "
+            "allow N corrections across schema, reads, commands and verification "
             "(default 1). A correction is free, and does not count, when the "
             "answer has fewer distinct errors than any earlier one; free corrections "
             "need N above 1. Each correction names the earlier fixes to keep"
         ),
+    )
+    run_parser.add_argument(
+        "--require-unchanged",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="compare a file's final contents and permissions with its starting "
+        "state under the root. Repeat for more files",
+    )
+    run_parser.add_argument(
+        "--verify-command",
+        metavar="ARGV",
+        help="verify final work with a trusted JSON argv. Keep the verifier "
+        "outside the working roots. A nonzero exit requests a repair",
+    )
+    run_parser.add_argument(
+        "--verify-timeout",
+        type=float,
+        metavar="SECONDS",
+        help=f"timeout per --verify-command (default {COMMAND_TIMEOUT_DEFAULT:g})",
     )
     run_parser.add_argument(
         "--check-command",
@@ -1798,6 +1820,11 @@ def result_record(
     after the events; `nare -p --output-format json` prints it alone."""
     return {
         "type": "result",
+        **(
+            {"verification": redact_value(session.verification)}
+            if session.verification
+            else {}
+        ),
         "session_id": session.id,
         "status": session.status,
         "questions": session.questions,
@@ -1964,7 +1991,11 @@ async def _execute(
     # All three checks spend the same correction budget.
     corrections_budget = (
         corrections_limit
-        if schema is not None or reads_required or args.require_commands
+        if schema is not None
+        or reads_required
+        or args.require_commands
+        or args.verifier is not None
+        or args.require_unchanged
         else None
     )
     cutoffs_from = session.cutoffs
@@ -2009,6 +2040,8 @@ async def _execute(
                 compaction_target=args.compaction_target,
                 require_reads=args.require_reads or 0,
                 require_commands=args.require_commands,
+                verify=args.verifier,
+                require_unchanged=args.require_unchanged,
                 require_read=args.require_read or (),
                 require_cited_reads=args.require_cited_reads or (),
                 cited_read_map=cited_read_map,
@@ -2414,11 +2447,29 @@ def prepare_run(
         and schema is None
         and not reads_required
         and not args.require_commands
+        and args.verify_command is None
+        and not args.require_unchanged
     ):
         raise ValueError(
             "--max-corrections requires --schema or a read requirement "
-            "or --require-commands"
+            "or --require-commands or work verification"
         )
+    args.verifier = None
+    if args.verify_command is not None:
+        args.verifier = command_verifier(
+            parse_check_command(args.verify_command, flag="--verify-command"),
+            timeout=(
+                COMMAND_TIMEOUT_DEFAULT
+                if args.verify_timeout is None
+                else finite_number(args.verify_timeout, "--verify-timeout")
+            ),
+            root=policy.real_root or Path.cwd(),
+            extra_roots=policy.real_extra_roots,
+        )
+    elif args.verify_timeout is not None:
+        raise ValueError("--verify-timeout requires --verify-command")
+    if args.require_unchanged:
+        validate_files(policy.real_root or Path.cwd(), args.require_unchanged)
     if args.require_reads is not None and args.require_reads <= 0:
         raise ValueError("--require-reads must be a positive integer")
     if args.require_cited_reads and schema is None:
@@ -2442,6 +2493,10 @@ def prepare_run(
                 "need the read tool"
             )
     session = _load_or_new(args)
+    if args.verifier is not None or args.require_unchanged:
+        # A spent budget can skip run() entirely on resume.
+        session.output = None
+        session.verification = {"status": "unchecked"}
     if args.require_commands:
         session.request = getattr(args, "command_prompt", session.request)
         CommandCheck.build(session.request, bash="bash" in policy.tools)

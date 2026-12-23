@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from nare.events import redact
 from nare.mcp import ExternalTool
 from nare.schema import UnsupportedSchema, check_supported
 from nare.tool_outcomes import CallerResult, ToolOutcome
@@ -241,7 +242,7 @@ class CheckCommandFailed(Exception):
     does when a Python check raises (#296)."""
 
 
-def parse_check_command(text: str) -> list[str]:
+def parse_check_command(text: str, *, flag: str = "--check-command") -> list[str]:
     """The argv `--check-command` names: a JSON array of non-empty strings, run
     without a shell. Anything else is refused before the run starts."""
     try:
@@ -254,7 +255,7 @@ def parse_check_command(text: str) -> list[str]:
         or not all(isinstance(part, str) and part for part in argv)
     ):
         raise ValueError(
-            "--check-command takes a JSON array of non-empty strings, the argv "
+            f"{flag} takes a JSON array of non-empty strings, the argv "
             'to run without a shell, such as \'["python3", "check.py"]\''
         )
     return argv
@@ -395,6 +396,48 @@ def command_check(
         return found
 
     return check
+
+
+def command_verifier(
+    command: Sequence[str], *, timeout: float, root: Path, extra_roots: Sequence[Path]
+) -> Callable[[Any, list[dict[str, Any]]], Awaitable[list[str]]]:
+    """Exit zero passes. A normal nonzero exit requests a repair."""
+    argv = list(command)
+    if any("\x00" in arg for arg in argv):
+        raise ValueError("--verify-command arguments cannot contain NUL")
+
+    def validate_location() -> None:
+        found = check_file_in_roots(
+            argv, cwd=root, roots=[root, *extra_roots], path=os.environ.get("PATH")
+        )
+        if found:
+            raise ValueError(
+                f"--verify-command names {found[1]} inside the workspace. "
+                "Keep the verifier outside the working roots."
+            )
+
+    validate_location()
+
+    async def verify(answer: Any, reads: list[dict[str, Any]]) -> list[str]:
+        # The model may have created a file or replaced a link since setup.
+        validate_location()
+        code, out, err = await _run_command(
+            argv,
+            json.dumps({"answer": answer, "reads": reads}).encode("utf-8"),
+            timeout=timeout,
+            root=root,
+            credentials=False,
+            failure=CheckCommandFailed,
+        )
+        if code == 0:
+            return []
+        if code < 0:
+            raise CheckCommandFailed(f"verifier killed by signal {-code}")
+        # Redact before clipping so the cut cannot remove a key's prefix.
+        detail = redact((err or out).decode("utf-8", "replace").strip())
+        return [f"verifier exited {code}: {detail[-_CHECK_DETAIL_CHARS:]}"]
+
+    return verify
 
 
 def command_tools(
