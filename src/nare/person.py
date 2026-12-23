@@ -630,6 +630,8 @@ def read_prompt(args: argparse.Namespace, prog: str) -> None:
         if context and context.strip():
             if not context.endswith("\n"):
                 context += "\n"
+            # Optional piped context is data, not a command instruction.
+            args.command_prompt = args.prompt
             args.prompt = f"{args.prompt}\n\n<stdin>\n{context}</stdin>"
         return
     command = "nare -p" if prog == "nare" else prog

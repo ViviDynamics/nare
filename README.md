@@ -445,6 +445,19 @@ such as `Policy()` to offer `write`, `edit` and `bash`; `approve` then gates eac
 call the policy allows.
 See [calling nare from Python](docs/contract.md#calling-nare-from-python).
 
+### Checking shell commands
+
+When the exact invocation matters, add `--require-commands` to `nare run`.
+
+    nare run --require-commands "Run exactly 'make check'. Report the result."
+    nare run --require-commands "Run python inspect.py N for each N from 1 through 6, one at a time. Read every result before writing the report."
+
+Nare checks the model's proposed commands before asking for approval. It
+tracks what actually ran, including timeouts and nonzero exits. A premature
+answer gets one correction by default. The check grants no permissions.
+See [command requirements](docs/contract.md#command-requirements) for the
+supported wording and limits.
+
 ## Terminal UI
 
 `nare tui` is the same loop for a person, and so are `nare` and

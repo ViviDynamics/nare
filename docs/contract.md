@@ -143,11 +143,12 @@ changing what an existing flag does, as version 4 did for `--allowed-tools`
 | `--output-schema` | yes | | Codex's `--schema`; also takes the schema inline, as JSON |
 | `--structured-output` | yes | `json_schema`, `json_object`, `tool_call` | Select supported answer encoding, on the anthropic, bedrock and openai rails ([Schema-constrained answers](#schema-constrained-answers)) |
 | `--max-tool-calls` | yes | | Run at most this many tool calls in this invocation ([Budgets and partial results](#budgets-and-partial-results)) |
-| `--max-corrections` | yes | | Let a failing `--schema` answer be corrected up to this many times in the run, default 1 ([Schema corrections](#schema-corrections)) |
+| `--max-corrections` | yes | | Share this many corrections across schema, read and command checks, default 1 ([Schema corrections](#schema-corrections)) |
 | `--check-command` | yes | | A caller check the command line runs: a JSON array argv whose errors are corrected like schema errors ([A check from the command line](#a-check-from-the-command-line)) |
 | `--allow-check-in-root` | no | | Run a `--check-command` that names a file inside `--root` or an `--add-root` although the run allows `write`, `edit` or `bash`; needs `--check-command` ([A check from the command line](#a-check-from-the-command-line)) |
 | `--check-timeout` | yes | | How long `--check-command` may run on one answer, default 30 seconds ([A check from the command line](#a-check-from-the-command-line)) |
 | `--max-cutoffs` | yes | | Correct up to this many replies cut off at the output cap or by repeating one span, in this invocation ([Cut-off replies](#cut-off-replies)) |
+| `--require-commands` | no | | Require one exact shell command or numbered series from the current prompt ([Command requirements](#command-requirements)) |
 | `--require-reads` | yes | | Hold the final answer until the run has read at least this many distinct files ([Read requirements](#read-requirements)) |
 | `--require-read` | yes | | Hold the final answer until the run has read this path, relative to `--root`; repeatable ([Read requirements](#read-requirements)) |
 | `--require-cited-reads` | yes | | Hold the final answer until the run has read each path the answer cites, found by a JSON pointer into the `--schema` answer; repeatable ([Read requirements](#read-requirements)) |
@@ -652,6 +653,7 @@ has a kind, which says what a caller can do about it:
 | `tool_calls` | `limit` | `error` | Invocation's tool call cap reached (`--max-tool-calls`), and the model called a tool again after being told to answer |
 | `refusal` | `answer` | `error` | Provider refused to continue |
 | `schema_violation` | `answer` | `error` | A structured answer that fails once the run's correction budget is spent (`--max-corrections`, default one correction) |
+| `commands_required` | `answer` | `error` | A required command has yet to run and the correction budget is spent |
 | `reads_required` | `answer` | `error` | A final answer came before the reads `--require-reads`, `--require-read` or `--require-cited-reads` demand, and the correction budget is spent |
 | `no_answer` | `answer` | `error` | The model sent reasoning and no answer, which is what a proxy that drops one of them produces |
 | `interrupted` | `stopped` | `error` | SIGTERM or SIGINT stopped the run (see Run deadline and stop signals) |
@@ -1732,10 +1734,11 @@ asyncio.run(main())
 | Option | Library default | Command line default | What it allows |
 | --- | --- | --- | --- |
 | `max_turns` | 50 | 50 (`--max-turns`) | Turns in this invocation |
-| `max_corrections` | 1 | 1 (`--max-corrections`) | Corrections of a failing answer or an unmet read requirement, per run. A free correction does not count |
+| `max_corrections` | 1 | 1 (`--max-corrections`) | Corrections for schema, read or command requirements, per run. A free correction does not count |
 | `max_cutoffs` | `None`: no correction, the run ends at the first cut-off reply | 2 (`--max-cutoffs`) | Corrections of replies cut off at the output cap or by repetition, per invocation |
 | `budget_wrapup` | `None`: no final answer turn, the run stops at its budget | `0.85` (`--budget-wrapup`, `NARE_BUDGET_WRAPUP`) | The share of a token or USD budget at which the next turn is the final answer turn ([Final answer turn before the budget](#final-answer-turn-before-the-budget)) |
 | `cache_read_weight` | `None`: a cache read counts in full | 1 (`--budget-cache-read-weight`, `NARE_BUDGET_CACHE_READ_WEIGHT`) | The weight a cache read token counts at against `budget_tokens` ([Cache reads at a weight](#cache-reads-at-a-weight)) |
+| `require_commands` | `False` | off (`--require-commands`) | Check one exact shell command or numbered series |
 | `require_reads`, `require_read` and `require_cited_reads` | 0, `()` and `()` | 0 and none (`--require-reads`, `--require-read`, `--require-cited-reads`) | Hold the final answer until N distinct files, each named path, or each path the answer cites, has been read |
 | `cited_read_map` | `None` | none (`--cited-read-map`) | Which `--root`-relative path, or paths, satisfies each cited value; an unmapped value is compared as cited |
 | `compaction` | `"elide"` | `elide` (`--compaction`, `NARE_COMPACTION`) | What happens first when the context estimate reaches the trigger, 80% of the window by default ([Compaction modes](#compaction-modes)) |
@@ -2324,6 +2327,63 @@ any tool's input refuses every tool call in that reply.
 
 `nare contract` describes the check under `tool_arguments`, including
 `repeated_keys`.
+
+## Command requirements
+
+Use `--require-commands` or `run(..., require_commands=True)` to hold the
+answer until the model has run the requested command or series. The option
+is off by default. It needs the `bash` tool and one recognized instruction
+in the current prompt. Nare rejects an unsupported prompt or missing tool
+before the run. Supply the instruction again when resuming. Saved history,
+tool results and extra context piped alongside a task cannot set the check.
+
+### One exact command
+
+    Before changing anything, run exactly 'python -m pytest -vv' with a timeout of 4 seconds. Investigate the hang.
+
+Use `run exactly` or `execute this exact command` followed by one line in
+single quotes, double quotes or backticks. Use a delimiter that does not
+appear in the command. A timeout directly after the command specifies the
+separate bash timeout in positive whole seconds. Say `first` or
+`before editing` to require the command before other actions. Reads and
+questions can still precede it. Otherwise unrelated setup is allowed.
+
+### Numbered commands
+
+    Run python inspect.py N for each N from 1 through 6, one at a time.
+    Read all results before writing. Save the matching lines in order.
+
+Use a plain command with a single letter as the last argument and an
+ascending range of nonnegative integers. Write `from ... through` or
+`from ... to`. Say `separately` or `individually` for distinct calls
+that may share a turn. Say `one at a time` or `one by one` to wait for
+each result. Nare reports the next expected command after each batch.
+Asking to read the results before writing holds `write` and `edit` until
+the final result has returned. A separate reminder then asks the model to
+preserve the requested format. It leaves tool output intact and does not
+check the resulting file.
+
+### What counts
+
+Nare checks the whole turn before approval. A common variation such as
+an added pipe, redirect or shell loop can cause the whole batch to be
+refused. The model must supply the commands. Checks never run, rewrite or
+approve them. A refusal does not count. An actual timeout, signal or
+nonzero exit counts as an attempt, so the model can investigate without
+repeating a potentially destructive command. A completed requirement no
+longer restricts subsequent diagnostics.
+
+This is a heuristic for English prompts and common shell forms. It can miss
+equivalent invocations, and cannot prevent writes through other tools or
+arbitrary shell code. Use permissions, sandboxing and independent checks
+for those purposes.
+
+An early final answer spends one `--max-corrections` allowance shared with
+read and schema checks. The next turn has tools available. Once exhausted,
+the run ends with `commands_required` and status `error`. On a checked run,
+only an accepted final answer publishes structured output. Corrections
+have kind `commands` and a `command_correction` progress detail.
+`nare contract` describes this option under `command_requirements`.
 
 ## Recovering from a shell timeout
 
@@ -3048,7 +3108,7 @@ alternative's errors.
 one run. The default, 1, is one correction and then `schema_violation`. A
 correction is free, and does not count against N, when the answer has fewer
 distinct errors than every earlier failing answer in the run. Free corrections
-need N above 1, and `--max-corrections` requires `--schema`.
+need N above 1, and `--max-corrections` requires a schema, read or command requirement.
 
 Each correction names the errors an earlier answer made that this one no longer
 makes, and asks the model to keep those fixes. The result's `budget` gains

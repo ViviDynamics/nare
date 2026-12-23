@@ -41,6 +41,7 @@ from nare.capacity import (
     SharedStore,
     route_dir,
 )
+from nare.commands import CommandCheck
 from nare.compact import (
     COMPACTION_DEFAULT,
     COMPACTION_MODES,
@@ -469,7 +470,7 @@ def add_run_command_flags(run_parser: argparse.ArgumentParser) -> None:
         type=int,
         metavar="N",
         help=(
-            "let the --schema answer be corrected up to N times in this run "
+            "allow N corrections for schema, read and command requirements "
             "(default 1). A correction is free, and does not count, when the "
             "answer has fewer distinct errors than any earlier one; free corrections "
             "need N above 1. Each correction names the earlier fixes to keep"
@@ -519,6 +520,12 @@ def add_run_command_flags(run_parser: argparse.ArgumentParser) -> None:
             "or repetition. 0 ends at the first cut "
             f"(default {CUTOFFS_DEFAULT})"
         ),
+    )
+    run_parser.add_argument(
+        "--require-commands",
+        action="store_true",
+        help="check one exact bash command or numbered sequence in this prompt "
+        "before accepting an answer (requires bash)",
     )
     run_parser.add_argument(
         "--require-reads",
@@ -1954,9 +1961,11 @@ async def _execute(
     reads_required = bool(
         args.require_reads or args.require_read or args.require_cited_reads
     )
-    # Reported for a schema run, or a run with reads required: each spends it.
+    # All three checks spend the same correction budget.
     corrections_budget = (
-        corrections_limit if schema is not None or reads_required else None
+        corrections_limit
+        if schema is not None or reads_required or args.require_commands
+        else None
     )
     cutoffs_from = session.cutoffs
     timing = RequestTimingTotals()
@@ -1999,6 +2008,7 @@ async def _execute(
                 compaction_trigger=args.compaction_trigger,
                 compaction_target=args.compaction_target,
                 require_reads=args.require_reads or 0,
+                require_commands=args.require_commands,
                 require_read=args.require_read or (),
                 require_cited_reads=args.require_cited_reads or (),
                 cited_read_map=cited_read_map,
@@ -2399,8 +2409,16 @@ def prepare_run(
     reads_required = bool(
         args.require_reads or args.require_read or args.require_cited_reads
     )
-    if args.max_corrections is not None and schema is None and not reads_required:
-        raise ValueError("--max-corrections requires --schema or a read requirement")
+    if (
+        args.max_corrections is not None
+        and schema is None
+        and not reads_required
+        and not args.require_commands
+    ):
+        raise ValueError(
+            "--max-corrections requires --schema or a read requirement "
+            "or --require-commands"
+        )
     if args.require_reads is not None and args.require_reads <= 0:
         raise ValueError("--require-reads must be a positive integer")
     if args.require_cited_reads and schema is None:
@@ -2424,6 +2442,10 @@ def prepare_run(
                 "need the read tool"
             )
     session = _load_or_new(args)
+    if args.require_commands:
+        session.request = getattr(args, "command_prompt", session.request)
+        CommandCheck.build(session.request, bash="bash" in policy.tools)
+        session.output = None
     adopt_system(args, session)
     configure_budgets(
         session, args.budget_tokens, args.budget_usd, args.budget_cache_read_weight

@@ -29,6 +29,7 @@ from nare import mcp_defer as deferral
 from nare.accounting import Prices, finite_number, turn_usage
 from nare.caller_tools import Tool, external_tools
 from nare.capacity import Change, Grant, RouteLimiter
+from nare.commands import CommandCheck
 from nare.compact import (
     COMPACTION_DEFAULT,
     COMPACTION_MODES,
@@ -1282,6 +1283,27 @@ READS_HELD = (
 )
 
 
+def _hold_for_commands(s: Session, hint: str, limit: int) -> None:
+    """A correction must still offer tools. Never log the caller's command."""
+    s.schema_retried = False
+    reason = "final answer before the required commands ran"
+    granted = charge(s, [reason], limit, comparable=False, kind="commands")
+    if granted is None:
+        s.status = "error"
+        s.stop_reason = "commands_required"
+        s.error = reason
+        s.events.append(Event("error", reason))
+        return
+    append_user_text(s, hint)
+    s.events.append(
+        Event(
+            "progress",
+            f"command correction {granted.number} (charged)",
+            {"command_correction": record(granted)},
+        )
+    )
+
+
 def _hold_for_reads(
     s: Session, reads: ReadRequirement, max_corrections: int, answer: Any = None
 ) -> bool:
@@ -1593,6 +1615,7 @@ async def step(
     max_corrections: int = SCHEMA_CORRECTIONS_DEFAULT,
     cutoffs: CutoffLimit | None = None,
     reads: ReadRequirement = NO_READS,
+    commands: CommandCheck | None = None,
     check: Check | None = None,
     tools: Sequence[Tool] = (),
     summary: bool = False,
@@ -1814,7 +1837,7 @@ async def step(
     # With a check, nothing is kept here: the check runs only on a candidate
     # final answer, and the final-answer branch below decides whether it is
     # the output. Turn text that is not JSON is never parsed for a check.
-    if schema is not None and check is None and diagnose is None:
+    if schema is not None and check is None and diagnose is None and commands is None:
         candidate = _final_text(reply.content)
         if not _answer_errors(
             candidate, schema, cut_off=reply.stop_reason in CUTOFF_REASONS
@@ -1853,6 +1876,10 @@ async def step(
             # caller could not tell this from any other failed finished turn.
             s.stop_reason = "no_answer"
             s.events.append(Event("error", s.error))
+            return s
+        if commands and commands.pending:
+            if not summary:
+                _hold_for_commands(s, commands.pending.hint, max_corrections)
             return s
         if schema is None:
             if _nudge_question(
@@ -1983,6 +2010,7 @@ async def step(
     # name for a call that mcp_call ran, the call's own name otherwise.
     named: dict[str, str] = {}
     outcomes: dict[str, ToolOutcome] = {}
+    requested = commands.pending if commands else None
     unanswered = "tool dispatch failed"
     try:
         if unfinished:
@@ -1993,6 +2021,8 @@ async def step(
                 for call in reply.tool_calls
             ]
         else:
+            # Check the entire turn before any approval or side effect.
+            problem = commands.problem(reply.tool_calls) if commands else None
             # A refused ask (the policy excludes it) still goes to dispatch, so
             # the model learns it cannot ask at all rather than being told to
             # retry it alone.
@@ -2009,6 +2039,9 @@ async def step(
                             is_error=True,
                         )
                     )
+                    continue
+                if problem:
+                    results.append(tool_result(call.id, problem, is_error=True))
                     continue
                 # Here as well as in dispatch: the deferral step's own calls
                 # never reach dispatch, and a refused call is not counted.
@@ -2058,7 +2091,17 @@ async def step(
                     evidence=evidence,
                     rule_match=bash_rule,
                     on_outcome=partial(outcomes.__setitem__, call.id),
+                    on_bash=commands.ran if commands else None,
                 )
+                if (
+                    commands
+                    and commands.pending
+                    and call.name == "bash"
+                    and call.args.get("command") == commands.pending.text
+                ):
+                    # The call did not run (e.g. approval denied). Later calls
+                    # were checked assuming this step would have run.
+                    problem = commands.pending.hint
                 results.append(result)
                 if "image" in result:
                     image = result["image"]
@@ -2123,6 +2166,8 @@ async def step(
         s.status = "error"
         s.error = unfinished
         s.events.append(Event("error", unfinished))
+    elif commands and (update := commands.update(requested)):
+        append_user_text(s, update)
     elif only_asks and not failed:
         # Blocked on what happened, not on what the model called: a refused,
         # unapproved or malformed ask came back as an error and asked nothing.
@@ -2145,6 +2190,7 @@ async def _live_step(
     max_corrections: int = SCHEMA_CORRECTIONS_DEFAULT,
     cutoffs: CutoffLimit | None = None,
     reads: ReadRequirement = NO_READS,
+    commands: CommandCheck | None = None,
     check: Check | None = None,
     summary: bool = False,
     wrapup: bool = False,
@@ -2196,6 +2242,7 @@ async def _live_step(
             max_corrections=max_corrections,
             cutoffs=cutoffs,
             reads=reads,
+            commands=commands,
             check=check,
             diagnose=diagnose,
             summary=summary,
@@ -2281,6 +2328,7 @@ async def _run(
     max_corrections: int = SCHEMA_CORRECTIONS_DEFAULT,
     max_cutoffs: int | None = None,
     reads: ReadRequirement = NO_READS,
+    commands: CommandCheck | None = None,
     check: Check | None = None,
     inbox: Callable[[], list[str]] | None = None,
     question_nudge: bool = False,
@@ -2366,6 +2414,8 @@ async def _run(
             f"{getattr(transport, 'model', 'unspecified')}"
         ),
     )
+    if commands and commands.pending and session.status == "working":
+        append_user_text(session, commands.pending.hint)
     if schema is not None:
         state_schema(session, schema)
     # Recorded before the first turn, so a run that dies still says what it was
@@ -2497,6 +2547,7 @@ async def _run(
                             max_corrections,
                             cutoffs,
                             reads,
+                            commands=commands,
                             check=check,
                             diagnose=diagnose,
                             summary=summary,
@@ -2526,6 +2577,7 @@ async def _run(
                         max_corrections=max_corrections,
                         cutoffs=cutoffs,
                         reads=reads,
+                        commands=commands,
                         check=check,
                         diagnose=diagnose,
                         summary=summary,
@@ -2613,6 +2665,7 @@ async def run(
     max_corrections: int = SCHEMA_CORRECTIONS_DEFAULT,
     max_cutoffs: int | None = None,
     require_reads: int = 0,
+    require_commands: bool = False,
     require_read: Sequence[str] = (),
     require_cited_reads: Sequence[str] = (),
     cited_read_map: Mapping[str, str | Sequence[str]] | None = None,
@@ -2659,6 +2712,11 @@ async def run(
         cited_map=cited_read_map,
         extra_roots=policy.real_extra_roots if policy is not None else (),
     )
+    commands = None
+    if require_commands:
+        commands = CommandCheck.build(session.request, bash="bash" in base.tools)
+        if session.status == "working":
+            session.output = None
     if reads.active and "read" not in base.tools:
         raise ValueError("a read requirement needs the read tool")
     if reads.cited and schema is None:
@@ -2713,6 +2771,7 @@ async def run(
                     max_corrections=max_corrections,
                     max_cutoffs=max_cutoffs,
                     reads=reads,
+                    commands=commands,
                     check=check,
                     diagnose=diagnose,
                     inbox=inbox,

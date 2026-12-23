@@ -1935,6 +1935,7 @@ async def dispatch(
     evidence: Callable[[Evidence], None] | None = None,
     rule_match: Callable[[dict[str, Any]], None] | None = None,
     on_outcome: Callable[[ToolOutcome], None] | None = None,
+    on_bash: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run one tool call. Every failure comes back as an is_error result rather
     than an exception: the model adapts, which is what it is good at. A policy
@@ -2098,11 +2099,15 @@ async def dispatch(
             try:
                 outcome = await bash_outcome(**args)
             except subprocess.TimeoutExpired as exc:
+                if on_bash is not None:
+                    on_bash(args["command"])
                 if on_outcome is not None:
                     on_outcome(BASH_TIMEOUT)
                 return tool_result(
                     call.id, _timeout_message(args["command"], exc), is_error=True
                 )
+            if on_bash is not None:
+                on_bash(args["command"])
             if outcome.group is not None and left_running is not None:
                 left_running(outcome.group, group_label(str(args["command"])))
             return tool_result(call.id, outcome.text, is_error=outcome.failed)

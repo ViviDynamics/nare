@@ -94,9 +94,9 @@ def charge(
     Otherwise the session's correction state is updated and the granted
     `Correction` is returned, and the caller appends the correction message.
 
-    `kind` is "schema" or "reads". Only a schema correction sets `schema_retried`,
-    which makes the next turn a constrained answer turn: a read correction must
-    leave the tools offered, since the model has to read what it was asked to.
+    Only a schema correction sets `schema_retried`,
+    which makes the next turn a constrained answer turn: read and command
+    corrections keep the requested tools available.
     """
     codes = list(dict.fromkeys(code_of(error) for error in errors))
     fewest = s.schema_fewest_errors
