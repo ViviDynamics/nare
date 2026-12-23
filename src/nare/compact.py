@@ -243,9 +243,15 @@ def compact(
     image_input: bool = True,
     point: CompactionPoint = DEFAULT_POINT,
     command_results: Sequence[dict[str, Any]] = (),
+    rejected: bool = False,
 ) -> CompactionReport | None:
     before = estimate(s, image_input=image_input)
-    if before < window * point.trigger:
+    if rejected:
+        # The provider reached its limit earlier than expected. Apply the
+        # same proportional reduction (normally 80% to 60%) to this input.
+        target = (before / window) * (point.target / point.trigger)
+        point = replace(point, target=min(point.target, target))
+    elif before < window * point.trigger:
         return None
     assistant_indices = [i for i, m in enumerate(s.messages) if m.role == "assistant"]
     protected_from = assistant_indices[-2] if len(assistant_indices) >= 2 else 0
