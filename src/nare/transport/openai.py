@@ -659,6 +659,12 @@ class OpenAITransport:
                                 answer_watch.feed(function.get("arguments") or "")
                                 or looped
                             )
+                        elif call["function"]["name"] == "read":
+                            # A read takes a path and optional line numbers.
+                            # Writes and edits can carry repetitive file contents.
+                            arguments = call["function"]["arguments"]
+                            if len(arguments) > 4096 and degenerate(arguments):
+                                looped = True
                 if looped:
                     break
             clock.done()
@@ -734,15 +740,18 @@ class OpenAITransport:
             content.append({"type": "text", "text": str(text)})
 
         calls: list[ToolCall] = []
+        lengths: list[int] = []
         for raw in message.get("tool_calls") or []:
             function = raw.get("function") or {}
-            args = _arguments(function.get("arguments", ""))
+            arguments = function.get("arguments") or ""
+            lengths.append(len(arguments))
+            args = _arguments(arguments)
             calls.append(
                 ToolCall(
                     id=raw.get("id", ""),
                     name=function.get("name", ""),
                     args=args,
-                    error=_argument_error(function.get("arguments", "")),
+                    error=_argument_error(arguments),
                 )
             )
             content.append(
@@ -757,6 +766,7 @@ class OpenAITransport:
         return Reply(
             content=content,
             tool_calls=calls,
+            argument_chars=lengths or None,
             usage=usage_from(payload.get("usage")),
             stop_reason=stop_reason_from(choice.get("finish_reason")),
             cost=cost,

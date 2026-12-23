@@ -1378,6 +1378,8 @@ def _cost_event(
             else None
         ),
     }
+    if reply is not None and reply.argument_chars is not None:
+        detail["argument_chars"] = reply.argument_chars
     if call is not None:
         detail["call"] = call
     return Event(
