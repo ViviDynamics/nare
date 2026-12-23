@@ -458,6 +458,20 @@ answer gets one correction by default. The check grants no permissions.
 See [command requirements](docs/contract.md#command-requirements) for the
 supported wording and limits.
 
+### Checking the final workspace
+
+Use `--require-unchanged` to catch changes to a file the model should leave
+alone. Add `--verify-command` to check the work before accepting the answer.
+
+    nare run --root . --require-unchanged tests/test_parse.py \
+      --verify-command '["python3", "-I", "/opt/checks/parse.py"]' \
+      "Fix the parser and leave the tests unchanged."
+
+Both options work independently, with or without a schema. A failed check
+allows one repair by default. Keep the verifier and its dependencies outside
+the model's write access. A file check detects a final change and leaves
+recovery to the model or caller. See [work verification](docs/contract.md#work-verification).
+
 ## Terminal UI
 
 `nare tui` is the same loop for a person, and so are `nare` and

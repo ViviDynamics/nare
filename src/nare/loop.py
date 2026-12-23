@@ -23,6 +23,7 @@ from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
+from pathlib import Path
 from typing import Any, Literal, cast
 
 from nare import mcp_defer as deferral
@@ -54,7 +55,7 @@ from nare.corrections import (
     correction_text,
     record,
 )
-from nare.events import Event, LiveText, redact
+from nare.events import Event, LiveText, redact, redact_value
 from nare.mcp import Server, connect
 from nare.reads import NO_READS, ReadRequirement, cited_unmet, read_record, unmet
 from nare.reads import build as build_reads
@@ -95,6 +96,7 @@ from nare.transport import (
     provider_failure,
     transient,
 )
+from nare.verification import WorkCheck
 
 MAX_TURNS_DEFAULT = 50
 
@@ -996,7 +998,7 @@ def _takes_reads(check: Check) -> bool:
 
 
 async def _check_errors(
-    parsed: Any, check: Check, reads: list[dict[str, Any]]
+    parsed: Any, check: Check, reads: list[dict[str, Any]], *, strict: bool = False
 ) -> list[SchemaError]:
     """The check's errors for a parsed answer. A check that raises, or returns
     something other than a list of errors, raises CheckRaised. `reads` are the
@@ -1008,7 +1010,12 @@ async def _check_errors(
             found = await found
         if isinstance(found, (str, Mapping)):
             raise TypeError("a check returns a list of errors, not one value")
-        return [_as_error(item) for item in (found or ())]
+        # A malformed verifier verdict (including False) must not pass.
+        if strict and isinstance(found, (bytes, bytearray)):
+            raise TypeError("verify requires a list of errors, not bytes")
+        if found is None or (not strict and not found):
+            return []
+        return [_as_error(item) for item in found]
     except Exception as exc:
         raise CheckRaised(f"check raised {type(exc).__name__}: {exc}") from exc
 
@@ -1304,6 +1311,77 @@ def _hold_for_commands(s: Session, hint: str, limit: int) -> None:
     )
 
 
+VERIFY_HELD = "Work verification failed. Inspect the files and correct the work. "
+
+
+async def _hold_for_work(
+    s: Session, policy: Policy, work: WorkCheck, answer: Any, limit: int
+) -> bool:
+    """Only check an otherwise acceptable answer. Shield it from callback edits."""
+    if stop_for_replaced_root(s, policy):
+        return True
+    checked = False
+    problems: list[str] = []
+    try:
+        changed = await asyncio.to_thread(work.changed)
+        if not changed and work.verify is not None:
+            checked = True
+            errors = await _check_errors(
+                deepcopy(answer), work.verify, deepcopy(read_record(s)), strict=True
+            )
+            if stop_for_replaced_root(s, policy):
+                return True
+            changed = await asyncio.to_thread(work.changed)
+            problems.extend(errors)
+    except (CheckRaised, ValueError, OSError) as exc:
+        s.status = "error"
+        s.stop_reason = None
+        s.error = redact(str(exc))[:2000]
+        s.verification = {"status": "error"}
+        s.events.append(Event("error", s.error, {"verification": s.verification}))
+        return True
+    if changed:
+        problems.insert(0, "Restore the original files: " + ", ".join(changed))
+    status = "failed" if problems else "passed"
+    s.verification = {
+        "status": status,
+        "check": checked,
+        "required_unchanged": list(work.before),
+        "changed": changed,
+    }
+    s.events.append(
+        Event(
+            "progress",
+            f"Work verification {status}",
+            {"verification": redact_value(s.verification)},
+        )
+    )
+    if not problems:
+        return False
+
+    # File repairs need tools even after a constrained schema correction.
+    s.schema_retried = False
+    complaint = redact("; ".join(problems))[:2000]
+    granted = charge(
+        s, ["verification_failed"], limit, comparable=False, kind="verification"
+    )
+    if granted is None:
+        s.status = "error"
+        s.stop_reason = "verification_failed"
+        s.error = "work verification failed: " + complaint
+        s.events.append(Event("error", s.error))
+    else:
+        append_user_text(s, VERIFY_HELD + complaint)
+        s.events.append(
+            Event(
+                "progress",
+                f"Verification correction {granted.number}",
+                {"verification_correction": record(granted)},
+            )
+        )
+    return True
+
+
 def _hold_for_reads(
     s: Session, reads: ReadRequirement, max_corrections: int, answer: Any = None
 ) -> bool:
@@ -1360,7 +1438,7 @@ _NOTICES = frozenset(
     }
 )
 # The notices whose end is filled in: the reads owed, the schema's complaints.
-_NOTICE_LEADS = (READS_HELD, CORRECTION_LEAD)
+_NOTICE_LEADS = (READS_HELD, VERIFY_HELD, CORRECTION_LEAD)
 
 
 def loop_notice(text: str) -> bool:
@@ -1616,6 +1694,7 @@ async def step(
     cutoffs: CutoffLimit | None = None,
     reads: ReadRequirement = NO_READS,
     commands: CommandCheck | None = None,
+    work: WorkCheck | None = None,
     check: Check | None = None,
     tools: Sequence[Tool] = (),
     summary: bool = False,
@@ -1843,7 +1922,13 @@ async def step(
     # With a check, nothing is kept here: the check runs only on a candidate
     # final answer, and the final-answer branch below decides whether it is
     # the output. Turn text that is not JSON is never parsed for a check.
-    if schema is not None and check is None and diagnose is None and commands is None:
+    if (
+        schema is not None
+        and check is None
+        and diagnose is None
+        and commands is None
+        and work is None
+    ):
         candidate = _final_text(reply.content)
         if not _answer_errors(
             candidate, schema, cut_off=reply.stop_reason in CUTOFF_REASONS
@@ -1883,6 +1968,9 @@ async def step(
             s.stop_reason = "no_answer"
             s.events.append(Event("error", s.error))
             return s
+        if summary and work:
+            # A turn-limit summary cannot stand in for verified completion.
+            return s
         if commands and commands.pending:
             if not summary:
                 _hold_for_commands(s, commands.pending.hint, max_corrections)
@@ -1897,6 +1985,8 @@ async def step(
             ):
                 return s
             if _hold_for_reads(s, reads, max_corrections):
+                return s
+            if work and await _hold_for_work(s, policy, work, text, max_corrections):
                 return s
             s.status = "done"
             s.events.append(Event("output", text))
@@ -1934,6 +2024,8 @@ async def step(
         if not errors:
             answer = extract_json(text)
             if _hold_for_reads(s, reads, max_corrections, answer):
+                return s
+            if work and await _hold_for_work(s, policy, work, answer, max_corrections):
                 return s
             s.output = answer
             s.status = "done"
@@ -1978,6 +2070,9 @@ async def step(
         )
         return s
 
+    if work:
+        # A repair can change the files. The next answer needs a fresh verdict.
+        s.verification = {"status": "unchecked"}
     for call in reply.tool_calls:
         s.events.append(
             Event("tool_use", call.name, dict(call.args), tool_use_id=call.id)
@@ -2206,6 +2301,7 @@ async def _live_step(
     cutoffs: CutoffLimit | None = None,
     reads: ReadRequirement = NO_READS,
     commands: CommandCheck | None = None,
+    work: WorkCheck | None = None,
     check: Check | None = None,
     summary: bool = False,
     wrapup: bool = False,
@@ -2258,6 +2354,7 @@ async def _live_step(
             cutoffs=cutoffs,
             reads=reads,
             commands=commands,
+            work=work,
             check=check,
             diagnose=diagnose,
             summary=summary,
@@ -2344,6 +2441,7 @@ async def _run(
     max_cutoffs: int | None = None,
     reads: ReadRequirement = NO_READS,
     commands: CommandCheck | None = None,
+    work: WorkCheck | None = None,
     check: Check | None = None,
     inbox: Callable[[], list[str]] | None = None,
     question_nudge: bool = False,
@@ -2563,6 +2661,7 @@ async def _run(
                             cutoffs,
                             reads,
                             commands=commands,
+                            work=work,
                             check=check,
                             diagnose=diagnose,
                             summary=summary,
@@ -2593,6 +2692,7 @@ async def _run(
                         cutoffs=cutoffs,
                         reads=reads,
                         commands=commands,
+                        work=work,
                         check=check,
                         diagnose=diagnose,
                         summary=summary,
@@ -2681,6 +2781,8 @@ async def run(
     max_cutoffs: int | None = None,
     require_reads: int = 0,
     require_commands: bool = False,
+    verify: Check | None = None,
+    require_unchanged: Sequence[str] = (),
     require_read: Sequence[str] = (),
     require_cited_reads: Sequence[str] = (),
     cited_read_map: Mapping[str, str | Sequence[str]] | None = None,
@@ -2727,6 +2829,16 @@ async def run(
         cited_map=cited_read_map,
         extra_roots=policy.real_extra_roots if policy is not None else (),
     )
+    work = None
+    if isinstance(require_unchanged, str):
+        raise ValueError("require_unchanged takes a sequence of paths")
+    if verify is not None or require_unchanged:
+        work = await asyncio.to_thread(
+            WorkCheck.start, base.real_root or Path.cwd(), require_unchanged, verify
+        )
+        if session.status == "working":
+            session.output = None
+            session.verification = {"status": "unchecked"}
     commands = None
     if require_commands:
         commands = CommandCheck.build(session.request, bash="bash" in base.tools)
@@ -2787,6 +2899,7 @@ async def run(
                     max_cutoffs=max_cutoffs,
                     reads=reads,
                     commands=commands,
+                    work=work,
                     check=check,
                     diagnose=diagnose,
                     inbox=inbox,

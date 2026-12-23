@@ -143,7 +143,10 @@ changing what an existing flag does, as version 4 did for `--allowed-tools`
 | `--output-schema` | yes | | Codex's `--schema`; also takes the schema inline, as JSON |
 | `--structured-output` | yes | `json_schema`, `json_object`, `tool_call` | Select supported answer encoding, on the anthropic, bedrock and openai rails ([Schema-constrained answers](#schema-constrained-answers)) |
 | `--max-tool-calls` | yes | | Run at most this many tool calls in this invocation ([Budgets and partial results](#budgets-and-partial-results)) |
-| `--max-corrections` | yes | | Share this many corrections across schema, read and command checks, default 1 ([Schema corrections](#schema-corrections)) |
+| `--max-corrections` | yes | | Share this many corrections across schema, read, command and work checks, default 1 ([Schema corrections](#schema-corrections)) |
+| `--require-unchanged` | yes | | Check the contents and permissions of a file under the root, repeatable ([Work verification](#work-verification)) |
+| `--verify-command` | yes | | Check the final workspace with a trusted JSON argv ([Work verification](#work-verification)) |
+| `--verify-timeout` | yes | | Seconds per verifier attempt, default 30 ([Work verification](#work-verification)) |
 | `--check-command` | yes | | A caller check the command line runs: a JSON array argv whose errors are corrected like schema errors ([A check from the command line](#a-check-from-the-command-line)) |
 | `--allow-check-in-root` | no | | Run a `--check-command` that names a file inside `--root` or an `--add-root` although the run allows `write`, `edit` or `bash`; needs `--check-command` ([A check from the command line](#a-check-from-the-command-line)) |
 | `--check-timeout` | yes | | How long `--check-command` may run on one answer, default 30 seconds ([A check from the command line](#a-check-from-the-command-line)) |
@@ -654,6 +657,7 @@ has a kind, which says what a caller can do about it:
 | `refusal` | `answer` | `error` | Provider refused to continue |
 | `schema_violation` | `answer` | `error` | A structured answer that fails once the run's correction budget is spent (`--max-corrections`, default one correction) |
 | `commands_required` | `answer` | `error` | A required command has yet to run and the correction budget is spent |
+| `verification_failed` | `answer` | `error` | Work verification failed and the correction budget is spent |
 | `reads_required` | `answer` | `error` | A final answer came before the reads `--require-reads`, `--require-read` or `--require-cited-reads` demand, and the correction budget is spent |
 | `no_answer` | `answer` | `error` | The model sent reasoning and no answer, which is what a proxy that drops one of them produces |
 | `interrupted` | `stopped` | `error` | SIGTERM or SIGINT stopped the run (see Run deadline and stop signals) |
@@ -1734,11 +1738,12 @@ asyncio.run(main())
 | Option | Library default | Command line default | What it allows |
 | --- | --- | --- | --- |
 | `max_turns` | 50 | 50 (`--max-turns`) | Turns in this invocation |
-| `max_corrections` | 1 | 1 (`--max-corrections`) | Corrections for schema, read or command requirements, per run. A free correction does not count |
+| `max_corrections` | 1 | 1 (`--max-corrections`) | Corrections for schema, read, command and work requirements, per run. A free correction does not count |
 | `max_cutoffs` | `None`: no correction, the run ends at the first cut-off reply | 2 (`--max-cutoffs`) | Corrections of replies cut off at the output cap or by repetition, per invocation |
 | `budget_wrapup` | `None`: no final answer turn, the run stops at its budget | `0.85` (`--budget-wrapup`, `NARE_BUDGET_WRAPUP`) | The share of a token or USD budget at which the next turn is the final answer turn ([Final answer turn before the budget](#final-answer-turn-before-the-budget)) |
 | `cache_read_weight` | `None`: a cache read counts in full | 1 (`--budget-cache-read-weight`, `NARE_BUDGET_CACHE_READ_WEIGHT`) | The weight a cache read token counts at against `budget_tokens` ([Cache reads at a weight](#cache-reads-at-a-weight)) |
 | `require_commands` | `False` | off (`--require-commands`) | Check one exact shell command or numbered series |
+| `verify`, `require_unchanged` | `None`, `()` | off (`--verify-command`, `--require-unchanged`) | Check the work before accepting an answer |
 | `require_reads`, `require_read` and `require_cited_reads` | 0, `()` and `()` | 0 and none (`--require-reads`, `--require-read`, `--require-cited-reads`) | Hold the final answer until N distinct files, each named path, or each path the answer cites, has been read |
 | `cited_read_map` | `None` | none (`--cited-read-map`) | Which `--root`-relative path, or paths, satisfies each cited value; an unmapped value is compared as cited |
 | `compaction` | `"elide"` | `elide` (`--compaction`, `NARE_COMPACTION`) | What happens first when the context estimate reaches the trigger, 80% of the window by default ([Compaction modes](#compaction-modes)) |
@@ -1835,6 +1840,7 @@ The `result` line of `--jsonl` has a Python counterpart on the session, which
 | `turns` | `session.turns` |
 | `usage.total` | `session.usage.total_tokens`: cache included, what `--budget-tokens` counts |
 | `corrections` | `session.schema_correction_log`: an empty list when no correction happened |
+| `verification` | `session.verification` for this invocation, present in the result only with [work verification](#work-verification) |
 | `cutoffs` | `session.cutoffs`: over the session's life, as on the command line |
 | `reads` | `nare.reads.read_record(session)`: present only when a read requirement was set |
 | `request_timing` | `nare.loop.RequestTimingTotals`, fed each event `run` yields: it sums the `cost` events' [timing](#request-timing) |
@@ -2384,11 +2390,66 @@ arbitrary shell code. Use permissions, sandboxing and independent checks
 for those purposes.
 
 An early final answer spends one `--max-corrections` allowance shared with
-read and schema checks. The next turn has tools available. Once exhausted,
+read, schema and work checks. The next turn has tools available. Once exhausted,
 the run ends with `commands_required` and status `error`. On a checked run,
 only an accepted final answer publishes structured output. Corrections
 have kind `commands` and a `command_correction` progress detail.
 `nare contract` describes this option under `command_requirements`.
+
+## Work verification
+
+    nare run --root . --jsonl --require-unchanged tests/test_parse.py \
+      --verify-command '["python3", "-I", "/opt/checks/parse.py"]' \
+      "Fix the parser. Leave the existing tests unchanged."
+
+Both options are off by default. They work independently with plain text or
+structured output. Nare checks an otherwise acceptable answer after command,
+schema and read requirements. A question or turn-limit summary gets no verdict.
+
+Repeat `--require-unchanged FILE` to name several existing regular files
+relative to the primary root. Nare compares file contents and permission
+bits with the start of this invocation. It rejects symlinks in the path.
+A missing, unreadable or changed file fails the check and holds the verifier.
+Nare checks the files again after the verifier returns. This checks final
+state only. It cannot prevent temporary edits or restore a file.
+
+`--verify-command` takes a JSON array of nonempty strings. Nare starts it
+in the working root without an implicit shell, with provider credentials
+removed. It receives one JSON object on stdin with `answer` (plain text or
+the parsed schema answer) and `reads` (the read records). Exit zero passes.
+A normal nonzero exit supplies a redacted, bounded diagnostic from stderr
+or stdout for repair. A launch failure, signal or timeout ends the run with
+`error` and a null stop reason. `--verify-timeout` defaults to 30 seconds
+per attempt. A separate [`--check-command`](#a-check-from-the-command-line)
+still requires a schema.
+
+Choose a trusted, read-only verifier. Nare rejects arguments naming existing
+files under the working root or added roots at setup and again before launch.
+That check cannot protect dependencies, interpreter imports or code under
+test. Keep the verifier and its dependencies outside the model's write access
+and isolate untrusted code. Diagnostics can reach the model.
+
+In Python, pass `run(require_unchanged=["tests/test_parse.py"], verify=check)`.
+The callback receives the answer and optionally a second positional argument
+with read records. It can be synchronous or async. Return a list of errors
+as for a [caller check](#a-check-from-the-command-line), or `None` for success.
+Raising an exception ends the run as a verifier error.
+
+Each failed check spends one shared `--max-corrections` allowance, with
+tools available for repair. Every new candidate must pass fresh checks.
+Exhaustion ends the run with `verification_failed`. An invocation that
+requires work verification withholds any earlier structured output.
+Progress events and the transcript may include rejected candidates.
+Only an `output` event publishes an accepted answer.
+
+For a checked invocation, require both `status: done` and
+`verification.status: passed`. Other verdicts are `unchecked`, `failed`
+and `error`. A completed check records `check` (whether the verifier ran),
+`required_unchanged` and `changed`. Events report verdicts in
+`detail.verification`. A later tool turn resets the verdict. The Python
+session holds the current verdict in memory. Saved sessions carry no verdict,
+file snapshot or verifier. Supply the options again on resume.
+`nare contract` describes this feature under `work_verification`.
 
 ## Recovering from a shell timeout
 
@@ -3113,7 +3174,7 @@ alternative's errors.
 one run. The default, 1, is one correction and then `schema_violation`. A
 correction is free, and does not count against N, when the answer has fewer
 distinct errors than every earlier failing answer in the run. Free corrections
-need N above 1, and `--max-corrections` requires a schema, read or command requirement.
+need N above 1, and `--max-corrections` requires a schema, read, command or work check.
 
 Each correction names the errors an earlier answer made that this one no longer
 makes, and asks the model to keep those fixes. The result's `budget` gains

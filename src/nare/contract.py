@@ -91,6 +91,7 @@ STOP_REASONS: tuple[tuple[str | None, StopReasonKind, tuple[Status, ...]], ...] 
     ("schema_violation", "answer", ("error",)),
     ("reads_required", "answer", ("error",)),
     ("commands_required", "answer", ("error",)),
+    ("verification_failed", "answer", ("error",)),
     ("no_answer", "answer", ("error",)),
     ("interrupted", "stopped", ("error",)),
     (None, "failure", ("error",)),
@@ -335,7 +336,16 @@ def describe() -> dict[str, Any]:
             "budget_keys": ["schema_corrections", "used_schema_corrections"],
             "result": "corrections",
         },
-        # Additive: reads a final answer must rest on, held as corrections.
+        "work_verification": {
+            "flags": ["--verify-command", "--verify-timeout", "--require-unchanged"],
+            "arguments": ["verify", "require_unchanged"],
+            "result_field": "verification",
+            "event_detail": "verification",
+            "statuses": ["unchecked", "passed", "failed", "error"],
+            "stdin": ["answer", "reads"],
+            "stop_reason": "verification_failed",
+            "budget": "--max-corrections",
+        },
         "command_requirements": {
             "flag": "--require-commands",
             "argument": "require_commands",
@@ -348,6 +358,7 @@ def describe() -> dict[str, Any]:
             },
             "stop_reason": "commands_required",
         },
+        # Additive: reads a final answer must rest on, held as corrections.
         "read_requirements": {
             "flags": ["--require-reads", "--require-read"],
             "requires": "read",
