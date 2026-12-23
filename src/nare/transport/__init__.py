@@ -47,7 +47,13 @@ CREDENTIAL_ENV = frozenset(
 )
 
 StopReason = Literal[
-    "end_turn", "tool_use", "max_tokens", "stop_sequence", "refusal", "repetition"
+    "end_turn",
+    "tool_use",
+    "max_tokens",
+    "stop_sequence",
+    "refusal",
+    "repetition",
+    "schema_violation",
 ]
 
 # The levels Anthropic documents for output_config.effort. Not every model

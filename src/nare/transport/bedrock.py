@@ -36,6 +36,13 @@ REGION_SOURCES = ("NARE_AWS_REGION", "AWS_REGION", "AWS_DEFAULT_REGION")
 # The optional prefix is a cross-region inference profile (us., eu., global.).
 _BEDROCK_ID = re.compile(r"^(?:[a-z]+\.)?anthropic\.(?P<base>.+?)(?:-v\d+(?::\d+)?)?$")
 
+# Bedrock rejects the newer Messages API version on Claude through 4.6.
+# Claude 3 puts the version first, Claude 4 puts it after the model name.
+_LEGACY_CLAUDE = re.compile(
+    r"claude-(?:3(?:-[57])?-(?:opus|sonnet|haiku)|(?:opus|sonnet|haiku)-4(?:-[0-6])?)"
+    r"(?:-\d{8})?"
+)
+
 
 def bedrock_base_model(model: str) -> str:
     """The Anthropic name for a Bedrock model or inference-profile ID, for the
@@ -131,6 +138,9 @@ class BedrockTransport(AnthropicTransport):
         # order is --region, the nare and AWS variables, then the profile or
         # config file, which the SDK itself would have read.
         self._session = _aws_session()
+        if _LEGACY_CLAUDE.fullmatch(bedrock_base_model(model)):
+            # Set the InvokeModel body field before the SDK signs the request.
+            self._extra_body = {"anthropic_version": "bedrock-2023-05-31"}
         self.region = (
             region
             or next(

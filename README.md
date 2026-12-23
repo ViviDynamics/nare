@@ -183,6 +183,13 @@ on the anthropic rail. Bash commands do not see the AWS credential variables, as
 the provider keys. The IAM actions the rail needs are `bedrock:InvokeModel` and
 `bedrock:InvokeModelWithResponseStream` on the model or inference profile.
 
+For recognizable Claude 3 and Claude 4 through 4.6 IDs, nare sends
+`anthropic_version` as `bedrock-2023-05-31` before the SDK signs the request.
+[These models require the older API version on Bedrock](https://platform.claude.com/docs/en/build-with-claude/claude-on-amazon-bedrock-legacy).
+Newer models and opaque profile IDs keep the installed SDK's default. If an
+opaque profile points to an older model, use an ID that includes the model
+name or an SDK version compatible with that model.
+
 The rail is tested offline, with the real SDK client, real SigV4 signing and an
 AWS event stream. Against a self-hosted Bedrock-compatible endpoint, the wire path
 is verified: SigV4 signing, the InvokeModel request bodies, tool calls and their

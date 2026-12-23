@@ -21,6 +21,7 @@ from anthropic import (
     omit,
     transform_schema,
 )
+from anthropic.types import Message as AnthropicMessage
 from anthropic.types import MessageParam, ToolParam
 
 from nare.accounting import Prices
@@ -89,6 +90,7 @@ _STOP_REASONS: dict[str, StopReason] = {
     "max_tokens": "max_tokens",
     "stop_sequence": "stop_sequence",
     "refusal": "refusal",
+    "schema_enforcement_failed": "schema_violation",
     # The output was truncated; reporting end_turn would claim the model
     # finished when context overflow cut it off mid-run.
     "model_context_window_exceeded": "max_tokens",
@@ -360,6 +362,7 @@ def check_response_schema(schema: dict[str, Any], provider: str = "anthropic") -
 class AnthropicTransport:
     # The provider name messages use; Claude on Bedrock overrides it.
     provider = "anthropic"
+    _extra_body: dict[str, str] | None = None
     supports_image_input = True
     # A constrained turn carries no tools, on this rail as on the openai one,
     # so one rule covers which turns a caller's schema constrains.
@@ -504,6 +507,18 @@ class AnthropicTransport:
             timeout=timeout if timeout is not None else DEFAULT_TIMEOUT,
         )
 
+    def _completed_content(
+        self, response: AnthropicMessage
+    ) -> tuple[StopReason, list[dict[str, Any]]]:
+        reason = stop_reason_from(response.stop_reason)
+        if reason == "schema_violation":
+            # A failed strict call can leave earlier, complete calls in the
+            # same message. None of the blocks are safe to act on or replay.
+            return reason, []
+        content = [block.model_dump(exclude_none=True) for block in response.content]
+        self._warn_proxy_reasoning(content)
+        return reason, content
+
     def _warn_proxy_reasoning(self, content: list[dict[str, Any]]) -> None:
         # Stream starts can have an empty signature even for native thinking.
         # Inspect completed blocks, after any signature deltas have arrived.
@@ -609,6 +624,7 @@ class AnthropicTransport:
             system=self.system if self.system is not None else omit,
             thinking=cast(Any, self.thinking) if self.thinking else omit,
             output_config=self._output_config(response_schema),
+            extra_body=self._extra_body,
         ) as raw:
             clock.headers()
             try:
@@ -621,8 +637,7 @@ class AnthropicTransport:
             clock.done()
             response = await raw.parse()
             headers = raw.headers
-        content = [block.model_dump(exclude_none=True) for block in response.content]
-        self._warn_proxy_reasoning(content)
+        reason, content = self._completed_content(response)
         repeats = _repeated_arguments(body.decode("utf-8", errors="replace"))
         calls: list[ToolCall] = []
         for index, block in enumerate(content):
@@ -641,7 +656,7 @@ class AnthropicTransport:
             content=content,
             tool_calls=calls,
             usage=usage_from(response.usage),
-            stop_reason=stop_reason_from(response.stop_reason),
+            stop_reason=reason,
             cost=reported_cost(headers),
             timing=clock.timing(),
         )
@@ -670,6 +685,7 @@ class AnthropicTransport:
             system=self.system if self.system is not None else omit,
             thinking=cast(Any, self.thinking) if self.thinking else omit,
             output_config=self._output_config(response_schema),
+            extra_body=self._extra_body,
         ) as stream:
             clock.headers()
             finished = False
@@ -751,10 +767,7 @@ class AnthropicTransport:
             response = await stream.get_final_message()
             if response.stop_reason is None:
                 raise RuntimeError("incomplete model stream: stop reason missing")
-            content = [
-                block.model_dump(exclude_none=True) for block in response.content
-            ]
-            self._warn_proxy_reasoning(content)
+            reason, content = self._completed_content(response)
             calls: list[ToolCall] = []
             for index, block in enumerate(content):
                 if block.get("type") != "tool_use":
@@ -784,7 +797,7 @@ class AnthropicTransport:
                 content=content,
                 tool_calls=calls,
                 usage=usage_from(response.usage),
-                stop_reason=stop_reason_from(response.stop_reason),
+                stop_reason=reason,
                 cost=reported_cost(stream.response.headers, streamed=True),
                 timing=clock.timing(),
             )

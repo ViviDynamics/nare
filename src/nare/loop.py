@@ -620,6 +620,7 @@ _UNFINISHED: dict[StopReason, str] = {
     "repetition": "the model's reply repeated one span until it was cut off",
     "refusal": "the model refused to continue",
 }
+_SCHEMA_FAILURE = "provider could not enforce the schema"
 
 # What a corrected cut-off says to the model. A turn that carried tool calls
 # is told they did not run, since its calls were never sent to the tools.
@@ -1292,6 +1293,56 @@ READS_HELD = (
 )
 
 
+def _correct_answer(
+    s: Session,
+    schema: dict[str, Any],
+    errors: list[SchemaError],
+    max_corrections: int,
+    *,
+    comparable: bool,
+    domain: bool = False,
+) -> Session:
+    """Share one correction allowance across local and provider validation."""
+    complaint = "; ".join(errors)
+    restated = schema_instruction(schema)
+    granted = charge(
+        s,
+        errors,
+        max_corrections,
+        comparable=comparable,
+        kind="domain" if domain else "schema",
+    )
+    if domain:
+        # A domain correction can require more tools, even after an earlier
+        # structural correction. Persist this choice across continuation.
+        s.schema_retried = False
+    if granted is None:
+        # The correction budget is spent. A model that cannot satisfy the
+        # schema after its allowed corrections will not satisfy it on the
+        # tenth turn either, and a caller waiting on data is better served
+        # by a named failure than by a budget spent in a loop.
+        s.status = "error"
+        s.stop_reason = "schema_violation"
+        s.error = f"answer does not satisfy the schema: {complaint}"
+        s.events.append(
+            Event("error", s.error, {"errors": [e.to_dict() for e in errors]})
+        )
+        return s
+    append_user_text(s, correction_text(granted, errors, restated))
+    s.events.append(
+        Event(
+            "progress",
+            f"schema correction {granted.number} "
+            f"({'charged' if granted.charged else 'free'}): {complaint}",
+            {
+                "schema_correction": record(granted),
+                "errors": [e.to_dict() for e in errors],
+            },
+        )
+    )
+    return s
+
+
 def _hold_for_commands(s: Session, hint: str, limit: int) -> None:
     """A correction must still offer tools. Never log the caller's command."""
     s.schema_retried = False
@@ -1631,7 +1682,11 @@ async def _summarize(
         s.usage += usage
         s.events.append(_cost_event(usage, SUMMARY_CALL, reply))
         text = _final_text(reply.content).strip()
-        if reply.tool_calls:
+        if reply.stop_reason == "schema_violation":
+            status = "failed"
+            text = ""
+            error = _SCHEMA_FAILURE
+        elif reply.tool_calls:
             status = "tool_call"
         elif reply.stop_reason == "refusal":
             # Its text says no, and would stand in for the turns it replaces.
@@ -1676,7 +1731,8 @@ async def _summarize(
             },
         )
     )
-    return report, status != "failed"
+    # Even a discarded response can carry billable usage.
+    return report, usage is not None
 
 
 async def step(
@@ -1913,6 +1969,25 @@ async def step(
     usage = turn_usage(reply, prices)
     s.usage += usage
     s.turns += 1
+    if reply.stop_reason == "schema_violation":
+        # Count the turn, but never append a failed assistant message (even
+        # an empty one) or allow any of its calls to reach the tools.
+        s.events.append(_cost_event(usage, reply=reply))
+        s.stop_reason = reply.stop_reason
+        if stop_for_replaced_root(s, policy):
+            return s
+        if schema is None or summary:
+            s.status = "error"
+            s.error = _SCHEMA_FAILURE
+            s.events.append(Event("error", s.error))
+            return s
+        return _correct_answer(
+            s,
+            schema,
+            [SchemaError("schema_enforcement_failed", (), _SCHEMA_FAILURE)],
+            max_corrections,
+            comparable=False,
+        )
     # A cut-off reply is corrected while the invocation's budget lasts. The
     # decision is made before the reply is kept: an empty one has nothing to
     # keep, and an empty assistant turn is one the vendors reject on resume.
@@ -2067,44 +2142,14 @@ async def step(
             s.status = "done"
             s.events.append(Event("output", text, {"output": s.output}))
             return s
-        complaint = "; ".join(errors)
-        restated = schema_instruction(schema)
-        granted = charge(
+        return _correct_answer(
             s,
+            schema,
             errors,
             max_corrections,
             comparable=_parses(text),
-            kind="domain" if domain_errors else "schema",
+            domain=bool(domain_errors),
         )
-        if domain_errors:
-            # A domain correction can require more tools, even after an earlier
-            # structural correction. Persist this choice across continuation.
-            s.schema_retried = False
-        if granted is None:
-            # The correction budget is spent. A model that cannot satisfy the
-            # schema after its allowed corrections will not satisfy it on the
-            # tenth turn either, and a caller waiting on data is better served
-            # by a named failure than by a budget spent in a loop.
-            s.status = "error"
-            s.stop_reason = "schema_violation"
-            s.error = f"answer does not satisfy the schema: {complaint}"
-            s.events.append(
-                Event("error", s.error, {"errors": [e.to_dict() for e in errors]})
-            )
-            return s
-        append_user_text(s, correction_text(granted, errors, restated))
-        s.events.append(
-            Event(
-                "progress",
-                f"schema correction {granted.number} "
-                f"({'charged' if granted.charged else 'free'}): {complaint}",
-                {
-                    "schema_correction": record(granted),
-                    "errors": [e.to_dict() for e in errors],
-                },
-            )
-        )
-        return s
 
     if work:
         # A repair can change the files. The next answer needs a fresh verdict.

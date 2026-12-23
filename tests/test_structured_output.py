@@ -162,6 +162,38 @@ async def test_a_resumed_run_offers_tools_again(notes: Policy) -> None:
     assert again.calls[0][1]
 
 
+async def test_schema_failure_shares_the_local_correction_limit(notes: Policy) -> None:
+    provider = StructuredProvider(
+        [
+            text_reply("not JSON"),
+            Reply([], [], Usage(output=3), stop_reason="schema_violation"),
+            text_reply('{"name": "never requested"}'),
+        ]
+    )
+    session = new_session("who?")
+    await drain(
+        session, provider, schema=PERSON, policy=notes, structured_output="json_schema"
+    )
+    assert provider.constraints == [None, PERSON]
+    assert (session.status, session.stop_reason) == ("error", "schema_violation")
+    assert session.schema_corrections == 1 and session.output is None
+    assert session.messages[-1].role == "user"
+
+
+async def test_failed_strict_tool_turn_is_discarded_without_an_answer_schema(
+    notes: Policy,
+) -> None:
+    failed = tool_reply("read", {"path": "NOTES.txt"}, stop_reason="schema_violation")
+    provider = FakeProvider([failed])
+    session = new_session("who?")
+    events = await drain(session, provider, policy=notes)
+    assert (session.status, session.stop_reason) == ("error", "schema_violation")
+    assert session.tool_calls == 0 and session.schema_corrections == 0
+    assert [m.role for m in session.messages] == ["user"]
+    assert not any(e.type == "tool_use" for e in events)
+    assert session.usage.output == failed.usage.output
+
+
 async def test_a_run_offering_no_tools_constrains_every_turn() -> None:
     provider = StructuredProvider([text_reply('{"name": "ada"}')])
     session = new_session("who?")
