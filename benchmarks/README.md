@@ -8,7 +8,9 @@ contains only `src/nare` - so running it means working from a checkout.
 
 ## Running it
 
-Docker is required; every repetition runs in a throwaway container.
+The tier benchmarks use a throwaway Docker container per repetition.
+The [verified comparisons](#cost-per-verified-task) run in temporary
+directories and require no Docker daemon.
 
 Before choosing a model, run `bin/bench models`. It lists what the endpoint
 serves today, so do not pick a model from a list in a document: proxy aliases
@@ -104,6 +106,86 @@ and a drop is never flagged. Both sides need a spread: a baseline blessed
 before spreads were recorded, or a run with one rep, has no test, and the
 note says so rather than calling the rise. `--strict-tokens` fails the run on
 a significant rise. Re-bless to record spreads on an old baseline.
+
+## Cost per verified task
+
+The report footer pools known agent and judge costs from every repetition,
+including failed tasks and errors, and divides by the number of graded
+passes. Paid correction turns are already part of agent usage. Every judge
+reply counts, even a rejected first attempt. No passes, a missing price,
+a transport retry with no separate receipt or an older record without a
+retry count yields `n/a`. The known subtotal, incomplete repetition count
+and retry counts remain visible. An estimate carries `~`. The existing
+per-case dollar columns cover the agent only. Provider receipts cannot
+account for invisible upstream charges.
+
+For a small matched comparison on one OpenAI-compatible streaming endpoint,
+use the following commands from the checkout.
+
+    bin/bench economics --dry-run
+    bin/bench economics --models glm --reps 3 --effort adaptive
+    bin/bench economics --models glm --reps 3 --effort low
+    bin/bench economics --models glm --case schedule --case settle --case preferences
+    bin/bench economics --models glm --case review --escalate-to sonnet
+
+Only the dry run is free. Set `NARE_BASE_URL` to the endpoint including
+its API prefix and export `OPENAI_API_KEY`. For each requested model set
+its private route name in the environment. Names must be distinct and
+the endpoint must support tool calls and the requested effort setting.
+
+| Slot | Model | Environment variable |
+| --- | --- | --- |
+| glm | GLM Flash | `NARE_BENCH_GLM_MODEL` |
+| deepseek | DeepSeek | `NARE_BENCH_DEEPSEEK_MODEL` |
+| sonnet | Sonnet | `NARE_BENCH_SONNET_MODEL` |
+| terra | Terra | `NARE_BENCH_TERRA_MODEL` |
+| sol | Sol | `NARE_BENCH_SOL_MODEL` |
+
+By default, five models run six cases three times each, for **90 paid
+trials**. Each repetition rotates the first model and uses matching
+fixtures across the selected slots. A trial allows up to eight ordinary
+turns, eight tool calls, two corrections, a 32,768-token budget, a 2,048
+token output cap per request and a 180-second timeout. Provider retries
+and the final turn-limit summary can add requests. Keep spending limits
+on the provider.
+
+With no `--case`, the six cases are `extract`, `lookup`, `reconcile`, `patch`,
+`ledger` and `migration`. These check short structured answers, file reads,
+arithmetic and exact file edits. Repeat `--case` to select tasks. Three
+harder cases are opt-in. `schedule` checks a critical path through parallel
+jobs, `settle` reconciles versioned payment records with fees, and
+`preferences` migrates inherited settings across three files while
+preserving explicit values. Only read and edit tools are available as
+required. Each trial gets a fresh temporary directory. A local verifier
+compares the answer and fixture bytes without a shell or model judge.
+The separate `review` drill deliberately rejects two answers. It exercises
+recovery and should be reported separately from ordinary accuracy.
+`--escalate-to` must name a slot outside the primary selection. Its spend
+is attributed to the starting slot. Improvements depend on the tasks and
+the endpoint's handling of effort.
+
+Results go under `~/.local/state/nare/economics` or `--out DIR`. Each run
+has a `trials.jsonl` with fixture hashes, effort changes, timing, tokens
+and costs and a `summary.json` with totals by slot. The files omit
+credentials, raw replies and private model names. Compare like-for-like
+cases and keep a private record of route versions if aliases can move.
+
+### Weekly comparison
+
+`bin/bench economics --weekly` reserves one directory per ISO week in UTC.
+Use a separate `--out` root per configuration. A repeat in the same week
+skips a completed run. An interrupted or concurrent run blocks a second
+charge and retains the partial log for inspection. The flag runs once and
+exits. It installs no background service.
+
+To opt into scheduled runs on a private machine, put the checkout path
+(`NARE_CHECKOUT`), a `PATH` containing `uv`, and the exported variables
+above in a user-only `~/.config/nare/economics.sh` outside version control.
+Test the environment with `bin/bench economics --weekly --dry-run` and
+check the route names separately. Add the line from
+[economics.crontab](economics.crontab) using `crontab -e`. It runs on
+Monday morning in the host's timezone. Remove that line to stop future
+runs. No scheduled comparison is enabled in repository CI.
 
 ## Which models the endpoint serves
 

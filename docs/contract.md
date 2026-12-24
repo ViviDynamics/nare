@@ -3199,6 +3199,53 @@ null. A file without them loads as null. `nare contract` lists the levels and
 each rail's request shape under `effort`. The new levels, flag, session fields
 and discovery key are additive and keep the contract version.
 
+### Adaptive effort and escalation
+
+Both options are off by default and can be used separately. They apply to
+one invocation of `nare run` or the Python `run` generator. A resume starts
+on the primary model. No extra model call classifies a prompt.
+
+* `--adaptive-effort` (`adaptive_effort=True`) chooses low for short
+  lookups. Edit, comparison or calculation terms, two files or at least
+  1,000 characters raise it to medium. Debugging, concurrency, migration
+  or refactoring terms, three files or at least 4,000 characters select
+  high. The heuristic uses English keywords and counts file references
+  and required reads. It can misclassify a task. Each rejected work or
+  domain check that gets a repair raises the level one step, up to high.
+  It keeps the output cap that applied without an explicit effort. It
+  conflicts with `--effort` and `--thinking-budget`. On Vanik, advertised
+  effort levels restrict the choice to a supported level from low through
+  high. With none available, the request omits effort. A custom transport
+  needs a `with_effort(level)` method returning a separate configured view.
+* `--escalate-model MODEL` uses a different literal model name on the same
+  provider, endpoint and credentials. It requires `--max-corrections 2`
+  or higher and at least one of `--verify-command`, `--require-unchanged`
+  or `--check-command`. In Python, supply the second transport as
+  `escalation=` and a corresponding `verify`, `require_unchanged`, `check`
+  or `diagnose`. The caller chooses the stronger model and is responsible
+  for allowing it to see the conversation and tool results. Only use a
+  trusted verifier and destination.
+
+The first repair stays on the primary. The second rejected verification
+switches the next eligible repair and the rest of this invocation to the
+second model. Invalid JSON, missing evidence, HTTP retries and model text
+cannot trigger the switch on their own. The switch cannot extend a budget
+or cause an extra summary or wrap-up. A spent correction allowance may
+leave no repair to route. The new model sees the same workspace, checks
+and history, with incompatible signed thinking removed. Its own context
+limits, capacity limiter and prices apply. For the Python API, pass
+`escalation_prices` to override price discovery for the second transport.
+Primary price overrides never price that transport. Both models contribute
+to the same cumulative token and dollar usage.
+
+When enabled, each choice emits a `progress` event with `detail.routing`.
+The terminal `result.routing` array and Python `session.routing` hold those
+choices in order for this invocation. Entries give `route` (`primary` or
+`escalated`), the next one-based `turn`, `effort` (possibly null),
+`verification_failures` and `thinking_dropped` (a block count). The session
+file keeps the latest effort and omits the routing log. `nare contract`
+describes the controls under `routing`.
+
 ## Read-only navigation
 
     nare run --yes --jsonl --contract 4 --tools read,list,search --root "$PWD" \

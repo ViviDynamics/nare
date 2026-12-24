@@ -290,6 +290,12 @@ server's. For an older Claude model that still needs a fixed thinking budget,
 `--thinking-budget TOKENS` (anthropic only) sends one instead. See
 [reasoning effort](docs/contract.md#reasoning-effort).
 
+Use `--adaptive-effort` to pick low, medium or high effort from the task
+and increase it after a failed work or domain check. This is opt-in and
+keeps the original output limit. Use it on an endpoint that supports
+reasoning effort. Measure your workload with the [verified task
+comparison](benchmarks/README.md#cost-per-verified-task).
+
 Which rail matters for reasoning models. A model whose reasoning and answer
 arrive together can lose words or whole answers when a proxy translates to
 Anthropic's shape. LiteLLM can drop the start of an answer where reasoning
@@ -573,6 +579,19 @@ Both options work independently, with or without a schema. A failed check
 allows one repair by default. Keep the verifier and its dependencies outside
 the model's write access. A file check detects a final change and leaves
 recovery to the model or caller. See [work verification](docs/contract.md#work-verification).
+
+To let a stronger model handle a second repair, name it explicitly and
+allow at least two corrections. Both models must be available on the same
+provider. Choose a destination you trust with the conversation, tool
+results and verifier feedback.
+
+    nare run --provider openai --model "$PRIMARY" --adaptive-effort \
+      --max-corrections 2 --escalate-model "$STRONGER" \
+      --verify-command '["python3", "-I", "/opt/checks/parse.py"]' \
+      "Fix the parser and leave the tests unchanged."
+
+The switch only happens after two failed checks, if a repair still fits
+the run's limits. The JSON result shows each [routing decision](docs/contract.md#adaptive-effort-and-escalation).
 
 ## Terminal UI
 
