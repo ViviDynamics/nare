@@ -152,7 +152,6 @@ changing what an existing flag does, as version 4 did for `--allowed-tools`
 | `--check-timeout` | yes | | How long `--check-command` may run on one answer, default 30 seconds ([A check from the command line](#a-check-from-the-command-line)) |
 | `--max-cutoffs` | yes | | Correct up to this many replies cut off at the output cap or by repeating one span, in this invocation ([Cut-off replies](#cut-off-replies)) |
 | `--require-answer` | no | | Require final text and correct missing tool calls ([Answer requirements](#answer-requirements)) |
-| `--no-stale-check` | no | | Allow built-in file changes after an intervening change |
 | `--require-commands` | no | | Require one exact shell command or numbered series from the current prompt ([Command requirements](#command-requirements)) |
 | `--require-reads` | yes | | Hold the final answer until the run has read at least this many distinct files ([Read requirements](#read-requirements)) |
 | `--require-read` | yes | | Hold the final answer until the run has read this path, relative to `--root`; repeatable ([Read requirements](#read-requirements)) |
@@ -205,6 +204,7 @@ changing what an existing flag does, as version 4 did for `--allowed-tools`
 | `--root` | yes | | Confine file tools to a directory and run `bash` in it; pinned when the run starts ([Pinned roots](#pinned-roots)) |
 | `--add-root` | yes | | Let the file tools also reach this directory; needs `--root`; repeatable ([Added roots](#added-roots)) |
 | `--add-dir` | yes | | Claude Code's `--add-root`; repeatable |
+| `--no-stale-check` | no | | Allow built-in file changes after an intervening change |
 | `--bash-credentials` | no | | Let `bash` see the provider credentials nare reads ([The bash environment](#the-bash-environment)) |
 | `--bash-allow` | yes | | Run a `bash` command matching PATTERN without asking; repeatable ([Bash command rules](#bash-command-rules)) |
 | `--bash-deny` | yes | | Refuse a `bash` command matching PATTERN, even with `--yes`; repeatable ([Bash command rules](#bash-command-rules)) |

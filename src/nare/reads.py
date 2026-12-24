@@ -276,8 +276,8 @@ def unmet(s: Session, requirement: ReadRequirement, answer: Any = None) -> list[
     gaps: list[str] = []
     if requirement.count:
         count = 0
-        for path in read:
-            if fresh(path):
+        for name in read:
+            if fresh(name):
                 count += 1
                 if count == requirement.count:
                     break

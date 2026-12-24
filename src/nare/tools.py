@@ -2150,7 +2150,7 @@ async def dispatch(
             args["image_input"] = policy.image_input
             args["image_model"] = policy.image_model
             output, record = await asyncio.to_thread(_read_with_image, **args)
-            if version:
+            if version and record is not None:
                 version.remember(record["sha256"])
         elif call.name in NAVIGATION_TOOLS:
             page: Callable[..., tuple[str, Evidence]] = (
