@@ -1,0 +1,93 @@
+"""Spend over all work divided by independently verified tasks."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from typing import Any
+
+import pytest
+
+from benchmarks.runner import report
+from benchmarks.runner.grade import parse_stdout
+from benchmarks.runner.judge import score
+from benchmarks.runner.report import CaseDelta, Comparison, RepRecord
+from benchmarks.tests.test_judge import FakeJudge
+from nare import Message, Reply
+
+
+def task(**changes: Any) -> RepRecord:
+    return replace(
+        RepRecord(
+            "task",
+            0,
+            "pass",
+            (),
+            None,
+            "",
+            "done",
+            "end_turn",
+            1,
+            usage={"input": 10, "output": 5},
+            cost=0.10,
+            retries=0,
+        ),
+        **changes,
+    )
+
+
+def test_pooled_cost_counts_failed_tasks_and_all_judge_replies() -> None:
+    rows = [
+        task(judge_attempt_costs=[0.01, 0.02]),
+        task(rep=1, cost=0.25, outcome="fail"),
+        task(case="hard", cost=0.50, outcome="error", error_cause="sandbox_error"),
+        task(case="hard", rep=1, cost=0.12, cost_estimated=True),
+    ]
+    total = report.verified_cost(rows)
+    assert total.attempts == 4 and total.verified == 2
+    assert total.known_usd == pytest.approx(1)
+    assert total.usd_per_verified == pytest.approx(0.5)
+    assert total.tokens_per_verified == 30
+    assert total.judge_calls == 2 and total.estimated
+    deltas = tuple(
+        CaseDelta(row.case, "ok", row, None, None, ()) for row in report.summarize(rows)
+    )
+    rendered = report.render(Comparison(deltas, 0))
+    assert "2/4 verified" in rendered and "~$0.500000" in rendered
+
+
+def test_missing_cost_and_zero_verified_never_count_as_free() -> None:
+    for bad in (
+        task(cost=None),
+        task(retries=1),
+        task(judge_attempt_costs=[0.05, None]),
+        task(error_cause="agent_http_error", outcome="error"),
+    ):
+        t = report.verified_cost([task(), bad])
+        assert t.usd_per_verified is None and t.incomplete == 1
+        assert t.known_usd >= 0.1
+    t = report.verified_cost([task(outcome="fail")])
+    assert t.usd_per_verified is None and t.tokens_per_verified is None
+    assert t.known_usd == 0.1
+    assert report.verified_cost([task(cost=0)]).usd_per_verified == 0
+
+
+def test_agent_retries_survive_the_result_line() -> None:
+    result = parse_stdout(
+        json.dumps({"type": "result", "retries": 2, "usage": {"cost": -1}})
+    )
+    assert result is not None and result.retries == 2 and result.cost is None
+
+
+async def test_unparseable_paid_judge_replies_still_count() -> None:
+    from benchmarks.tests import test_judge
+
+    class Priced(FakeJudge):
+        async def turn(
+            self, messages: list[Message], tools: list[dict[str, Any]]
+        ) -> Reply:
+            return replace(await super().turn(messages, tools), cost=0.03)
+
+    t = Priced("bad", '{"met":[true,true],"reasons":["ok","ok"]}')
+    _, _, attempts = await score(test_judge.CASE, "diff", "done", transport=t)
+    assert [x.cost for x in attempts] == [0.03, 0.03]

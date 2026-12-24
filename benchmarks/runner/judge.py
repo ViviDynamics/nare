@@ -48,6 +48,7 @@ class JudgeAttempt:
 
     stop_reason: str | None
     text: str
+    cost: float | None = None
 
 
 class JudgeError(Exception):
@@ -173,7 +174,7 @@ async def _ask(
     text = "\n".join(
         block.get("text", "") for block in reply.content if block.get("type") == "text"
     )
-    attempt = JudgeAttempt(reply.stop_reason, text)
+    attempt = JudgeAttempt(reply.stop_reason, text, reply.cost)
     try:
         met, reasons = parse_reply(text, expected)
     except JudgeError as exc:

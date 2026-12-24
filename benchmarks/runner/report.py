@@ -102,6 +102,96 @@ class RepRecord:
     started: str = ""
     tool_calls: dict[str, int] | None = None
     error_cause: str | None = None
+    # The terminal usage includes paid correction turns. A transport retry
+    # has no usage receipt. Judge replies are billed even if parsing failed.
+    routing: list[dict[str, Any]] = field(default_factory=list)
+    corrections: int = 0
+    retries: int | None = None
+    judge_attempt_costs: list[float | None] | None = None
+
+
+@dataclass(frozen=True)
+class VerifiedCost:
+    attempts: int
+    verified: int
+    known_usd: float
+    incomplete: int
+    estimated: bool
+    tokens: int
+    retries: int
+    judge_calls: int
+
+    @property
+    def usd_per_verified(self) -> float | None:
+        if self.verified and not self.incomplete:
+            return self.known_usd / self.verified
+        return None
+
+    @property
+    def tokens_per_verified(self) -> float | None:
+        return self.tokens / self.verified if self.verified else None
+
+    def render(self) -> str:
+        dollars = self.usd_per_verified
+        mark = "~" if self.estimated else ""
+        figure = "n/a" if dollars is None else f"{mark}${dollars:.6f}"
+        return (
+            f"{self.verified}/{self.attempts} verified, {figure} per verified task "
+            f"({mark}${self.known_usd:.6f} known, {self.incomplete} incomplete, "
+            f"{self.retries} agent retries, {self.judge_calls} judge calls)"
+        )
+
+
+def pooled_cost(rows: Sequence[VerifiedCost]) -> VerifiedCost:
+    """Pool numerators and denominators, never average individual ratios."""
+    return VerifiedCost(
+        attempts=sum(r.attempts for r in rows),
+        verified=sum(r.verified for r in rows),
+        known_usd=math.fsum(r.known_usd for r in rows),
+        incomplete=sum(r.incomplete for r in rows),
+        estimated=any(r.estimated for r in rows),
+        tokens=sum(r.tokens for r in rows),
+        retries=sum(r.retries for r in rows),
+        judge_calls=sum(r.judge_calls for r in rows),
+    )
+
+
+def verified_cost(records: Sequence[RepRecord]) -> VerifiedCost:
+    """An error still spent money. A missing receipt is never a free retry."""
+    costs: list[float] = []
+    incomplete = 0
+    for r in records:
+        # Older result files did not record retries or the judge's costs.
+        missing = r.retries != 0 or r.error_cause in (
+            "agent_http_error",
+            "timeout",
+            "no_result_line",
+        )
+        if r.judge_attempt_costs is None and (
+            r.judge_met is not None or r.judge_max_tokens is not None or r.judge_failed
+        ):
+            missing = True
+        for cost in (r.cost, *(r.judge_attempt_costs or [])):
+            if (
+                cost is None
+                or isinstance(cost, bool)
+                or not math.isfinite(cost)
+                or cost < 0
+            ):
+                missing = True
+            else:
+                costs.append(cost)
+        incomplete += int(missing)
+    return VerifiedCost(
+        attempts=len(records),
+        verified=sum(r.outcome == "pass" for r in records),
+        known_usd=math.fsum(costs),
+        incomplete=incomplete,
+        estimated=any(r.cost_estimated for r in records),
+        tokens=sum(r.usage.get(f, 0) for r in records for f in USAGE_FIELDS),
+        retries=sum(r.retries or 0 for r in records),
+        judge_calls=sum(len(r.judge_attempt_costs or ()) for r in records),
+    )
 
 
 @dataclass(frozen=True)
@@ -133,6 +223,7 @@ class CaseSummary:
     tokens_max: int | None = None
     tokens_log_sd: float | None = None
     case_hash: str = ""
+    economics: VerifiedCost | None = None
 
 
 def median_int(values: Sequence[int]) -> int | None:
@@ -201,6 +292,7 @@ def summarize(records: Sequence[RepRecord]) -> list[CaseSummary]:
                 tokens_log_sd=statistics.stdev(positive)
                 if len(positive) >= 2
                 else None,
+                economics=verified_cost(reps),
                 case_hash=next((r.case_hash for r in reps if r.case_hash), ""),
             )
         )
@@ -618,6 +710,10 @@ def render(comparison: Comparison) -> str:
         for note in delta.notes:
             lines.append(f"{'':<24} {note}")
     lines.append("-" * len(header))
+    current = [d.summary for d in comparison.deltas if d.summary is not None]
+    totals = [s.economics for s in current if s.economics is not None]
+    if totals and len(totals) == len(current):
+        lines.append(pooled_cost(totals).render())
     if any_unknown:
         lines.append("* some reps reported no cost, so their dollars are not counted")
     if any(s.cost_estimated for d in comparison.deltas if (s := d.summary) is not None):

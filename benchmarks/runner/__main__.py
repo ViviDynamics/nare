@@ -23,6 +23,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from benchmarks.runner import panel
 from benchmarks.runner.ab import (
     CaseAB,
     dollars_per_rep_pairs,
@@ -175,6 +176,9 @@ def build_parser() -> argparse.ArgumentParser:
         prog="bench", description="Measure whether a change to nare helped."
     )
     sub = parser.add_subparsers(dest="command")
+    panel.arguments(
+        sub.add_parser("economics", help="run the verified model comparison")
+    )
 
     for name, help_text in (
         ("run", "run a tier and compare it against the baseline"),
@@ -704,6 +708,7 @@ def _errored_rep(
         timeout_scale=config.timeout_scale,
         compactions=use.compactions,
         tool_health=health,
+        retries=None if line is None else line.retries,
         cost=None if line is None else line.cost,
         cost_estimated=False if line is None else line.cost_estimated,
         tool_calls=tool_calls,
@@ -817,8 +822,8 @@ async def run_rep(
         reasons: list[str] = []
         why = ""
         judge_cause_text: str | None = None
+        attempts: tuple[JudgeAttempt, ...] = ()
         if case.judge is not None:
-            attempts: tuple[JudgeAttempt, ...]
             try:
                 met, reasons, attempts = await score(
                     case, diff, closing, transport=transport
@@ -863,6 +868,8 @@ async def run_rep(
         judge_max_tokens=config.judge_max_tokens if case.judge is not None else None,
         diff_sha256=hashlib.sha256(diff.encode("utf-8")).hexdigest(),
         tool_health=health,
+        retries=line.retries,
+        judge_attempt_costs=[attempt.cost for attempt in attempts],
         cost=line.cost,
         cost_estimated=line.cost_estimated,
         tool_calls=tool_calls,
@@ -2313,6 +2320,8 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    if args.command == "economics":
+        return panel.execute(args)
     if nare is not None and args.matrix:
         print(
             "bench: --matrix runs each baseline's own run arguments; drop the -- "
