@@ -24,6 +24,7 @@ from nare.transport.openai import OpenAITransport
 
 MODELS = ("glm", "deepseek", "sonnet", "terra", "sol")
 CASES = ("extract", "lookup", "reconcile", "patch", "ledger", "migration")
+ADDITIONAL = ("schedule", "settle", "preferences")
 SCHEMA = {
     "type": "object",
     "properties": {"answer": {"type": "string"}},
@@ -96,6 +97,80 @@ def task(case: str, rep: int) -> Task:
             {
                 "server.ini": f"port={4000 + rep}\nbackup=3000\n",
                 "client.ini": f"service=localhost:{4000 + rep}\nname=api\n",
+            },
+        )
+    if case == "schedule":
+        # The test chain takes 25 minutes. The smoke chain starts after
+        # boot, assets and pkg (4 + 12 + 6 minutes) and can overtake it.
+        smoke = 2 * rep
+        finish = max(25, 22 + smoke) + 2
+        chain = "lib>api>test" if 25 > 22 + smoke else "assets>pkg>smoke"
+        return Task(
+            "Calculate the earliest finish of ship using build.csv and "
+            "release.csv as one graph. Jobs start at minute 0 or when "
+            "all listed dependencies finish (+ means AND). Unlimited parallelism. "
+            "In answer return total minutes, a pipe and the critical path "
+            "with no spaces, e.g. 12|a>b>c.",
+            f"{finish}|boot>{chain}>ship",
+            {
+                "build.csv": (
+                    "job,minutes,after\nboot,4,\nlib,7,boot\nlint,10,boot\n"
+                    "api,9,lib\nui,4,lib\nassets,12,boot\n"
+                ),
+                "release.csv": (
+                    "job,minutes,after\npkg,6,ui+assets\ntest,5,api+lint\n"
+                    f"smoke,{smoke},pkg+lint\nship,2,test+smoke\n"
+                ),
+            },
+        )
+    if case == "settle":
+        charge = 1691 + 40 * rep
+        net = sum(n - 3 * n // 100 - 9 for n in (charge, 991, 2106)) - 423 - 330
+        return Task(
+            "Calculate net cents from events.csv using fees.txt. Keep the "
+            "highest numeric version per id before applying any rule. "
+            "Return the signed integer as a string in answer.",
+            str(net),
+            {
+                "events.csv": (
+                    f"id,version,status,cents\nK2,10,paid,{charge}\n"
+                    "K1,2,void,990\nK3,4,refund,423\nK2,2,paid,2700\n"
+                    "K4,3,paid,991\nK1,1,paid,990\nK6,8,refund,330\n"
+                    "K5,2,paid,2106\nK3,3,paid,670\nK6,7,paid,330\n"
+                ),
+                "fees.txt": (
+                    "void contributes zero. Subtract refunds in full. For "
+                    "each paid entry add its cents less a fee of 9 cents "
+                    "plus 3 percent of that entry rounded down to whole cents.\n"
+                ),
+            },
+        )
+    if case == "preferences":
+        return Task(
+            "Migrate only the personal and work sections of user.ini. "
+            "Replace each inherit with the same section and key from legacy.ini. "
+            "If that key is missing or says default, use the global value "
+            "in defaults.ini. Preserve explicit settings, other sections and "
+            "formatting. Return done in answer.",
+            "done",
+            {
+                "user.ini": (
+                    "[personal]\ncolor=inherit\nalerts=off\nsize=12\n"
+                    "[work]\ncolor=inherit\nalerts=inherit\nsize=inherit\n"
+                    "[archive]\nsize=inherit\n"
+                ),
+                "legacy.ini": (
+                    "[work]\nalerts=off\ncolor=default\n"
+                    "[personal]\nalerts=on\ncolor=blue\nsize=17\n"
+                ),
+                "defaults.ini": f"color=slate\nalerts=on\nsize={14 + rep}\n",
+            },
+            {
+                "user.ini": (
+                    "[personal]\ncolor=blue\nalerts=off\nsize=12\n"
+                    f"[work]\ncolor=slate\nalerts=off\nsize={14 + rep}\n"
+                    "[archive]\nsize=inherit\n"
+                )
             },
         )
     if case == "review":
@@ -212,7 +287,9 @@ def arguments(parser: argparse.ArgumentParser) -> None:
         "--effort", choices=("low", "medium", "high", "adaptive"), default="adaptive"
     )
     parser.add_argument("--escalate-to", choices=MODELS)
-    parser.add_argument("--case", choices=(*CASES, "review"), action="append")
+    parser.add_argument(
+        "--case", choices=(*CASES, *ADDITIONAL, "review"), action="append"
+    )
     parser.add_argument("--reps", type=int, default=3)
     parser.add_argument(
         "--out", type=Path, default=Path.home() / ".local/state/nare/economics"

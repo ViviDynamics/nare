@@ -158,3 +158,24 @@ def test_incomplete_week_cannot_be_billed_twice(
         main(["economics", "--weekly", "--models", "glm", "--out", str(tmp_path)]) == 2
     )
     assert not seen and (partial / "trials.jsonl").read_text() == "reserved\n"
+
+
+def test_additional_cases_have_distinct_inputs_and_independent_answers() -> None:
+    from benchmarks.runner.panel import CASES, task
+
+    assert len(CASES) == 6
+    # The slowest chain changes after the first build.
+    assert [task("schedule", i).answer for i in (1, 2, 3)] == [
+        "27|boot>lib>api>test>ship",
+        "28|boot>assets>pkg>smoke>ship",
+        "30|boot>assets>pkg>smoke>ship",
+    ]
+    assert [task("settle", i).answer for i in (1, 2, 3)] == ["3905", "3943", "3982"]
+    for i in (1, 2, 3):
+        prefs = task("preferences", i)
+        assert list(prefs.edits) == ["user.ini"]
+        assert prefs.edits["user.ini"] == (
+            "[personal]\ncolor=blue\nalerts=off\nsize=12\n"
+            f"[work]\ncolor=slate\nalerts=off\nsize={14 + i}\n"
+            "[archive]\nsize=inherit\n"
+        )
