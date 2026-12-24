@@ -90,6 +90,7 @@ STOP_REASONS: tuple[tuple[str | None, StopReasonKind, tuple[Status, ...]], ...] 
     ("refusal", "answer", ("error",)),
     ("schema_violation", "answer", ("error",)),
     ("reads_required", "answer", ("error",)),
+    ("decision_required", "answer", ("error",)),
     ("commands_required", "answer", ("error",)),
     ("verification_failed", "answer", ("error",)),
     ("no_answer", "answer", ("error",)),
@@ -353,6 +354,14 @@ def describe() -> dict[str, Any]:
             "correction": {"kind": "answer", "budget": "--max-corrections"},
             "event_detail": "answer_correction",
             "stop_reason": "no_answer",
+        },
+        "decision_requirement": {
+            "flag": "--require-decision",
+            "argument": "require_decision",
+            "default": False,
+            "correction": {"kind": "decision", "budget": "--max-corrections"},
+            "event_detail": "decision_correction",
+            "stop_reason": "decision_required",
         },
         "command_requirements": {
             "flag": "--require-commands",

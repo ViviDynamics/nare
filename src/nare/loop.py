@@ -56,6 +56,7 @@ from nare.corrections import (
     correction_text,
     record,
 )
+from nare.decision import GUIDE, DecisionCheck
 from nare.events import Event, LiveText, redact, redact_value
 from nare.mcp import Server, connect
 from nare.reads import NO_READS, ReadRequirement, read_record, unmet
@@ -1368,6 +1369,28 @@ def _hold_for_answer(s: Session, reason: str, limit: int) -> None:
     )
 
 
+def _hold_for_decision(s: Session, hint: str, limit: int) -> None:
+    s.schema_retried = False
+    s.output = None
+    granted = charge(
+        s, ["unresolved decision"], limit, comparable=False, kind="decision"
+    )
+    if granted is None:
+        s.status = "error"
+        s.stop_reason = "decision_required"
+        s.error = "A required choice remains unresolved. " + hint
+        s.events.append(Event("error", s.error))
+        return
+    append_user_text(s, hint)
+    s.events.append(
+        Event(
+            "progress",
+            f"decision correction {granted.number} (charged)",
+            {"decision_correction": record(granted)},
+        )
+    )
+
+
 def _hold_for_commands(s: Session, hint: str, limit: int) -> None:
     """A correction must still offer tools. Never log the caller's command."""
     s.schema_retried = False
@@ -1510,6 +1533,7 @@ SUMMARY_CALL = "compaction_summary"
 _NOTICES = frozenset(
     {
         QUESTION_NUDGE,
+        GUIDE,
         TURN_LIMIT,
         _ANSWER_MISSING + _ANSWER_HINT,
         _CALL_MISSING + _ANSWER_HINT,
@@ -1782,6 +1806,7 @@ async def step(
     cutoffs: CutoffLimit | None = None,
     reads: ReadRequirement = NO_READS,
     commands: CommandCheck | None = None,
+    decision: DecisionCheck | None = None,
     work: WorkCheck | None = None,
     check: Check | None = None,
     tools: Sequence[Tool] = (),
@@ -2147,6 +2172,7 @@ async def step(
         and diagnose is None
         and commands is None
         and work is None
+        and decision is None
     ):
         candidate = _final_text(reply.content)
         if not _answer_errors(
@@ -2189,6 +2215,10 @@ async def step(
             return s
         if summary and work:
             # A turn-limit summary cannot stand in for verified completion.
+            return s
+        if decision and (hint := decision.pending):
+            if not summary:
+                _hold_for_decision(s, hint, max_corrections)
             return s
         if commands and commands.pending:
             if not summary:
@@ -2314,6 +2344,8 @@ async def step(
         else:
             # Check the entire turn before any approval or side effect.
             problem = commands.problem(reply.tool_calls) if commands else None
+            if not problem and decision and not (summary or wrapup):
+                problem = decision.problem(reply.tool_calls, policy)
             # A refused ask (the policy excludes it) still goes to dispatch, so
             # the model learns it cannot ask at all rather than being told to
             # retry it alone.
@@ -2386,6 +2418,9 @@ async def step(
                     on_outcome=partial(outcomes.__setitem__, call.id),
                     on_bash=commands.ran if commands else None,
                 )
+                if decision:
+                    decision.completed(to_run, result, policy)
+                    s.pending_setting = decision.missing_setting
                 if sums and to_run.name in policy.external and not result["is_error"]:
                     external_results.append((to_run.name, result["content"]))
                 if (
@@ -2496,6 +2531,7 @@ async def _live_step(
     cutoffs: CutoffLimit | None = None,
     reads: ReadRequirement = NO_READS,
     commands: CommandCheck | None = None,
+    decision: DecisionCheck | None = None,
     work: WorkCheck | None = None,
     check: Check | None = None,
     summary: bool = False,
@@ -2552,6 +2588,7 @@ async def _live_step(
             cutoffs=cutoffs,
             reads=reads,
             commands=commands,
+            decision=decision,
             shared_window=shared_window,
             require_answer=require_answer,
             sums=sums,
@@ -2642,6 +2679,7 @@ async def _run(
     max_cutoffs: int | None = None,
     reads: ReadRequirement = NO_READS,
     commands: CommandCheck | None = None,
+    decision: DecisionCheck | None = None,
     require_answer: bool = False,
     work: WorkCheck | None = None,
     check: Check | None = None,
@@ -2729,6 +2767,8 @@ async def _run(
             f"{getattr(transport, 'model', 'unspecified')}"
         ),
     )
+    if decision and session.status == "working":
+        append_user_text(session, GUIDE)
     if commands and commands.pending and session.status == "working":
         append_user_text(session, commands.pending.hint)
     if schema is not None:
@@ -2864,6 +2904,7 @@ async def _run(
                             cutoffs,
                             reads,
                             commands=commands,
+                            decision=decision,
                             shared_window=context_window is not None,
                             require_answer=require_answer,
                             sums=sums,
@@ -2898,6 +2939,7 @@ async def _run(
                         cutoffs=cutoffs,
                         reads=reads,
                         commands=commands,
+                        decision=decision,
                         shared_window=context_window is not None,
                         require_answer=require_answer,
                         sums=sums,
@@ -2990,6 +3032,7 @@ async def run(
     max_cutoffs: int | None = None,
     require_reads: int = 0,
     require_commands: bool = False,
+    require_decision: bool = False,
     require_answer: bool = False,
     verify: Check | None = None,
     require_unchanged: Sequence[str] = (),
@@ -3054,6 +3097,14 @@ async def run(
         commands = CommandCheck.build(session.request, bash="bash" in base.tools)
         if session.status == "working":
             session.output = None
+    decision = (
+        DecisionCheck(session.request, session.pending_setting)
+        if require_decision
+        else None
+    )
+    if decision and session.status == "working":
+        session.output = None
+        session.pending_setting = decision.missing_setting
     if reads.active and "read" not in base.tools:
         raise ValueError("a read requirement needs the read tool")
     if reads.cited and schema is None:
@@ -3109,6 +3160,7 @@ async def run(
                     max_cutoffs=max_cutoffs,
                     reads=reads,
                     commands=commands,
+                    decision=decision,
                     require_answer=require_answer,
                     work=work,
                     check=check,

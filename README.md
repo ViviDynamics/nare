@@ -478,6 +478,14 @@ When you require reads with `--require-read`, `--require-reads` or
 `--require-cited-reads`, Nare checks the current file contents before
 accepting an answer, including after its own edits.
 
+For tasks with choices that affect behavior, add `--require-decision`.
+
+    nare run --require-decision "Increase the worker count."
+
+Nare asks for a missing value, checks ambiguous single-function removals
+and guards existing tests against changes without permission. See
+[decision checks](docs/contract.md#decision-checks) for the limits.
+
 When the exact invocation matters, add `--require-commands` to `nare run`.
 
     nare run --require-commands "Run exactly 'make check'. Report the result."
