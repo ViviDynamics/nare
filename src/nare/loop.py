@@ -1416,7 +1416,12 @@ VERIFY_HELD = "Work verification failed. Inspect the files and correct the work.
 
 
 async def _hold_for_work(
-    s: Session, policy: Policy, work: WorkCheck, answer: Any, limit: int
+    s: Session,
+    policy: Policy,
+    work: WorkCheck,
+    answer: Any,
+    limit: int,
+    reads: ReadRequirement,
 ) -> bool:
     """Only check an otherwise acceptable answer. Shield it from callback edits."""
     if stop_for_replaced_root(s, policy):
@@ -1443,6 +1448,11 @@ async def _hold_for_work(
         return True
     if changed:
         problems.insert(0, "Restore the original files: " + ", ".join(changed))
+    # An external verifier can itself regenerate a cited file. Never issue
+    # a passing verdict on evidence which changed while the verifier ran.
+    if checked and not problems and await _hold_for_reads(s, reads, limit, answer):
+        s.verification = {"status": "unchecked"}
+        return True
     status = "failed" if problems else "passed"
     s.verification = {
         "status": status,
@@ -2235,7 +2245,9 @@ async def step(
                 return s
             if await _hold_for_reads(s, reads, max_corrections):
                 return s
-            if work and await _hold_for_work(s, policy, work, text, max_corrections):
+            if work and await _hold_for_work(
+                s, policy, work, text, max_corrections, reads
+            ):
                 return s
             s.status = "done"
             s.events.append(Event("output", text))
@@ -2274,7 +2286,9 @@ async def step(
             answer = extract_json(text)
             if await _hold_for_reads(s, reads, max_corrections, answer):
                 return s
-            if work and await _hold_for_work(s, policy, work, answer, max_corrections):
+            if work and await _hold_for_work(
+                s, policy, work, answer, max_corrections, reads
+            ):
                 return s
             s.output = answer
             s.status = "done"

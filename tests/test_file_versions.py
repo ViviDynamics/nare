@@ -118,3 +118,48 @@ async def test_old_read_cannot_certify_new_content(tmp_path: Path, kind: str) ->
     assert len(p.calls) == 5
     assert "changed since" in json.dumps(p.calls[3][0][-1].content)
     assert len(s.schema_correction_log) == 1
+
+
+async def test_verifier_changing_evidence_requires_a_new_answer(tmp_path: Path) -> None:
+    path = tmp_path / "app"
+    path.write_text("first")
+    read = tool_reply("read", {"path": "app"})
+    s = new_session("report")
+    seen = []
+
+    def verify(answer: str) -> None:
+        seen.append(answer)
+        path.write_text("second")
+
+    p = FakeProvider([read, text_reply("first"), read, text_reply("second")])
+    await drive(s, p, Policy(root=tmp_path), require_read=["app"], verify=verify)
+    assert s.status == "done" and seen == ["first", "second"]
+    assert s.verification["status"] == "passed"
+
+
+async def test_replaced_citation_exhausts_budget_and_never_reads_outside(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "work"
+    root.mkdir()
+    path = root / "file"
+    path.write_text("old")
+    other = tmp_path / "private"
+    other.write_text("do not disclose")
+    read = tool_reply("read", {"path": "file"})
+    s = new_session("read")
+    await drive(s, FakeProvider([read, text_reply("ok")]), Policy(root=root))
+    path.unlink()
+    path.symlink_to(other)
+    reopen(s, "cite")
+    candidate = text_reply('{"source":"file"}')
+    await drive(
+        s,
+        FakeProvider([candidate, candidate]),
+        Policy(root=root),
+        schema={"type": "object"},
+        require_cited_reads=["/source"],
+        max_corrections=1,
+    )
+    assert s.stop_reason == "reads_required" and s.output is None
+    assert "do not disclose" not in dumps(s)

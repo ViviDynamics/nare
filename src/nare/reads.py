@@ -269,8 +269,11 @@ def unmet(s: Session, requirement: ReadRequirement, answer: Any = None) -> list[
             # Resumed evidence may belong to different roots. Do not open
             # anything the current policy would refuse or resolve elsewhere.
             valid = shown(path, root, requirement.extra_roots) == path
-            target = (root / path) if root else Path(path).resolve()
-            checked[path] = valid and current_digest(target) == read[path]["sha256"]
+            try:
+                target = (root / path) if root else Path(path).resolve()
+                checked[path] = valid and current_digest(target) == read[path]["sha256"]
+            except (ValueError, RuntimeError, OSError):
+                checked[path] = False
         return checked[path]
 
     gaps: list[str] = []
