@@ -479,12 +479,10 @@ def git_tracks(root: Path, path: str) -> bool:
     raise GitError(proc.stderr.strip() or f"git exited {proc.returncode}")
 
 
-# A sweep case's pass rate only means something next to its rate at another
-# compaction point (#43), so a single blessed rate would mislead (#341).
+# Sweep cases compare settings or builds, so a single rate would mislead (#341).
 NO_SWEEP_BASELINE = (
-    "the sweep tier has no baselines: a sweep case's pass rate only means "
-    "something next to its rate at another compaction point, so compare runs "
-    "at two points (benchmarks/README.md, the sweep tier)"
+    "the sweep tier has no baselines. Compare runs of the same case across "
+    "settings or builds (benchmarks/README.md, the sweep tier)"
 )
 
 

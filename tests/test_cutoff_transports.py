@@ -13,7 +13,8 @@ from typing import Any
 import httpx2
 import pytest
 
-from nare.session import Message
+from nare.loop import run
+from nare.session import Message, new_session
 from nare.transport.anthropic import AnthropicTransport
 from nare.transport.openai import OpenAITransport
 
@@ -61,6 +62,12 @@ OPENAI_USAGE = sse(
 OPENAI_DONE = b"data: [DONE]\n\n"
 
 
+def tool_delta(index: int, name: str, arguments: str) -> bytes:
+    function = {"name": name, "arguments": arguments}
+    part = {"index": index, "id": f"c{index}" if name else "", "function": function}
+    return sse({"choices": [{"delta": {"tool_calls": [part]}}]})
+
+
 def openai_transport(handler: Any, *, streaming: bool) -> OpenAITransport:
     return OpenAITransport(
         model="m",
@@ -86,6 +93,93 @@ def stream_handler(body: Counted) -> Any:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tail",
+    ["aaaaa", "".join(f"{i:04x}" for i in range(400)) * 8],
+    ids=["short", "passage"],
+)
+async def test_repeating_read_stops_the_entire_turn(tail: str) -> None:
+    complete = '{"path": "café"}'
+    prefix = '{"path":"'.ljust(4096, "a")
+    # A complete sibling call must also be skipped. The first 4,096
+    # characters alone must not stop the stream.
+    body = Counted(
+        [
+            tool_delta(1, "read", prefix),
+            tool_delta(0, "read", complete),
+            tool_delta(1, "", tail),
+            tool_delta(1, "", '"}'),
+            openai_delta(finish="tool_calls"),
+            OPENAI_USAGE,
+            OPENAI_DONE,
+        ]
+    )
+    transport = openai_transport(stream_handler(body), streaming=True)
+    session = new_session("go")
+    events = [
+        event
+        async for event in run(session, transport=transport, max_cutoffs=0, max_turns=1)
+    ]
+
+    assert session.stop_reason == "repetition"
+    assert body.closed and body.pulled == 3
+    assert session.tool_calls == 0
+    [cost] = [event.detail for event in events if event.type == "cost"]
+    assert cost["argument_chars"] == [len(complete), len(prefix + tail)]
+    assert "café" not in str(cost) and "aaaaa" not in str(cost)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "start", "value"),
+    [
+        ("write", '{"path":"a","content":"', "abcd" * 4096),
+        ("edit", '{"path":"a","old":"x","new":"', "abcd" * 4096),
+        ("read", '{"path":"', "/".join(f"folder{i:x}" for i in range(640))),
+    ],
+    ids=["write", "edit", "varied-read"],
+)
+async def test_large_tool_arguments_are_preserved(
+    name: str, start: str, value: str
+) -> None:
+    body = Counted(
+        [
+            tool_delta(0, name, start),
+            tool_delta(0, "", value),
+            tool_delta(0, "", '"}'),
+            openai_delta(finish="tool_calls"),
+            OPENAI_USAGE,
+            OPENAI_DONE,
+        ]
+    )
+    reply = await openai_transport(stream_handler(body), streaming=True).turn(
+        user(), []
+    )
+
+    raw = start + value + '"}'
+    assert reply.stop_reason == "tool_use"
+    assert reply.tool_calls[0].args == json.loads(raw)
+    assert reply.argument_chars == [len(raw)]
+
+
+@pytest.mark.asyncio
+async def test_nonstreaming_counts_unparsed_arguments_in_call_order() -> None:
+    arguments = ['{ "path": "a" }', '{"path":', ""]
+    calls = [
+        {"id": str(i), "function": {"name": "read", "arguments": raw}}
+        for i, raw in enumerate(arguments)
+    ]
+    choice = {"message": {"tool_calls": calls}, "finish_reason": "tool_calls"}
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json={"choices": [choice]})
+
+    reply = await openai_transport(handler, streaming=False).turn(user(), [])
+    assert reply.tool_calls[1].error
+    assert reply.argument_chars == [len(raw) for raw in arguments]
+
+
+@pytest.mark.asyncio
 async def test_an_openai_stream_that_loops_is_stopped_early_as_repetition() -> None:
     frames = [openai_delta('{"findings":[')]
     frames += [openai_delta(LOOP) for _ in range(5000)]
@@ -99,6 +193,7 @@ async def test_an_openai_stream_that_loops_is_stopped_early_as_repetition() -> N
     assert reply.stop_reason == "repetition"
     assert reply.content[-1]["text"].startswith('{"findings":[')
     assert reply.tool_calls == []
+    assert reply.argument_chars is None
     assert body.pulled < 1000
     assert body.closed
 
@@ -115,6 +210,48 @@ async def test_an_openai_stream_that_loops_in_reasoning_is_stopped_too() -> None
 
     assert reply.stop_reason == "repetition"
     assert body.pulled < 1000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel", ["content", "reasoning_content"])
+async def test_a_stream_repeating_a_whole_passage_is_closed_early(channel: str) -> None:
+    # The runaway GLM stream had a 1,779-character cycle. Recreate its size
+    # and irregular boundaries without keeping any of the original response.
+    passage = "".join(f"Check setting {i:04x}.\n" for i in range(100))[:1779]
+    text = "Looking at the settings.\n" + passage * 100
+    frames = [
+        sse({"choices": [{"delta": {channel: text[i : i + 23]}}]})
+        for i in range(0, len(text), 23)
+    ]
+    body = Counted(frames)
+
+    reply = await openai_transport(stream_handler(body), streaming=True).turn(
+        user(), []
+    )
+
+    assert reply.stop_reason == "repetition"
+    assert 8 * len(passage) <= body.pulled * 23 < 12 * len(passage)
+    assert body.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel", ["content", "reasoning_content"])
+async def test_short_phrases_can_change_period_mid_stream(channel: str) -> None:
+    phrase = "I will check the pending operation again now."
+    text = "".join(phrase + ending for ending in (" ... ", " ", "\n", "\n\n") * 9)
+    text += (phrase + " ... ") * 80
+    body = Counted(
+        [
+            sse({"choices": [{"delta": {channel: text[i : i + 13]}}]})
+            for i in range(0, len(text), 13)
+        ]
+    )
+    reply = await openai_transport(stream_handler(body), streaming=True).turn(
+        user(), []
+    )
+    assert reply.stop_reason == "repetition"
+    assert body.pulled * 13 < 3300
+    assert body.closed
 
 
 @pytest.mark.asyncio

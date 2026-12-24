@@ -92,6 +92,43 @@ releases older than the installer are installed. nare is not on PyPI, so
     # from source, at a tag
     pip install "git+https://github.com/ViviDynamics/nare@$V"
 
+**From the container image's dist directory.** The image runs Python 3.12,
+so a build on another Python cannot copy nare's installed environment out of
+it. It can copy the release's own wheel: every image after 2026.12.2 keeps it
+in `/opt/nare-dist/`, with a `requirements.txt` that pins nare's base runtime
+dependencies (no extras) with their hashes, exported from the release's
+`uv.lock`:
+
+    /opt/nare-dist/nare-<version>-py3-none-any.whl
+    /opt/nare-dist/requirements.txt
+
+An image named in `COPY --from` is pulled with the build's other images, so
+the install itself fetches from pypi.org and files.pythonhosted.org and from
+nothing else: no clone, no release download, no fetch from github.com. Pin the
+image by digest (`docker buildx imagetools inspect
+ghcr.io/vividynamics/nare:<version>` prints it), so the bytes cannot change
+under the tag:
+
+    FROM python:3.14-slim
+    COPY --from=ghcr.io/astral-sh/uv:0.13.5 /uv /usr/local/bin/uv
+    COPY --from=ghcr.io/vividynamics/nare:<version>@sha256:<digest> /opt/nare-dist/ /tmp/nare-dist/
+    ENV UV_PYTHON_DOWNLOADS=never
+    RUN uv venv --python /usr/local/bin/python3 /opt/nare \
+        && uv pip install --python /opt/nare/bin/python --require-hashes \
+           -r /tmp/nare-dist/requirements.txt \
+        && uv pip install --python /opt/nare/bin/python --no-deps \
+           /tmp/nare-dist/nare-<version>-py3-none-any.whl \
+        && rm -rf /tmp/nare-dist
+    ENV PATH=/opt/nare/bin:$PATH
+
+`--require-hashes` refuses any dependency that is not the exact file the lock
+names, and `--no-deps` keeps the wheel from pulling anything the file does not
+list. `UV_PYTHON_DOWNLOADS=never` keeps uv on the base image's Python rather
+than downloading one. The release workflow installs these two files this way,
+on Python 3.12 and 3.14, before it pushes the image, and again from the
+published image after. The `tui` and `bedrock` extras are not in the file; a
+caller that needs one adds its packages with their own hashes.
+
 ## Providers
 
 Two model rails, with named providers on top of them. `--provider anthropic`
@@ -147,6 +184,13 @@ on the anthropic rail. Bash commands do not see the AWS credential variables, as
 the provider keys. The IAM actions the rail needs are `bedrock:InvokeModel` and
 `bedrock:InvokeModelWithResponseStream` on the model or inference profile.
 
+For recognizable Claude 3 and Claude 4 through 4.6 IDs, nare sends
+`anthropic_version` as `bedrock-2023-05-31` before the SDK signs the request.
+[These models require the older API version on Bedrock](https://platform.claude.com/docs/en/build-with-claude/claude-on-amazon-bedrock-legacy).
+Newer models and opaque profile IDs keep the installed SDK's default. If an
+opaque profile points to an older model, use an ID that includes the model
+name or an SDK version compatible with that model.
+
 The rail is tested offline, with the real SDK client, real SigV4 signing and an
 AWS event stream. Against a self-hosted Bedrock-compatible endpoint, the wire path
 is verified: SigV4 signing, the InvokeModel request bodies, tool calls and their
@@ -166,31 +210,41 @@ reasons, a fixed thinking budget on Haiku 4.5, and bash credential withholding
 `https://api.vanikai.com/v1` and reads `VANIK_API_KEY`. `--provider
 vanik-staging` is the same provider on the staging deployment,
 `https://api.vanikai.dev/v1`, with its own key in `VANIK_STAGING_API_KEY`,
-since the two deployments issue separate keys. Vanik is invitation-only; its
-console issues the API keys. `nare auth login --provider vanik` (or
+since the two deployments issue separate keys. Request keys in the Vanik console. `nare auth login --provider vanik` (or
 `vanik-staging`) stores one, as for the other providers.
 
     nare run --yes --provider vanik --model glm-5.3-flash "..."
     nare run --yes --model vanik-staging/glm-5.3-flash "..."
 
-Vanik speaks Chat Completions, so tools, reasoning, structured output and
-usage are the openai rail's. What the provider adds:
+Vanik uses Chat Completions. Nare streams requests to keep the connection
+open during long turns. `--stream` controls whether you see partial replies.
+Nare honors `retriable: false` in HTTP and streaming errors. With
+`--capacity-queue`, it can wait out a retriable `429 parallel_limit_exceeded`
+or `503 no_eligible_offer` before a request starts.
 
-- Vanik's error envelope is read, on a response and inside a stream, and an
-  error Vanik marks `retriable: false` is never resent.
-- Its two refusals before dispatch, `429 parallel_limit_exceeded` and `503
-  no_eligible_offer`, queue under `--capacity-queue`.
-- Every request is streamed on the wire, because only a stream carries
-  keepalives through the edge. `--stream` still decides whether you see deltas.
-- `--effort max` is sent as `xhigh`, Vanik's highest level.
-- Image input is refused: Vanik is text-only.
-- No context window is discovered yet; pass `--context-window` when it matters.
-  Without `--max-tokens`, the output cap is the model's default on Vanik.
+When available, the model resource supplies the combined context limit and
+maximum output size. Nare respects smaller limits you set. Without
+`--max-tokens`, Vanik chooses the output cap. `--effort max` maps to `xhigh`
+unless the model explicitly advertises `max`. These providers take text only.
 
-`--base-url` overrides either endpoint. The live test, `uv run pytest -m live
-tests/test_vanik_transport.py`, runs one turn and one tool call against
-staging when `VANIK_STAGING_API_KEY` is set (`VANIK_STAGING_MODEL` picks the
-model).
+`--base-url` overrides either endpoint. To run the optional staging test,
+set `VANIK_STAGING_API_KEY` and run
+`uv run pytest -m live tests/test_vanik_transport.py`. Set
+`VANIK_STAGING_MODEL` to select a different model.
+
+### Checking a model
+
+    nare doctor --provider vanik-staging --model glm-5.3-flash --json
+    nare doctor -m vanik/glm-5.3-flash -m anthropic/claude-sonnet-5
+
+`doctor` makes up to four billable model requests per model. It checks a
+streamed reply, a schema-constrained answer and a tool call with known
+arguments. It then saves and reloads the conversation in memory and checks
+whether the model returns a fresh random tool result. The probes use
+synthetic data and have no access to project tools. Exit 0 means all
+requested checks passed. `--timeout` limits each probe in seconds.
+
+### Proxy settings and retries
 
 For a LiteLLM proxy, `--proxy-num-retries 0` sends `num_retries: 0` on every
 OpenAI-compatible request, including streamed and schema-constrained turns.
@@ -209,6 +263,12 @@ timeout, a dropped connection, a stream that ends early, or HTTP 429, 502,
 `NARE_REQUEST_*` environment variable. A 401 or 404 is never resent. Each
 retry is a `progress` event, and the `result` line counts them in `retries`.
 See [provider retries](docs/contract.md#provider-retries-and-the-request-timeout).
+
+If the provider says the prompt is too long before it starts answering,
+Nare can shorten older tool history and try once with a smaller request.
+It keeps the last two turns and never repeats a tool call to recover.
+`--request-retries 0` disables this fallback. See
+[context recovery](docs/contract.md#context-recovery).
 
 A provider or proxy that refuses a request for capacity before it dispatches
 anything (HTTP 429 with a capacity marker) can be waited out with
@@ -441,6 +501,79 @@ such as `Policy()` to offer `write`, `edit` and `bash`; `approve` then gates eac
 call the policy allows.
 See [calling nare from Python](docs/contract.md#calling-nare-from-python).
 
+### Requiring an answer
+
+If a provider sometimes returns a successful response with no text, add
+`--require-answer` to request a replacement before reporting success.
+
+    nare run --tools none --require-answer "What is 19 + 23?"
+
+The default allowance is one correction. A second empty reply ends with
+`no_answer`. This also covers a tool-use stop that supplied no call.
+See [answer requirements](docs/contract.md#answer-requirements) for the
+shared budget and Python option.
+
+### Keeping an unattended run on track
+
+    nare run --yes --jsonl --require-answer --separate-corrections \
+      --max-tool-repeats 3 --protect-tests --save-tool-output \
+      "Fix the fee calculation without changing tests."
+
+With `--separate-corrections` an empty reply and a malformed JSON answer
+can each get a retry. `--max-tool-repeats 3` stops on the third matching
+read, failed command or unchanged edit without progress.
+
+Use `--report-test-changes` to see which tests changed and which calls
+coincided with each change. `--test-pattern 'acceptance/*.golden'` adds
+project-specific checks. `--protect-tests` also blocks direct test writes
+and fails the run if tests change indirectly. It cannot undo shell commands.
+
+`--save-tool-output` keeps large redacted command and external tool results
+in the session. The model can use `read` or `search` on a saved result if
+you allow those tools. Treat session files as private. See
+[run controls](docs/contract.md#run-controls) for storage and detection limits.
+
+### Checking shell commands
+
+If another process changes a file after Nare reads or writes it, the built-in
+`write` and `edit` tools ask for a fresh read. Use `--no-stale-check` to opt out.
+When you require reads with `--require-read`, `--require-reads` or
+`--require-cited-reads`, Nare checks the current file contents before
+accepting an answer, including after its own edits.
+
+For tasks with choices that affect behavior, add `--require-decision`.
+
+    nare run --require-decision "Increase the worker count."
+
+Nare asks for a missing value, checks ambiguous single-function removals
+and guards existing tests against changes without permission. See
+[decision checks](docs/contract.md#decision-checks) for the limits.
+
+When the exact invocation matters, add `--require-commands` to `nare run`.
+
+    nare run --require-commands "Run exactly 'make check'. Report the result."
+    nare run --require-commands "Run python inspect.py N for each N from 1 through 6, one at a time. Read every result before writing the report."
+
+Nare checks the model's proposed commands before asking for approval. It
+tracks what actually ran, including timeouts and nonzero exits. A premature
+answer gets one correction by default. The check grants no permissions.
+See [command requirements](docs/contract.md#command-requirements) for the
+supported wording and limits.
+
+### Checking the final workspace
+
+Use `--require-unchanged` to catch changes to a file the model should leave
+alone. Add `--verify-command` to check the work before accepting the answer.
+
+    nare run --root . --require-unchanged tests/test_parse.py \
+      --verify-command '["python3", "-I", "/opt/checks/parse.py"]' \
+      "Fix the parser and leave the tests unchanged."
+
+Both options work independently, with or without a schema. A failed check
+allows one repair by default. Keep the verifier and its dependencies outside
+the model's write access. A file check detects a final change and leaves
+recovery to the model or caller. See [work verification](docs/contract.md#work-verification).
+
 ## Terminal UI
 
 `nare tui` is the same loop for a person, and so are `nare` and
@@ -624,6 +757,10 @@ and the reply's tool calls do not run. Past N the run ends `error` with
 `stop_reason=max_tokens` or `repetition`. `result.cutoffs` counts the cut-off replies
 over the session's life, and `result.budget.used_cutoffs` the ones this invocation saw.
 
+In a Chat Completions stream, Nare also checks for repetition once a
+`read` call's arguments exceed 4,096 characters. This check skips `write`
+and `edit` because files can contain repetitive text.
+
 `--timeout SECONDS` bounds one `nare run` by wall clock. At the deadline, or on
 SIGTERM or SIGINT, nare stops the call in flight, kills the bash commands the
 run started, saves the session and writes the result line with
@@ -644,6 +781,13 @@ changed; the compaction event counts the blocks removed. If estimated context
 still reaches the window, nare stops with `stop_reason=context` without
 calling the model. This character-based estimate can undercount; a provider
 can still reject context as `max_tokens`.
+
+Some tools hand out a page only once. When Nare shortens an MCP or caller
+tool result, it can keep the beginning, the end and uncommon lines from a
+repetitive log. Short receipts usually stay intact. These
+[excerpts](docs/contract.md#compaction-modes) can miss details or give way
+under pressure. Save important values as you go.
+
 With a configured base URL, window discovery uses `/v1/model/info` with a
 5 second timeout; failures use 32000. The lookup runs once per process for each
 gateway and model, failures included. Direct endpoints make no discovery request.
@@ -759,6 +903,11 @@ A caller can also register its own tools. The Python API takes `nare.Tool` value
 `tools=` to `nare.run` or `nare.step`, and `nare run --command-tools tools.json` runs a
 command for each call. Both follow the tool allowlist and the approval seam. See
 [caller tools](docs/contract.md#caller-tools).
+
+For a task like "Look up each price and write the sum to prices.txt",
+Nare adds the numbers returned by each MCP or caller tool. The model sees
+the original results, the [running total](docs/contract.md#sums-of-tool-results)
+and the number of successful calls. Repeated lookups count again.
 
 A caller check works the same way: `check=` in Python, or `nare run --schema
 answer.json --check-command '["python3", "/path/to/check.py"]'` for a caller that cannot

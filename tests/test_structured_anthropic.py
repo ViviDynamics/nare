@@ -12,11 +12,12 @@ from anthropic import transform_schema
 
 from nare.cli import main
 from nare.contract import describe
-from nare.loop import check_structured_output
-from nare.session import Message
+from nare.loop import check_structured_output, run
+from nare.session import Message, new_session
+from nare.tools import Policy
 from nare.transport import StructuredTransport
 from nare.transport.anthropic import AnthropicTransport, response_format_from
-from test_streaming import Bytes, anthropic_chunks
+from test_streaming import Bytes, anthropic_chunks, sse
 
 PERSON: dict[str, Any] = {
     "type": "object",
@@ -85,6 +86,82 @@ async def test_an_unconstrained_turn_is_unchanged(streaming: bool) -> None:
     await rail(seen, streaming=streaming).turn(HI, [TOOL])
     assert "output_config" not in seen[0]
     assert seen[0]["tools"][0]["name"] == "read"
+    assert "anthropic_version" not in seen[0]
+
+
+def schema_reply(streaming: bool, failed: bool) -> httpx2.Response:
+    # Even a complete JSON prefix can have a failing stop reason.
+    reason = "schema_enforcement_failed" if failed else "end_turn"
+    text = json.dumps({"name": "discard" if failed else "ada"})
+    block = {"type": "text", "text": text}
+    if not streaming:
+        return httpx2.Response(
+            200, json={**ANSWER, "content": [block], "stop_reason": reason}
+        )
+    chunks = anthropic_chunks()
+    chunks[2:4] = [
+        sse(
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": text},
+            },
+            "content_block_delta",
+        )
+    ]
+    chunks[-2] = chunks[-2].replace(b"end_turn", reason.encode())
+    return httpx2.Response(
+        200, headers={"content-type": "text/event-stream"}, stream=Bytes(chunks)
+    )
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("fails_again", [False, True])
+async def test_schema_failure_spends_one_correction_without_saving_the_reply(
+    streaming: bool, fails_again: bool
+) -> None:
+    requests: list[dict[str, Any]] = []
+    checked: list[Any] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        return schema_reply(streaming, len(requests) == 1 or fails_again)
+
+    transport = AnthropicTransport(
+        model="m",
+        api_key="test",
+        streaming=streaming,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    )
+    session = new_session("who?")
+    events = [
+        e
+        async for e in run(
+            session,
+            transport=transport,
+            policy=Policy(tools=frozenset()),
+            schema=PERSON,
+            structured_output="json_schema",
+            check=checked.append,
+        )
+    ]
+    first, second = requests
+    assert first["output_config"]["format"] == second["output_config"]["format"]
+    assert not second.get("tools")
+    assert [m["role"] for m in second["messages"]] == ["user"]
+    assert "discard" not in json.dumps(second)
+    assert "discard" not in repr(session.messages)
+    assert session.turns == 2 and session.usage.output == 10
+    assert session.schema_corrections == 1 and session.retries == session.cutoffs == 0
+    (correction,) = [e for e in events if "schema_correction" in e.detail]
+    assert correction.detail["errors"][0]["code"] == "schema_enforcement_failed"
+    if fails_again:
+        assert (session.status, session.stop_reason) == ("error", "schema_violation")
+        assert session.output is None and checked == []
+        assert not any(e.type == "output" for e in events)
+    else:
+        assert session.status == "done"
+        assert session.output == {"name": "ada"} and checked == [session.output]
 
 
 async def test_the_format_sits_beside_effort() -> None:

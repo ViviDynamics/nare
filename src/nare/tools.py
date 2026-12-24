@@ -23,23 +23,28 @@ import subprocess
 import tempfile
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass, field
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Any, TypeGuard
 
 from PIL import Image
 
 from nare import mcp_defer, sandbox
+from nare.activity import RepetitionCheck, TestMonitor
 from nare.bash_rules import decide as decide_bash
 from nare.bash_rules import validate as validate_bash_rules
 from nare.events import redact
 from nare.mcp import ExternalTool
 from nare.roots import RootPins
 from nare.schema import validate
+from nare.shell_words import _commands
 from nare.tool_outcomes import ToolOutcome
 from nare.transport import CREDENTIAL_ENV, ToolCall
+from nare.verification import current_digest
 
 MAX_TOOL_OUTPUT = 30_000
+MAX_SAVED_CHARS = 4_000_000
+OUTPUT_ROW = 2_000
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
 MAX_IMAGE_PIXELS = 20_000_000
 MAX_IMAGE_EDGE = 8000
@@ -79,7 +84,9 @@ def _cut_middle(text: str, room: int, what: str, hint: str = "") -> str:
     return text[:head] + marker + text[len(text) - (keep - head) :]
 
 
-def _cap_streams(out: str, err: str, cap: int = MAX_TOOL_OUTPUT) -> str:
+def _cap_streams(
+    out: str, err: str, cap: int = MAX_TOOL_OUTPUT, hint: str = _BASH_HINT
+) -> str:
     """stdout then stderr, within `cap` together, each cut in its middle.
 
     Capped apart, so a flood of stdout cannot push stderr out: a stream that
@@ -94,8 +101,8 @@ def _cap_streams(out: str, err: str, cap: int = MAX_TOOL_OUTPUT) -> str:
         err_room = cap - len(out)
     else:
         err_room = half
-    return _cut_middle(out, cap - err_room, "stdout", _BASH_HINT) + _cut_middle(
-        err, err_room, "stderr", _BASH_HINT
+    return _cut_middle(out, cap - err_room, "stdout", hint) + _cut_middle(
+        err, err_room, "stderr", hint
     )
 
 
@@ -259,14 +266,59 @@ def read_file(path: str, offset: int = 0, limit: int = 2000) -> str:
     return _read_lines(Path(path).read_bytes(), offset, limit)[0]
 
 
-def write_file(path: str, content: str) -> str:
+@dataclass(frozen=True)
+class _Version:
+    versions: dict[str, str]
+    target: Path
+    given: Path
+    check: bool
+
+    @property
+    def key(self) -> str:
+        return hashlib.sha256(os.fsencode(self.target)).hexdigest()
+
+    @property
+    def alias(self) -> str:
+        return "alias:" + hashlib.sha256(os.fsencode(self.given)).hexdigest()
+
+    def remember(self, digest: str) -> None:
+        self.versions[self.key] = digest
+        self.versions[self.alias] = self.key
+
+    def verify(self) -> None:
+        if not self.check:
+            return
+        previous = self.versions.get(self.key)
+        if self.versions.get(self.alias, self.key) != self.key or (
+            previous is not None and current_digest(self.target) != previous
+        ):
+            raise ValueError(
+                f"{self.given} changed since the last read or write. "
+                "Read it again before changing it and preserve unrelated changes."
+            )
+
+
+def _save(target: Path, content: str, version: _Version | None) -> None:
+    data = content.replace("\n", os.linesep).encode("utf-8")
+    if version:
+        version.verify()
+    target.write_bytes(data)
+    if version:
+        # Do not credit a concurrent writer's bytes to this tool.
+        version.remember(hashlib.sha256(data).hexdigest())
+
+
+def write_file(path: str, content: str, *, version: _Version | None = None) -> str:
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
+    if not target.parent.is_dir():
+        if version:
+            version.verify()
+        target.parent.mkdir(parents=True, exist_ok=True)
+    _save(target, content, version)
     return f"wrote {len(content)} characters to {path}"
 
 
-def edit_file(path: str, old: str, new: str) -> str:
+def edit_file(path: str, old: str, new: str, *, version: _Version | None = None) -> str:
     """Replace the one exact occurrence of `old`, or fail saying why not.
 
     Exact text that fails cleanly is the design: a fuzzy or line-numbered
@@ -275,6 +327,8 @@ def edit_file(path: str, old: str, new: str) -> str:
     or on which lines it appears more than once. The edit still fails.
     """
     target = Path(path)
+    if version:
+        version.verify()
     text = target.read_text(encoding="utf-8")
     if not old:
         raise ValueError("old is empty; to replace a whole file, use write")
@@ -287,7 +341,7 @@ def edit_file(path: str, old: str, new: str) -> str:
             f"{_listed(_occurrences(text, old))}; include enough "
             "surrounding context to make it unique"
         )
-    target.write_text(text.replace(old, new), encoding="utf-8")
+    _save(target, text.replace(old, new), version)
     return f"edited {path}"
 
 
@@ -431,6 +485,44 @@ SELF_KILL_HINT = (
     "pkill -f also matches the shell running this command; use a pattern "
     "like `nex[t]-server`, or kill by `$!`."
 )
+
+BASH_TIMEOUT = ToolOutcome("tool_error", "bash_timeout")
+
+
+def _runs_pytest(command: str) -> bool:
+    # A filename or an argument mentioning pytest is not a test invocation.
+    commands = _commands(command)
+    if not commands:
+        return False
+    words = commands[0]
+    program = Path(words[0]).name
+    return (
+        program == "pytest"
+        or (program in {"python", "python3"} and words[1:3] == ["-m", "pytest"])
+        or (program == "uv" and words[1:3] == ["run", "pytest"])
+    )
+
+
+def _timeout_message(command: str, exc: subprocess.TimeoutExpired) -> str:
+    # The command is already in the tool call. Repeating it here can drown
+    # out the last test name or stack frame, especially with a heredoc.
+    lines = [f"TimeoutExpired: bash timed out after {exc.timeout} seconds."]
+    for label, data in (("stdout", exc.output), ("stderr", exc.stderr)):
+        if data:
+            text = data.decode(errors="replace") if isinstance(data, bytes) else data
+            lines.append(f"Partial {label}:\n" + _cut_middle(redact(text), 2000, label))
+    lines.append(
+        "The command may have made partial changes. Inspect the current state "
+        "before retrying. If the timeout was expected, continue with the task."
+    )
+    if _runs_pytest(command):
+        lines.append(
+            "If pytest hung, inspect the last test and its fixtures. Check setup "
+            "and teardown for blocking calls. To locate a stall, run one test "
+            "by path::name with -vv -o faulthandler_timeout=5 and a short bash "
+            'tool timeout such as "timeout": 15. Rerun the suite after the fix.'
+        )
+    return "\n".join(lines)
 
 
 @dataclass(frozen=True)
@@ -622,6 +714,7 @@ async def bash_outcome(
     cwd: str | None = None,
     credentials: bool = False,
     confine: sandbox.Confinement | None = None,
+    saved_outputs: dict[str, str] | None = None,
 ) -> BashOutcome:
     """Run a command, confined when `confine` is given, else as a plain shell.
 
@@ -631,7 +724,12 @@ async def bash_outcome(
     """
     if confine is None:
         return await _run_shell(
-            command, timeout, cwd=cwd, credentials=credentials, argv=_shell(command)
+            command,
+            timeout,
+            cwd=cwd,
+            credentials=credentials,
+            argv=_shell(command),
+            saved_outputs=saved_outputs,
         )
     # Resolved: Seatbelt matches the real path, and macOS temp folders are
     # reached through /var, a link to /private/var.
@@ -645,6 +743,7 @@ async def bash_outcome(
             credentials=credentials,
             argv=argv,
             scratch=scratch,
+            saved_outputs=saved_outputs,
         )
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -658,6 +757,7 @@ async def _run_shell(
     credentials: bool,
     argv: list[str],
     scratch: Path | None = None,
+    saved_outputs: dict[str, str] | None = None,
 ) -> BashOutcome:
     """Run `argv` (the shell, possibly wrapped) in its own process group, with no
     stdin.
@@ -722,8 +822,11 @@ async def _run_shell(
         # exist, raises its own error, so dispatch reports it.
         raise started
     proc = started
+    # Cancelling communicate() loses everything it has already read. Keep
+    # draining both pipes until the group is killed, then collect the output.
+    communication = asyncio.create_task(proc.communicate())
     try:
-        out, err = await asyncio.wait_for(proc.communicate(), timeout)
+        out, err = await asyncio.wait_for(asyncio.shield(communication), timeout)
         # In here so a cancel during the probe kills the group too: the call
         # then never returns, so dispatch never hears of the group.
         lingers = await _lingers(proc.pid)
@@ -733,14 +836,22 @@ async def _run_shell(
         # prctl(PR_SET_CHILD_SUBREAPER), then listing /proc/self/task/*/children.
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
-        await proc.wait()
         if isinstance(exc, TimeoutError):
-            # Raised, not returned: dispatch turns it into an is_error result,
-            # so the model still sees the timeout and can adapt.
-            raise subprocess.TimeoutExpired(command, timeout) from None
+            # An escaped child can keep a pipe open even after the group
+            # died. Bound the drain as well as the command.
+            out = err = b""
+            with contextlib.suppress(TimeoutError, OSError):
+                out, err = await asyncio.wait_for(communication, 1)
+            raise subprocess.TimeoutExpired(
+                command, timeout, output=out, stderr=err
+            ) from None
+        await proc.wait()
         raise
-    output = _cap_streams(
-        out.decode(errors="replace"), err.decode(errors="replace")
+    finally:
+        if not communication.done():
+            communication.cancel()
+    output = _limited_result(
+        saved_outputs, out.decode(errors="replace"), err.decode(errors="replace")
     ).strip()
     code = proc.returncode
     assert code is not None  # communicate() returns after the exit
@@ -1131,6 +1242,84 @@ def _lines(
             yield number, text, digest
 
 
+def _limited_result(
+    saved: dict[str, str] | None, out: str, err: str | None = None
+) -> str:
+    """Save before truncation. Redact before cutting through a possible secret."""
+    if saved is None or len(out) + len(err or "") <= MAX_TOOL_OUTPUT:
+        return (
+            _cap_streams(out, err)
+            if err is not None
+            else _cut_middle(out, MAX_TOOL_OUTPUT, "the result")
+        )
+    out = redact(out)
+    if err is not None:
+        err = redact(err)
+    full = out + (err or "")
+    ref = "nare-output:" + hashlib.sha256(full.encode()).hexdigest()[:20]
+    if ref in saved or len(full) + sum(map(len, saved.values())) <= MAX_SAVED_CHARS:
+        saved[ref] = full
+        note = (
+            f"[Saved output: use search with path={ref} and pattern, or "
+            "read with this path, "
+            f"zero-based offset and limit. Lines wrap at {OUTPUT_ROW} characters.]\n"
+        )
+    else:
+        note = "[Session output storage full. This result was not saved.]\n"
+    room = MAX_TOOL_OUTPUT - len(note)
+    if err is not None:
+        return note + _cap_streams(out, err, room, "")
+    return note + _cut_middle(out, room, "the result")
+
+
+def _saved_page(saved: dict[str, str], name: str, args: dict[str, Any]) -> str:
+    path = args["path"]
+    if path not in saved:
+        raise ValueError("unknown output handle in this session")
+    source = StringIO(saved[path], newline=None)
+
+    def rows() -> Iterator[tuple[int, str]]:
+        for i, row in enumerate(iter(lambda: source.readline(OUTPUT_ROW), "")):
+            yield i, row.rstrip("\n")
+
+    if name == "read":
+        start, limit = args.get("offset", 0), args.get("limit", 2000)
+        if start < 0 or limit < 1:
+            raise ValueError("saved output needs offset >= 0 and limit >= 1")
+        lines: list[str] = []
+        size = 0
+        for i, line in rows():
+            if i < start:
+                continue
+            if len(lines) >= limit or size + len(line) > MAX_TOOL_OUTPUT - 80:
+                lines.append(f"[more: read with offset={i}]")
+                break
+            lines.append(line)
+            size += len(line) + 1
+        return "\n".join(lines)
+    pattern = args.get("pattern")
+    if not pattern:
+        raise ValueError("search of a saved output needs a pattern")
+    query = _call_id(path, pattern)
+    start_at = _position(args.get("cursor"), query)
+    if start_at is None:
+        start_at = 0
+    if type(start_at) is not int or start_at < 0:
+        raise ValueError("invalid saved output cursor")
+    regex = re.compile(pattern)
+    hits = ((i, line) for i, line in rows() if i >= start_at and regex.search(line))
+    header = f"{path} (zero-based offsets)"
+    page, cursor = _paginate(
+        hits,
+        lambda x: f"{x[0]}: {x[1]}",
+        lambda x: x[0] + 1,
+        query,
+        _clamp(args.get("limit"), SEARCH_LIMIT),
+        len(header) + 1,
+    )
+    return _render(header, (text for _, text in page), cursor)
+
+
 def _count(n: int, noun: str) -> str:
     return f"{n} {noun}" + ("" if n == 1 else "s")
 
@@ -1508,6 +1697,13 @@ class Policy:
     # so every copy of a policy shares them, and a replaced root seen through
     # one copy stops them all. Not a caller's setting.
     pins: RootPins | None = field(default=None, repr=False, compare=False)
+    stale_check: bool = True
+    # Initialized by run(), never inherited from a recorded policy.
+    repetitions: RepetitionCheck | None = field(default=None, repr=False, compare=False)
+    monitor: TestMonitor | None = field(default=None, repr=False, compare=False)
+    saved_outputs: dict[str, str] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         unknown = sorted(self.tools - set(TOOLS) - self.external.keys() - self.pending)
@@ -1638,6 +1834,7 @@ class Policy:
                 else {}
             ),
             **({"bash_credentials": True} if self.bash_credentials else {}),
+            **({} if self.stale_check else {"stale_check": False}),
             **({"bash_allow": sorted(self.bash_allow)} if self.bash_allow else {}),
             **({"bash_deny": sorted(self.bash_deny)} if self.bash_deny else {}),
             **(
@@ -1883,8 +2080,11 @@ async def dispatch(
     *,
     left_running: Callable[[int, str], None] | None = None,
     evidence: Callable[[Evidence], None] | None = None,
+    file_versions: dict[str, str] | None = None,
+    check_target: Callable[[Path, Path | None, str, str], None] | None = None,
     rule_match: Callable[[dict[str, Any]], None] | None = None,
     on_outcome: Callable[[ToolOutcome], None] | None = None,
+    on_bash: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run one tool call. Every failure comes back as an is_error result rather
     than an exception: the model adapts, which is what it is good at. A policy
@@ -2012,11 +2212,21 @@ async def dispatch(
                 text, failed = await external.call(checked)
             return tool_result(
                 call.id,
-                _cut_middle(text, MAX_TOOL_OUTPUT, "the result"),
+                _limited_result(policy.saved_outputs, text),
                 is_error=failed,
             )
         assert function is not None
         args = checked
+        if (
+            policy.saved_outputs is not None
+            and call.name in {"read", "search"}
+            and str(args.get("path", "")).startswith("nare-output:")
+        ):
+            # Only after allowlist, argument validation, approval and root checks.
+            text = await asyncio.to_thread(
+                _saved_page, policy.saved_outputs, call.name, args
+            )
+            return tool_result(call.id, text)
         if call.name in EVIDENCE_TOOLS:
             # Paths in results and evidence are relative to the root, which
             # `read` accepts. Set here, after the model's arguments, so it
@@ -2024,20 +2234,43 @@ async def dispatch(
             if call.name in NAVIGATION_TOOLS and args.get("path") in (None, ""):
                 args["path"] = "."
             args["base"] = str(policy.real_root) if policy.real_root else os.getcwd()
+        version = None
         if call.name in PATH_TOOLS and "path" in args:
-            args["path"] = str(policy.resolve(str(args["path"])))
+            supplied = str(args["path"])
+            target = policy.resolve(supplied)
+            if policy.monitor and call.name in {"edit", "write"}:
+                policy.monitor.check_target(supplied, target.resolve())
+            if check_target and call.name in {"edit", "write"}:
+                check_target(
+                    target.resolve(),
+                    policy.real_root,
+                    args.get("old", ""),
+                    args.get("new", args.get("content", "")),
+                )
+            if file_versions is not None and call.name in {"read", "write", "edit"}:
+                given = (policy.real_root or Path.cwd()) / supplied
+                version = _Version(
+                    file_versions, target.resolve(), given, policy.stale_check
+                )
+                if call.name != "read":
+                    args["version"] = version
+            args["path"] = str(target)
         if call.name == "bash" and policy.real_root is not None:
             args["cwd"] = str(policy.real_root)
         if call.name == "bash":
             # Set after the model's arguments, so it cannot be moved by them.
             args["credentials"] = policy.bash_credentials
             args["confine"] = policy.confinement()
+            if policy.saved_outputs is not None:
+                args["saved_outputs"] = policy.saved_outputs
         output: str | dict[str, Any]
         record: Evidence | None = None
         if call.name == "read":
             args["image_input"] = policy.image_input
             args["image_model"] = policy.image_model
             output, record = await asyncio.to_thread(_read_with_image, **args)
+            if version and record is not None:
+                version.remember(record["sha256"])
         elif call.name in NAVIGATION_TOOLS:
             page: Callable[..., tuple[str, Evidence]] = (
                 _list_page if call.name == "list" else _search_page
@@ -2045,12 +2278,32 @@ async def dispatch(
             text, record = await asyncio.to_thread(page, **args)
             output = text
         elif call.name == "bash":
-            outcome = await bash_outcome(**args)
+            try:
+                outcome = await bash_outcome(**args)
+            except subprocess.TimeoutExpired as exc:
+                if on_bash is not None:
+                    on_bash(args["command"])
+                if on_outcome is not None:
+                    on_outcome(BASH_TIMEOUT)
+                return tool_result(
+                    call.id, _timeout_message(args["command"], exc), is_error=True
+                )
+            if on_bash is not None:
+                on_bash(args["command"])
             if outcome.group is not None and left_running is not None:
                 left_running(outcome.group, group_label(str(args["command"])))
             return tool_result(call.id, outcome.text, is_error=outcome.failed)
         else:
+            watched = policy.repetitions if call.name in {"edit", "write"} else None
+            if watched:
+                watched.before = await asyncio.to_thread(
+                    current_digest, target.resolve()
+                )
             output = await asyncio.to_thread(function, **args)
+            if watched:
+                watched.after = await asyncio.to_thread(
+                    current_digest, target.resolve()
+                )
         if record is not None and evidence is not None:
             evidence({"tool": call.name, "tool_use_id": call.id, **record})
         if isinstance(output, dict):

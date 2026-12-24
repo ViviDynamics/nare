@@ -436,6 +436,27 @@ class OpenAITransport:
     async def prices(self) -> Prices | None:
         return await self._metadata.prices()
 
+    def context_parts(
+        self, messages: list[Message], tools: list[dict[str, Any]], **options: Any
+    ) -> tuple[object, object, object]:
+        """Scope, fixed prompt fields and history, in this adapter's encoding."""
+        body = self._payload(messages, tools, **options)
+        history = body["messages"]
+        prefix: dict[str, Any] = {
+            k: body[k] for k in ("tools", "tool_choice", "response_format") if k in body
+        }
+        if self.system is not None:
+            prefix["system"] = history.pop(0)
+        origin = (
+            "chat",
+            self._base_url,
+            self.model,
+            self.effort,
+            self.image_input,
+            self.cache_breakpoints,
+        )
+        return origin, prefix, history
+
     def _payload(
         self,
         messages: list[Message],
@@ -667,6 +688,12 @@ class OpenAITransport:
                                 answer_watch.feed(function.get("arguments") or "")
                                 or looped
                             )
+                        elif call["function"]["name"] == "read":
+                            # A read takes a path and optional line numbers.
+                            # Writes and edits can carry repetitive file contents.
+                            arguments = call["function"]["arguments"]
+                            if len(arguments) > 4096 and degenerate(arguments):
+                                looped = True
                 if looped:
                     break
             clock.done()
@@ -727,9 +754,19 @@ class OpenAITransport:
         """
         status = response.status_code
         hint = CACHE_BREAKPOINTS_HINT if self.cache_breakpoints and status < 500 else ""
+        code = None
+        if status in (400, 422):
+            try:
+                body = response.json()
+            except (ValueError, RecursionError):
+                body = None
+            error = body.get("error") if isinstance(body, dict) else None
+            if isinstance(error, dict):
+                code = error.get("code") or error.get("type")
         return ProviderStatusError(
             f"chat completion failed with HTTP {status}: {error_body(response)}{hint}",
             status_code=status,
+            code=code if isinstance(code, str) else None,
             retry_after=response.headers.get("retry-after"),
         )
 
@@ -751,15 +788,18 @@ class OpenAITransport:
             content.append({"type": "text", "text": str(text)})
 
         calls: list[ToolCall] = []
+        lengths: list[int] = []
         for raw in message.get("tool_calls") or []:
             function = raw.get("function") or {}
-            args = _arguments(function.get("arguments", ""))
+            arguments = function.get("arguments") or ""
+            lengths.append(len(arguments))
+            args = _arguments(arguments)
             calls.append(
                 ToolCall(
                     id=raw.get("id", ""),
                     name=function.get("name", ""),
                     args=args,
-                    error=_argument_error(function.get("arguments", "")),
+                    error=_argument_error(arguments),
                 )
             )
             content.append(
@@ -774,6 +814,7 @@ class OpenAITransport:
         return Reply(
             content=content,
             tool_calls=calls,
+            argument_chars=lengths or None,
             usage=usage_from(payload.get("usage")),
             stop_reason=stop_reason_from(choice.get("finish_reason")),
             cost=cost,

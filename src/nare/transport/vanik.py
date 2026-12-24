@@ -9,13 +9,12 @@ reasoning, structured output and usage are the openai rail's. What differs:
 - Two refusals happen before dispatch and may queue under --capacity-queue:
   `429 parallel_limit_exceeded` (the key's concurrency limit) and
   `503 no_eligible_offer` (no host can serve the model now).
-- `reasoning_effort` stops at `xhigh`, so `max` is sent as `xhigh`.
+- Send `max` as `xhigh` unless the model explicitly supports `max`.
 - The edge cuts off a response with no first byte for 100 seconds, and only a
   stream carries keepalives, so every request is streamed on the wire. Whether
   the caller sees deltas is still --stream's choice.
 - Text only: image input is refused at startup.
-- There is no LiteLLM `/v1/model/info`, and Vanik's model listing reports no
-  context window, so none is discovered; --context-window sets one.
+- Model limits come from the vendor's model resource.
 
 `vanik` is production; `vanik-staging` is the same rail on the staging
 deployment, with its own key, since the two deployments issue separate keys.
@@ -27,6 +26,7 @@ import json
 import os
 from contextlib import aclosing
 from typing import Any
+from urllib.parse import quote
 
 import httpx2
 
@@ -66,6 +66,13 @@ class VanikError(ProviderStatusError):
         super().__init__(message, status_code=status_code, retry_after=retry_after)
         self.code = code
         self.retriable = retriable
+        self.capacity_marker = (
+            code
+            if retriable
+            and (status_code, code)
+            in {(429, "parallel_limit_exceeded"), (503, "no_eligible_offer")}
+            else None
+        )
 
 
 class VanikStreamError(RuntimeError):
@@ -146,13 +153,62 @@ class VanikTransport(OpenAITransport):
             image_input=False,
             request_timeout=request_timeout,
         )
-        if self.effort is not None:
-            self.effort = EFFORTS.get(self.effort, self.effort)
+        self.requested_effort = effort
+        self.requested_max_tokens = max_tokens
+        self._limits: dict[str, Any] | None = None
+        if effort is not None:
+            self.effort = EFFORTS.get(effort, effort)
+
+    async def _model_info(self) -> dict[str, Any]:
+        # Keep discovery local to this client, including its deployment and key.
+        if self._limits is None:
+            try:
+                response = await self._client.get(
+                    f"{self._base_url}/models/{quote(self.model, safe='')}",
+                    headers={"authorization": f"Bearer {self._key}"},
+                    timeout=5.0,
+                )
+                response.raise_for_status()
+                data = response.json()
+                if isinstance(data, dict) and data.get("id", self.model) == self.model:
+                    self._limits = data
+            except (httpx2.HTTPError, ValueError):
+                pass
+            if self._limits is None:
+                self._limits = {}
+        return self._limits
+
+    async def generation_settings(self, window: int | None) -> dict[str, Any]:
+        data = await self._model_info()
+        limit = data.get("max_output_tokens")
+        if type(limit) is not int or limit < 1:
+            limit = None
+        if limit and self.requested_max_tokens is not None:
+            self.max_tokens = min(limit, self.requested_max_tokens)
+        efforts = data.get("supported_reasoning_efforts")
+        if (
+            self.requested_effort == "max"
+            and isinstance(efforts, list)
+            and "max" in efforts
+        ):
+            self.effort = "max"
+        context = await self.context_window()
+        return {
+            "source": "models" if data else None,
+            "context_window": context,
+            "window_kind": "combined" if context else None,
+            "max_output_tokens": limit,
+            "requested": {
+                "max_tokens": self.requested_max_tokens,
+                "effort": self.requested_effort,
+                "context_window": window,
+            },
+            "sent": {"max_tokens": self.max_tokens, "effort": self.effort},
+        }
 
     async def context_window(self) -> int | None:
-        # Vanik's model listing reports no window yet, and LiteLLM's
-        # /v1/model/info is not there to ask.
-        return None
+        value = (await self._model_info()).get("context_window")
+        return value if type(value) is int and value > 0 else None
 
     async def prices(self) -> Prices | None:
         return None
@@ -222,7 +278,9 @@ class VanikTransport(OpenAITransport):
         found = envelope(response.text)
         if found is None:
             # Not Vanik's own answer: an edge error page, such as a 524.
-            return super()._failure(response)
+            error = super()._failure(response)
+            error.capacity_marker = None
+            return error
         status = response.status_code
         message = (
             f"{self.provider} chat completion failed with HTTP {status} "

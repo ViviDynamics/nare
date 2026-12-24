@@ -23,12 +23,15 @@ from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
+from pathlib import Path
 from typing import Any, Literal, cast
 
 from nare import mcp_defer as deferral
 from nare.accounting import Prices, finite_number, turn_usage
+from nare.activity import RepetitionCheck, TestMonitor
 from nare.caller_tools import Tool, external_tools
 from nare.capacity import Change, Grant, RouteLimiter
+from nare.commands import CommandCheck, CommandSeries
 from nare.compact import (
     COMPACTION_DEFAULT,
     COMPACTION_MODES,
@@ -37,6 +40,7 @@ from nare.compact import (
     CompactionMode,
     CompactionPoint,
     CompactionReport,
+    RequestContext,
     SummaryPlan,
     apply_summary,
     check_compaction_point,
@@ -49,13 +53,15 @@ from nare.corrections import (
     CORRECTION_LEAD,
     SCHEMA_CORRECTIONS_DEFAULT,
     charge,
+    charged_by_kind,
     check_max_corrections,
     correction_text,
     record,
 )
-from nare.events import Event, LiveText, redact
+from nare.decision import GUIDE, DecisionCheck
+from nare.events import Event, LiveText, redact, redact_value
 from nare.mcp import Server, connect
-from nare.reads import NO_READS, ReadRequirement, cited_unmet, read_record, unmet
+from nare.reads import NO_READS, ReadRequirement, read_record, unmet
 from nare.reads import build as build_reads
 from nare.schema import DuplicateKeyError, SchemaError, extract_json, validate
 from nare.session import (
@@ -79,6 +85,7 @@ from nare.tools import (
     route_deferred,
     tool_result,
 )
+from nare.totals import SUM_NOTICE, ToolSums
 from nare.transport import (
     CAPACITY_STATUS,
     Delta,
@@ -91,9 +98,11 @@ from nare.transport import (
     Transient,
     Transport,
     capacity_refusal,
+    context_rejection,
     provider_failure,
     transient,
 )
+from nare.verification import WorkCheck
 
 MAX_TURNS_DEFAULT = 50
 
@@ -366,6 +375,8 @@ def budget_record(
     if max_corrections is not None:
         record["schema_corrections"] = max_corrections
         record["used_schema_corrections"] = s.schema_corrections
+        if s.separate_corrections:
+            record["corrections_by_kind"] = charged_by_kind(s)
     if max_cutoffs is not None:
         record["cutoffs"] = max_cutoffs
     if cutoffs_from is not None:
@@ -615,6 +626,7 @@ _UNFINISHED: dict[StopReason, str] = {
     "repetition": "the model's reply repeated one span until it was cut off",
     "refusal": "the model refused to continue",
 }
+_SCHEMA_FAILURE = "provider could not enforce the schema"
 
 # What a corrected cut-off says to the model. A turn that carried tool calls
 # is told they did not run, since its calls were never sent to the tools.
@@ -995,7 +1007,7 @@ def _takes_reads(check: Check) -> bool:
 
 
 async def _check_errors(
-    parsed: Any, check: Check, reads: list[dict[str, Any]]
+    parsed: Any, check: Check, reads: list[dict[str, Any]], *, strict: bool = False
 ) -> list[SchemaError]:
     """The check's errors for a parsed answer. A check that raises, or returns
     something other than a list of errors, raises CheckRaised. `reads` are the
@@ -1007,7 +1019,12 @@ async def _check_errors(
             found = await found
         if isinstance(found, (str, Mapping)):
             raise TypeError("a check returns a list of errors, not one value")
-        return [_as_error(item) for item in (found or ())]
+        # A malformed verifier verdict (including False) must not pass.
+        if strict and isinstance(found, (bytes, bytearray)):
+            raise TypeError("verify requires a list of errors, not bytes")
+        if found is None or (not strict and not found):
+            return []
+        return [_as_error(item) for item in found]
     except Exception as exc:
         raise CheckRaised(f"check raised {type(exc).__name__}: {exc}") from exc
 
@@ -1288,7 +1305,205 @@ READS_HELD = (
 )
 
 
-def _hold_for_reads(
+def _correct_answer(
+    s: Session,
+    schema: dict[str, Any],
+    errors: list[SchemaError],
+    max_corrections: int,
+    *,
+    comparable: bool,
+    domain: bool = False,
+) -> Session:
+    """Share one correction allowance across local and provider validation."""
+    complaint = "; ".join(errors)
+    restated = schema_instruction(schema)
+    granted = charge(
+        s,
+        errors,
+        max_corrections,
+        comparable=comparable,
+        kind="domain" if domain else "schema",
+    )
+    if domain:
+        # A domain correction can require more tools, even after an earlier
+        # structural correction. Persist this choice across continuation.
+        s.schema_retried = False
+    if granted is None:
+        # The correction budget is spent. A model that cannot satisfy the
+        # schema after its allowed corrections will not satisfy it on the
+        # tenth turn either, and a caller waiting on data is better served
+        # by a named failure than by a budget spent in a loop.
+        s.status = "error"
+        s.stop_reason = "schema_violation"
+        s.error = f"answer does not satisfy the schema: {complaint}"
+        s.events.append(
+            Event("error", s.error, {"errors": [e.to_dict() for e in errors]})
+        )
+        return s
+    append_user_text(s, correction_text(granted, errors, restated))
+    s.events.append(
+        Event(
+            "progress",
+            f"schema correction {granted.number} "
+            f"({'charged' if granted.charged else 'free'}): {complaint}",
+            {
+                "schema_correction": record(granted),
+                "errors": [e.to_dict() for e in errors],
+            },
+        )
+    )
+    return s
+
+
+_ANSWER_MISSING = "The last reply had no answer text."
+_CALL_MISSING = "The last reply signaled tool use but supplied no tool call."
+_ANSWER_HINT = " Return the complete answer. Do not repeat completed actions."
+
+
+def _hold_for_answer(s: Session, reason: str, limit: int) -> None:
+    """Keep any active schema constraint and charge the shared budget."""
+    granted = charge(s, [reason], limit, comparable=False, kind="answer")
+    if granted is None:
+        s.status = "error"
+        s.stop_reason = "no_answer"
+        s.error = reason
+        s.events.append(Event("error", reason))
+        return
+    append_user_text(s, reason + _ANSWER_HINT)
+    s.events.append(
+        Event(
+            "progress",
+            f"answer correction {granted.number} (charged)",
+            {"answer_correction": record(granted)},
+        )
+    )
+
+
+def _hold_for_decision(s: Session, hint: str, limit: int) -> None:
+    s.schema_retried = False
+    s.output = None
+    granted = charge(
+        s, ["unresolved decision"], limit, comparable=False, kind="decision"
+    )
+    if granted is None:
+        s.status = "error"
+        s.stop_reason = "decision_required"
+        s.error = "A required choice remains unresolved. " + hint
+        s.events.append(Event("error", s.error))
+        return
+    append_user_text(s, hint)
+    s.events.append(
+        Event(
+            "progress",
+            f"decision correction {granted.number} (charged)",
+            {"decision_correction": record(granted)},
+        )
+    )
+
+
+def _hold_for_commands(s: Session, hint: str, limit: int) -> None:
+    """A correction must still offer tools. Never log the caller's command."""
+    s.schema_retried = False
+    reason = "final answer before the required commands ran"
+    granted = charge(s, [reason], limit, comparable=False, kind="commands")
+    if granted is None:
+        s.status = "error"
+        s.stop_reason = "commands_required"
+        s.error = reason
+        s.events.append(Event("error", reason))
+        return
+    append_user_text(s, hint)
+    s.events.append(
+        Event(
+            "progress",
+            f"command correction {granted.number} (charged)",
+            {"command_correction": record(granted)},
+        )
+    )
+
+
+VERIFY_HELD = "Work verification failed. Inspect the files and correct the work. "
+
+
+async def _hold_for_work(
+    s: Session,
+    policy: Policy,
+    work: WorkCheck,
+    answer: Any,
+    limit: int,
+    reads: ReadRequirement,
+) -> bool:
+    """Only check an otherwise acceptable answer. Shield it from callback edits."""
+    if stop_for_replaced_root(s, policy):
+        return True
+    checked = False
+    problems: list[str] = []
+    try:
+        changed = await asyncio.to_thread(work.changed)
+        if not changed and work.verify is not None:
+            checked = True
+            errors = await _check_errors(
+                deepcopy(answer), work.verify, deepcopy(read_record(s)), strict=True
+            )
+            if stop_for_replaced_root(s, policy):
+                return True
+            changed = await asyncio.to_thread(work.changed)
+            problems.extend(errors)
+    except (CheckRaised, ValueError, OSError) as exc:
+        s.status = "error"
+        s.stop_reason = None
+        s.error = redact(str(exc))[:2000]
+        s.verification = {"status": "error"}
+        s.events.append(Event("error", s.error, {"verification": s.verification}))
+        return True
+    if changed:
+        problems.insert(0, "Restore the original files: " + ", ".join(changed))
+    # An external verifier can itself regenerate a cited file. Never issue
+    # a passing verdict on evidence which changed while the verifier ran.
+    if checked and not problems and await _hold_for_reads(s, reads, limit, answer):
+        s.verification = {"status": "unchecked"}
+        return True
+    status = "failed" if problems else "passed"
+    s.verification = {
+        "status": status,
+        "check": checked,
+        "required_unchanged": list(work.before),
+        "changed": changed,
+    }
+    s.events.append(
+        Event(
+            "progress",
+            f"Work verification {status}",
+            {"verification": redact_value(s.verification)},
+        )
+    )
+    if not problems:
+        return False
+
+    # File repairs need tools even after a constrained schema correction.
+    s.schema_retried = False
+    complaint = redact("; ".join(problems))[:2000]
+    granted = charge(
+        s, ["verification_failed"], limit, comparable=False, kind="verification"
+    )
+    if granted is None:
+        s.status = "error"
+        s.stop_reason = "verification_failed"
+        s.error = "work verification failed: " + complaint
+        s.events.append(Event("error", s.error))
+    else:
+        append_user_text(s, VERIFY_HELD + complaint)
+        s.events.append(
+            Event(
+                "progress",
+                f"Verification correction {granted.number}",
+                {"verification_correction": record(granted)},
+            )
+        )
+    return True
+
+
+async def _hold_for_reads(
     s: Session, reads: ReadRequirement, max_corrections: int, answer: Any = None
 ) -> bool:
     """Hold a final answer the run has not read enough to rest on.
@@ -1300,11 +1515,12 @@ def _hold_for_reads(
     answer, which the cited-path requirement reads; it is set only for a
     schema answer, the only kind a cited requirement can have.
     """
-    gaps = unmet(s, reads)
-    if reads.cited:
-        gaps += cited_unmet(s, reads, answer)
+    if not reads.active:
+        return False
+    gaps = await asyncio.to_thread(unmet, s, reads, answer)
     if not gaps:
         return False
+    s.output = None
     # The turn after a read hold is an ordinary turn: an earlier schema
     # correction must not keep it constrained with its tools withheld, since
     # the model now has to read.
@@ -1337,14 +1553,17 @@ SUMMARY_CALL = "compaction_summary"
 _NOTICES = frozenset(
     {
         QUESTION_NUDGE,
+        GUIDE,
         TURN_LIMIT,
+        _ANSWER_MISSING + _ANSWER_HINT,
+        _CALL_MISSING + _ANSWER_HINT,
         *(WRAP_UP.format(n) for n in range(1, WRAP_UP_TURNS + 1)),
         *_CUTOFF_GUIDANCE.values(),
         *(guidance + _CALLS_NOT_RUN for guidance in _CUTOFF_GUIDANCE.values()),
     }
 )
-# The notices whose end is filled in: the reads owed, the schema's complaints.
-_NOTICE_LEADS = (READS_HELD, CORRECTION_LEAD)
+# Notices with details specific to the turn.
+_NOTICE_LEADS = (READS_HELD, VERIFY_HELD, CORRECTION_LEAD, SUM_NOTICE)
 
 
 def loop_notice(text: str) -> bool:
@@ -1384,6 +1603,8 @@ def _cost_event(
             else None
         ),
     }
+    if reply is not None and reply.argument_chars is not None:
+        detail["argument_chars"] = reply.argument_chars
     if call is not None:
         detail["call"] = call
     return Event(
@@ -1482,6 +1703,7 @@ async def _summarize(
     plan: SummaryPlan,
     tier: SummaryTier,
     *,
+    sizing: RequestContext,
     window: int,
     prices: Prices | None,
     retry: RetryPolicy,
@@ -1533,7 +1755,11 @@ async def _summarize(
         s.usage += usage
         s.events.append(_cost_event(usage, SUMMARY_CALL, reply))
         text = _final_text(reply.content).strip()
-        if reply.tool_calls:
+        if reply.stop_reason == "schema_violation":
+            status = "failed"
+            text = ""
+            error = _SCHEMA_FAILURE
+        elif reply.tool_calls:
             status = "tool_call"
         elif reply.stop_reason == "refusal":
             # Its text says no, and would stand in for the turns it replaces.
@@ -1550,6 +1776,7 @@ async def _summarize(
                 window,
                 image_input=policy.image_input,
                 notice=loop_notice,
+                sizing=sizing,
             )
             status = "applied" if report is not None else "too_long"
     if status != "applied":
@@ -1578,7 +1805,8 @@ async def _summarize(
             },
         )
     )
-    return report, status != "failed"
+    # Even a discarded response can carry billable usage.
+    return report, usage is not None
 
 
 async def step(
@@ -1597,6 +1825,8 @@ async def step(
     max_corrections: int = SCHEMA_CORRECTIONS_DEFAULT,
     cutoffs: CutoffLimit | None = None,
     reads: ReadRequirement = NO_READS,
+    commands: CommandCheck | None = None,
+    work: WorkCheck | None = None,
     check: Check | None = None,
     tools: Sequence[Tool] = (),
     summary: bool = False,
@@ -1608,6 +1838,10 @@ async def step(
     compaction_target: float = TARGET,
     capacity: CapacityQueue | None = None,
     diagnose: Check | None = None,
+    sums: ToolSums | None = None,
+    require_answer: bool = False,
+    shared_window: bool = True,
+    decision: DecisionCheck | None = None,
 ) -> Session:
     # As run() does: a caller that drives step() itself with a typo is told,
     # rather than getting elide.
@@ -1621,66 +1855,6 @@ async def step(
             policy,
             external={**policy.external, **external_tools(tools)},
         )
-    report: CompactionReport | None = None
-    tier = summary_tier if summary_tier is not None else SummaryTier()
-    # Not on the turn-limit summary: the run ends after that call, and a
-    # resume compacts on its first step anyway. Not once a summary has not
-    # been applied in this invocation.
-    spent = False
-    # Nor on a budget's final answer turn, which a summary request would
-    # only spend on.
-    if compaction == "summary" and not summary and not wrapup and not tier.failed:
-        cap = getattr(transport, "max_tokens", None)
-        plan = plan_summary(
-            s,
-            context_window,
-            image_input=policy.image_input,
-            point=point,
-            output_cap=(
-                cap
-                if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0
-                else None
-            ),
-        )
-        if plan is not None:
-            report, spent = await _summarize(
-                s,
-                transport,
-                policy,
-                plan,
-                tier,
-                window=context_window,
-                prices=prices,
-                retry=retry,
-                on_event=on_event,
-                capacity=capacity,
-            )
-    if report is None:
-        report = compact(s, context_window, image_input=policy.image_input, point=point)
-    if report is not None:
-        report = replace(report, mode=compaction)
-        s.events.append(
-            Event("progress", _compaction_text(report), {"compaction": asdict(report)})
-        )
-    # A summary request that crossed a limit has still been kept when it passed
-    # its checks, and the turn is not sent. Checked before the context size, so
-    # the run ends `budget` even when the estimate still reaches the window.
-    if spent and check_budget(s):
-        return s
-    size = estimate(s, image_input=policy.image_input)
-    if size >= context_window:
-        s.status = "error"
-        s.stop_reason = "context"
-        s.error = f"context estimate {size:.0f} reaches window {context_window}"
-        s.events.append(Event("error", s.error))
-        return s
-    input_messages = len(s.messages)
-    input_chars = context_chars(s.messages, image_input=policy.image_input)
-    model_messages = (
-        s.messages
-        if policy.image_input
-        else _without_images(s.messages, policy.image_model)
-    )
     offered = policy.schemas()
     # A summary keeps this turn's tools on the wire, so the request's prefix
     # matches the turn before it: signed thinking binds to the tools array, and
@@ -1696,6 +1870,124 @@ async def step(
     # answer is checked against the schema as any free answer is.
     keep_tools = (summary or wrapup) and bool(offered)
     constrained = not keep_tools and _constrained(s, schema, structured_output, offered)
+    constraints: dict[str, Any] = {"response_schema": schema}
+    if structured_output not in (None, "json_schema"):
+        constraints["response_mode"] = structured_output
+    parts = getattr(transport, "context_parts", None)
+    cap = getattr(transport, "max_tokens", None)
+    output_cap = cap if type(cap) is int and cap > 0 else None
+    reserve = (output_cap or 0) if shared_window else 0
+
+    def measure(definitions: list[dict[str, Any]], **options: Any) -> RequestContext:
+        if parts is None:
+            return RequestContext(reserve=reserve)
+        return RequestContext.build(
+            partial(parts, tools=definitions, **options), reserve
+        )
+
+    sizing = (
+        measure([], **constraints)
+        if constrained
+        else measure(offered, tool_choice="none")
+        if keep_tools
+        else measure(offered)
+    )
+    # If the fixed fields alone do not fit, keep the history for a resume.
+    fixed = sizing.prefix_chars if sizing.parts else len(s.system or "")
+    can_compact = reserve < context_window and (
+        sizing.calibrated(s) or fixed / 4 + reserve < context_window
+    )
+    report: CompactionReport | None = None
+    tier = summary_tier if summary_tier is not None else SummaryTier()
+    # Not on the turn-limit summary: the run ends after that call, and a
+    # resume compacts on its first step anyway. Not once a summary has not
+    # been applied in this invocation.
+    spent = False
+    # Nor on a budget's final answer turn, which a summary request would
+    # only spend on.
+    if (
+        can_compact
+        and compaction == "summary"
+        and not summary
+        and not wrapup
+        and not tier.failed
+    ):
+        plan = plan_summary(
+            s,
+            context_window,
+            image_input=policy.image_input,
+            point=point,
+            output_cap=output_cap,
+            sizing=sizing,
+            summary_size=measure(offered, tool_choice="none")
+            if offered
+            else measure([]),
+        )
+        if plan is not None:
+            report, spent = await _summarize(
+                s,
+                transport,
+                policy,
+                plan,
+                tier,
+                window=context_window,
+                sizing=sizing,
+                prices=prices,
+                retry=retry,
+                on_event=on_event,
+                capacity=capacity,
+            )
+    if can_compact and report is None:
+        report = compact(
+            s,
+            context_window,
+            image_input=policy.image_input,
+            point=point,
+            command_results=commands.results if commands else (),
+            sizing=sizing,
+        )
+    if report is not None:
+        report = replace(report, mode=compaction)
+        s.events.append(
+            Event("progress", _compaction_text(report), {"compaction": asdict(report)})
+        )
+    # A summary request that crossed a limit has still been kept when it passed
+    # its checks, and the turn is not sent. Checked before the context size, so
+    # the run ends `budget` even when the estimate still reaches the window.
+    if spent and check_budget(s):
+        return s
+
+    def measurement() -> tuple[int, float, dict[str, Any]]:
+        chars = sizing.chars(s.messages, policy.image_input)
+        size = (
+            sizing.tokens(s, chars)
+            if sizing.parts
+            else estimate(s, image_input=policy.image_input)
+        )
+        return (
+            chars,
+            size,
+            {
+                "input_estimate": math.ceil(size),
+                "prefix_chars": sizing.prefix_chars,
+                "output_reserve": reserve,
+                "window": context_window,
+                "calibrated": sizing.calibrated(s),
+            },
+        )
+
+    wire_chars, size, context = measurement()
+    if size + reserve >= context_window:
+        s.status = "error"
+        s.stop_reason = "context"
+        reserved = f" plus {reserve} reserved output tokens" if reserve else ""
+        s.error = (
+            f"context estimate {size:.0f}{reserved} reaches window {context_window}"
+        )
+        s.events.append(Event("error", s.error, {"context": context}))
+        return s
+    input_messages = len(s.messages)
+    input_chars = context_chars(s.messages, image_input=policy.image_input)
     if constrained:
         s.events.append(
             Event(
@@ -1710,15 +2002,12 @@ async def step(
                 },
             )
         )
-    constraints: dict[str, Any] = {"response_schema": schema}
-    if structured_output not in (None, "json_schema"):
-        constraints["response_mode"] = structured_output
     # Off, the transport is called exactly as before: (messages, tools).
     streamed = bool(getattr(transport, "streaming", False)) and on_delta is not None
 
     emitted = _Emitted()
 
-    async def attempt() -> Reply:
+    async def attempt(model_messages: list[Message]) -> Reply:
         if streamed:
             reply = None
             async with aclosing(
@@ -1754,25 +2043,104 @@ async def step(
             else transport.turn(model_messages, offered)
         )
 
-    reply = await _with_retries(
-        s,
-        transport,
-        attempt,
-        retry,
-        on_event,
-        capacity=capacity,
-        emitted=emitted,
-        constrained=constrained,
-    )
+    async def request(messages: list[Message]) -> Reply:
+        if not policy.image_input:
+            messages = _without_images(messages, policy.image_model)
+        return await _with_retries(
+            s,
+            transport,
+            partial(attempt, messages),
+            retry,
+            on_event,
+            capacity=capacity,
+            emitted=emitted,
+            constrained=constrained,
+        )
+
+    try:
+        reply = await request(s.messages)
+    except Exception as exc:
+        if not retry.retries or emitted.any or not context_rejection(exc):
+            raise
+        # Try a single smaller input. Copy the command references with the
+        # messages so elision can still recognize the exact result blocks.
+        messages, command_results = deepcopy(
+            (s.messages, commands.results if commands else [])
+        )
+        reduced = compact(
+            replace(s, messages=messages),
+            context_window,
+            image_input=policy.image_input,
+            point=point,
+            command_results=command_results,
+            rejected=True,
+            sizing=sizing,
+        )
+        if reduced is None or reduced.after >= reduced.before:
+            raise
+        reply = await request(messages)
+        # Commit only after a reply. A second refusal or cancellation must
+        # leave the original history available for resume.
+        s.messages = messages
+        if commands:
+            commands.results = command_results
+        input_chars = context_chars(messages, image_input=policy.image_input)
+        wire_chars, _, context = measurement()
+        s.events.append(
+            Event(
+                "progress",
+                "provider rejected context, " + _compaction_text(reduced),
+                {"compaction": asdict(reduced), "context_recovery": True},
+            )
+        )
     s.last_input_tokens = (
         reply.usage.input + reply.usage.cache_read + reply.usage.cache_write
     )
     s.last_input_messages = input_messages
     s.last_input_chars = input_chars
     s.last_input_image_input = policy.image_input
+    s.last_input_prefix = sizing.key
+    s.last_input_wire_chars = wire_chars if sizing.key else 0
     usage = turn_usage(reply, prices)
     s.usage += usage
     s.turns += 1
+    cost = _cost_event(usage, reply=reply)
+    if sizing.parts:
+        cost.detail["context"] = context
+    if reply.stop_reason == "schema_violation":
+        # Count the turn, but never append a failed assistant message (even
+        # an empty one) or allow any of its calls to reach the tools.
+        s.events.append(cost)
+        s.stop_reason = reply.stop_reason
+        if stop_for_replaced_root(s, policy):
+            return s
+        if schema is None or summary:
+            s.status = "error"
+            s.error = _SCHEMA_FAILURE
+            s.events.append(Event("error", s.error))
+            return s
+        return _correct_answer(
+            s,
+            schema,
+            [SchemaError("schema_enforcement_failed", (), _SCHEMA_FAILURE)],
+            max_corrections,
+            comparable=False,
+        )
+    # Account for the turn, but never save an unusable assistant message or
+    # let text from a missing tool call become validated partial output.
+    if (
+        require_answer
+        and not reply.tool_calls
+        and reply.stop_reason not in _UNFINISHED
+        and (reply.stop_reason == "tool_use" or not _final_text(reply.content).strip())
+    ):
+        s.events.append(cost)
+        s.stop_reason = reply.stop_reason
+        if stop_for_replaced_root(s, policy) or summary or wrapup:
+            return s
+        missing = _CALL_MISSING if reply.stop_reason == "tool_use" else _ANSWER_MISSING
+        _hold_for_answer(s, missing, max_corrections)
+        return s
     # A cut-off reply is corrected while the invocation's budget lasts. The
     # decision is made before the reply is kept: an empty one has nothing to
     # keep, and an empty assistant turn is one the vendors reject on resume.
@@ -1811,14 +2179,21 @@ async def step(
             s.events.append(Event("progress", block.get("text", "")))
         elif block.get("type") == "thinking":
             s.events.append(Event("thinking", block.get("thinking", "")))
-    s.events.append(_cost_event(usage, reply=reply))
+    s.events.append(cost)
 
     # A tool turn can carry already valid findings alongside its calls. Keep
     # the latest schema-valid document without claiming the task completed.
     # With a check, nothing is kept here: the check runs only on a candidate
     # final answer, and the final-answer branch below decides whether it is
     # the output. Turn text that is not JSON is never parsed for a check.
-    if schema is not None and check is None and diagnose is None:
+    if (
+        schema is not None
+        and check is None
+        and diagnose is None
+        and commands is None
+        and work is None
+        and decision is None
+    ):
         candidate = _final_text(reply.content)
         if not _answer_errors(
             candidate, schema, cut_off=reply.stop_reason in CUTOFF_REASONS
@@ -1858,6 +2233,19 @@ async def step(
             s.stop_reason = "no_answer"
             s.events.append(Event("error", s.error))
             return s
+        if summary and work:
+            # A turn-limit summary cannot stand in for verified completion.
+            return s
+        if decision and (
+            hint := decision.answer_problem(text if schema is None else "")
+        ):
+            if not summary:
+                _hold_for_decision(s, hint, max_corrections)
+            return s
+        if commands and commands.pending:
+            if not summary:
+                _hold_for_commands(s, commands.pending.hint, max_corrections)
+            return s
         if schema is None:
             if _nudge_question(
                 s,
@@ -1867,7 +2255,11 @@ async def step(
                 summary=summary,
             ):
                 return s
-            if _hold_for_reads(s, reads, max_corrections):
+            if await _hold_for_reads(s, reads, max_corrections):
+                return s
+            if work and await _hold_for_work(
+                s, policy, work, text, max_corrections, reads
+            ):
                 return s
             s.status = "done"
             s.events.append(Event("output", text))
@@ -1904,51 +2296,28 @@ async def step(
             return s
         if not errors:
             answer = extract_json(text)
-            if _hold_for_reads(s, reads, max_corrections, answer):
+            if await _hold_for_reads(s, reads, max_corrections, answer):
+                return s
+            if work and await _hold_for_work(
+                s, policy, work, answer, max_corrections, reads
+            ):
                 return s
             s.output = answer
             s.status = "done"
             s.events.append(Event("output", text, {"output": s.output}))
             return s
-        complaint = "; ".join(errors)
-        restated = schema_instruction(schema)
-        granted = charge(
+        return _correct_answer(
             s,
+            schema,
             errors,
             max_corrections,
             comparable=_parses(text),
-            kind="domain" if domain_errors else "schema",
+            domain=bool(domain_errors),
         )
-        if domain_errors:
-            # A domain correction can require more tools, even after an earlier
-            # structural correction. Persist this choice across continuation.
-            s.schema_retried = False
-        if granted is None:
-            # The correction budget is spent. A model that cannot satisfy the
-            # schema after its allowed corrections will not satisfy it on the
-            # tenth turn either, and a caller waiting on data is better served
-            # by a named failure than by a budget spent in a loop.
-            s.status = "error"
-            s.stop_reason = "schema_violation"
-            s.error = f"answer does not satisfy the schema: {complaint}"
-            s.events.append(
-                Event("error", s.error, {"errors": [e.to_dict() for e in errors]})
-            )
-            return s
-        append_user_text(s, correction_text(granted, errors, restated))
-        s.events.append(
-            Event(
-                "progress",
-                f"schema correction {granted.number} "
-                f"({'charged' if granted.charged else 'free'}): {complaint}",
-                {
-                    "schema_correction": record(granted),
-                    "errors": [e.to_dict() for e in errors],
-                },
-            )
-        )
-        return s
 
+    if work:
+        # A repair can change the files. The next answer needs a fresh verdict.
+        s.verification = {"status": "unchecked"}
     for call in reply.tool_calls:
         s.events.append(
             Event("tool_use", call.name, dict(call.args), tool_use_id=call.id)
@@ -1987,6 +2356,8 @@ async def step(
     # name for a call that mcp_call ran, the call's own name otherwise.
     named: dict[str, str] = {}
     outcomes: dict[str, ToolOutcome] = {}
+    external_results: list[tuple[str, str]] = []
+    requested = commands.pending if commands else None
     unanswered = "tool dispatch failed"
     try:
         if unfinished:
@@ -1997,6 +2368,10 @@ async def step(
                 for call in reply.tool_calls
             ]
         else:
+            # Check the entire turn before any approval or side effect.
+            problem = commands.problem(reply.tool_calls) if commands else None
+            if not problem and decision and not (summary or wrapup):
+                problem = decision.problem(reply.tool_calls, policy)
             # A refused ask (the policy excludes it) still goes to dispatch, so
             # the model learns it cannot ask at all rather than being told to
             # retry it alone.
@@ -2005,6 +2380,13 @@ async def step(
             # measurably slow because of it, and not before.
             refused = False
             for call in reply.tool_calls:
+                if s.status == "error":
+                    results.append(
+                        tool_result(
+                            call.id, "Skipped after the run stopped.", is_error=True
+                        )
+                    )
+                    continue
                 if summary or wrapup:
                     results.append(
                         tool_result(
@@ -2013,6 +2395,9 @@ async def step(
                             is_error=True,
                         )
                     )
+                    continue
+                if problem:
+                    results.append(tool_result(call.id, problem, is_error=True))
                     continue
                 # Here as well as in dispatch: the deferral step's own calls
                 # never reach dispatch, and a refused call is not counted.
@@ -2054,15 +2439,58 @@ async def step(
                 to_run = call if routed is None else routed.call
                 assert to_run is not None
                 named[call.id] = to_run.name
+                expected = commands.pending if commands else None
                 result = await dispatch(
                     to_run,
                     policy,
                     approve,
                     left_running=left_running,
                     evidence=evidence,
+                    file_versions=s.file_versions,
+                    check_target=decision.check_target if decision else None,
                     rule_match=bash_rule,
                     on_outcome=partial(outcomes.__setitem__, call.id),
+                    on_bash=commands.ran if commands else None,
                 )
+                if policy.repetitions:
+                    policy.repetitions.completed(s, to_run, result)
+                if (
+                    policy.monitor
+                    and (
+                        to_run.name == "bash"
+                        or to_run.name in policy.external
+                        or to_run.name in {"edit", "write"}
+                    )
+                    and policy.replaced_root() is None
+                ):
+                    await policy.monitor.check(s, to_run.id)
+                if decision and not (
+                    to_run.name == "read"
+                    and str(to_run.args.get("path", "")).startswith("nare-output:")
+                    and policy.saved_outputs is not None
+                ):
+                    decision.completed(to_run, result, policy, s.evidence)
+                    s.pending_removal = decision.single and not decision.removed
+                    s.pending_setting = decision.missing_setting
+                if sums and to_run.name in policy.external and not result["is_error"]:
+                    external_results.append((to_run.name, result["content"]))
+                if (
+                    commands
+                    and isinstance(expected, CommandSeries)
+                    and commands.pending is not expected
+                    and not result["is_error"]
+                ):
+                    commands.results.append(result)
+                if (
+                    commands
+                    and expected
+                    and commands.pending is expected
+                    and call.name == "bash"
+                    and call.args.get("command") == expected.text
+                ):
+                    # The call did not run (e.g. approval denied). Later calls
+                    # were checked assuming this step would have run.
+                    problem = expected.hint
                 results.append(result)
                 if "image" in result:
                     image = result["image"]
@@ -2120,6 +2548,8 @@ async def step(
     # the turn that saw it.
     if stop_for_replaced_root(s, policy):
         return s
+    if s.status == "error":
+        return s
     if unfinished and corrected:
         # Merged into the tool results just kept, so the turn stays well formed.
         append_user_text(s, _CUTOFF_GUIDANCE[reply.stop_reason] + _CALLS_NOT_RUN)
@@ -2127,11 +2557,15 @@ async def step(
         s.status = "error"
         s.error = unfinished
         s.events.append(Event("error", unfinished))
+    elif commands and (update := commands.update(requested)):
+        append_user_text(s, update)
     elif only_asks and not failed:
         # Blocked on what happened, not on what the model called: a refused,
         # unapproved or malformed ask came back as an error and asked nothing.
         s.status = "blocked"
         s.questions = questions_from(reply.tool_calls)
+    if sums and external_results and (notice := sums.update(external_results)):
+        append_user_text(s, notice)
     return s
 
 
@@ -2149,6 +2583,9 @@ async def _live_step(
     max_corrections: int = SCHEMA_CORRECTIONS_DEFAULT,
     cutoffs: CutoffLimit | None = None,
     reads: ReadRequirement = NO_READS,
+    commands: CommandCheck | None = None,
+    decision: DecisionCheck | None = None,
+    work: WorkCheck | None = None,
     check: Check | None = None,
     summary: bool = False,
     wrapup: bool = False,
@@ -2159,6 +2596,9 @@ async def _live_step(
     compaction_target: float = TARGET,
     capacity: CapacityQueue | None = None,
     diagnose: Check | None = None,
+    sums: ToolSums | None = None,
+    require_answer: bool = False,
+    shared_window: bool = True,
 ) -> AsyncGenerator[Event, None]:
     queue: asyncio.Queue[Event] = asyncio.Queue()
     buffers: dict[Literal["progress", "thinking"], LiveText] = {
@@ -2200,6 +2640,12 @@ async def _live_step(
             max_corrections=max_corrections,
             cutoffs=cutoffs,
             reads=reads,
+            commands=commands,
+            decision=decision,
+            shared_window=shared_window,
+            require_answer=require_answer,
+            sums=sums,
+            work=work,
             check=check,
             diagnose=diagnose,
             summary=summary,
@@ -2285,6 +2731,10 @@ async def _run(
     max_corrections: int = SCHEMA_CORRECTIONS_DEFAULT,
     max_cutoffs: int | None = None,
     reads: ReadRequirement = NO_READS,
+    commands: CommandCheck | None = None,
+    decision: DecisionCheck | None = None,
+    require_answer: bool = False,
+    work: WorkCheck | None = None,
     check: Check | None = None,
     inbox: Callable[[], list[str]] | None = None,
     question_nudge: bool = False,
@@ -2318,7 +2768,13 @@ async def _run(
     source = "flag"
     discover_prices = getattr(transport, "prices", None)
     try:
-        if window is None:
+        settings = getattr(transport, "generation_settings", None)
+        capabilities = await settings(window) if settings is not None else None
+        if capabilities is not None:
+            limit = capabilities["context_window"]
+            if limit and (window is None or limit < window):
+                source, window = "backend", limit
+        elif window is None:
             window = await transport.context_window()
             source = "backend"
         if prices is None and discover_prices is not None:
@@ -2351,10 +2807,11 @@ async def _run(
             "progress",
             f"context window {window} ({source})",
             {
+                **({"capabilities": capabilities} if capabilities is not None else {}),
                 "context_window": {
                     "tokens": window,
                     "source": source,
-                }
+                },
             },
         )
     )
@@ -2370,6 +2827,10 @@ async def _run(
             f"{getattr(transport, 'model', 'unspecified')}"
         ),
     )
+    if decision and session.status == "working":
+        append_user_text(session, GUIDE)
+    if commands and commands.pending and session.status == "working":
+        append_user_text(session, commands.pending.hint)
     if schema is not None:
         state_schema(session, schema)
     # Recorded before the first turn, so a run that dies still says what it was
@@ -2421,6 +2882,7 @@ async def _run(
     # Per invocation too, for the same reason.
     tool_calls = ToolCallLimit(max_tool_calls) if max_tool_calls is not None else None
     cutoffs = CutoffLimit(max_cutoffs) if max_cutoffs is not None else None
+    sums = ToolSums.requested(session.request) if policy.external else None
     # Per run, as the limits above: a caller's queue is only its configuration.
     capacity = fresh_queue(capacity)
     summary_tier = SummaryTier() if compaction == "summary" else None
@@ -2501,6 +2963,16 @@ async def _run(
                             max_corrections,
                             cutoffs,
                             reads,
+                            commands=commands,
+                            decision=decision,
+                            shared_window=context_window is not None
+                            or bool(
+                                capabilities
+                                and capabilities.get("window_kind") == "combined"
+                            ),
+                            require_answer=require_answer,
+                            sums=sums,
+                            work=work,
                             check=check,
                             diagnose=diagnose,
                             summary=summary,
@@ -2530,6 +3002,16 @@ async def _run(
                         max_corrections=max_corrections,
                         cutoffs=cutoffs,
                         reads=reads,
+                        commands=commands,
+                        decision=decision,
+                        shared_window=context_window is not None
+                        or bool(
+                            capabilities
+                            and capabilities.get("window_kind") == "combined"
+                        ),
+                        require_answer=require_answer,
+                        sums=sums,
+                        work=work,
                         check=check,
                         diagnose=diagnose,
                         summary=summary,
@@ -2592,6 +3074,19 @@ async def _run(
                         f"Type `continue` for up to {max_turns} more."
                     )
                     session.events.append(Event("error", session.error))
+        if (
+            policy.monitor
+            and session.status != "working"
+            and session.stop_reason != "test_changes"
+            and policy.replaced_root() is None
+        ):
+            await policy.monitor.check(session)
+        if session.status != "working" and session.test_changes:
+            changes = session.test_changes
+            details = ", ".join(f"{c['change']} {c['path']}" for c in changes)
+            session.events.append(
+                Event("progress", f"Test changes: {details}", {"test_changes": changes})
+            )
         while session.events:
             yield session.events.pop(0)
 
@@ -2617,6 +3112,17 @@ async def run(
     max_corrections: int = SCHEMA_CORRECTIONS_DEFAULT,
     max_cutoffs: int | None = None,
     require_reads: int = 0,
+    require_commands: bool = False,
+    require_decision: bool = False,
+    separate_corrections: bool = False,
+    max_tool_repeats: int | None = None,
+    report_test_changes: bool = False,
+    test_patterns: Sequence[str] = (),
+    protect_tests: bool = False,
+    save_tool_output: bool = False,
+    require_answer: bool = False,
+    verify: Check | None = None,
+    require_unchanged: Sequence[str] = (),
     require_read: Sequence[str] = (),
     require_cited_reads: Sequence[str] = (),
     cited_read_map: Mapping[str, str | Sequence[str]] | None = None,
@@ -2648,12 +3154,30 @@ async def run(
             )
     check_max_tool_calls(max_tool_calls)
     check_max_corrections(max_corrections)
+    if max_tool_repeats is not None and (
+        type(max_tool_repeats) is not int or max_tool_repeats < 2
+    ):
+        raise ValueError("max_tool_repeats must be an integer of at least 2")
+    session.separate_corrections = separate_corrections
     check_max_cutoffs(max_cutoffs)
     check_compaction(compaction)
     check_compaction_point(compaction_trigger, compaction_target)
     # No policy: read-only tools, whatever approver is passed. Only an explicit
     # policy enables write, edit or bash; the approver gates what it allows.
     base = Policy(tools=READ_ONLY_TOOLS) if policy is None else policy
+    monitor = None
+    if isinstance(test_patterns, str) or not all(
+        isinstance(p, str) and p for p in test_patterns
+    ):
+        raise ValueError("test_patterns takes a sequence of nonempty globs")
+    if report_test_changes or protect_tests or test_patterns:
+        try:
+            monitor = await asyncio.to_thread(
+                TestMonitor, base, protect_tests, tuple(test_patterns)
+            )
+        except OSError as exc:
+            raise ValueError(f"could not snapshot test files: {exc}") from exc
+    session.test_changes = [] if monitor else None
     approver = approve_all if approve is None else approve
     reads = build_reads(
         require_reads,
@@ -2663,6 +3187,30 @@ async def run(
         cited_map=cited_read_map,
         extra_roots=policy.real_extra_roots if policy is not None else (),
     )
+    work = None
+    if isinstance(require_unchanged, str):
+        raise ValueError("require_unchanged takes a sequence of paths")
+    if verify is not None or require_unchanged:
+        work = await asyncio.to_thread(
+            WorkCheck.start, base.real_root or Path.cwd(), require_unchanged, verify
+        )
+        if session.status == "working":
+            session.output = None
+            session.verification = {"status": "unchecked"}
+    commands = None
+    if require_commands:
+        commands = CommandCheck.build(session.request, bash="bash" in base.tools)
+        if session.status == "working":
+            session.output = None
+    decision = (
+        DecisionCheck(session.request, session.pending_setting, session.pending_removal)
+        if require_decision
+        else None
+    )
+    if decision and session.status == "working":
+        session.output = None
+        session.pending_setting = decision.missing_setting
+        session.pending_removal = decision.single
     if reads.active and "read" not in base.tools:
         raise ValueError("a read requirement needs the read tool")
     if reads.cited and schema is None:
@@ -2697,6 +3245,11 @@ async def run(
                 external=external,
                 pending=frozenset(),
                 defer_mcp=base.defer_mcp or mcp_defer,
+                repetitions=RepetitionCheck(max_tool_repeats)
+                if max_tool_repeats
+                else None,
+                monitor=monitor,
+                saved_outputs=session.tool_outputs if save_tool_output else None,
             )
             async with aclosing(
                 _run(
@@ -2717,6 +3270,10 @@ async def run(
                     max_corrections=max_corrections,
                     max_cutoffs=max_cutoffs,
                     reads=reads,
+                    commands=commands,
+                    decision=decision,
+                    require_answer=require_answer,
+                    work=work,
                     check=check,
                     diagnose=diagnose,
                     inbox=inbox,

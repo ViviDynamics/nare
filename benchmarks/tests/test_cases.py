@@ -38,6 +38,7 @@ SEEDS = {
     "report-refactor",
     # The opt-in sweep tier (#43): one experiment's instrument, run only when named.
     "deploy-feed-window",
+    "service-test-timeout",
 }
 
 EXTENDED = {
@@ -47,7 +48,7 @@ EXTENDED = {
     "report-refactor",
 }
 
-SWEEP = {"deploy-feed-window"}
+SWEEP = {"deploy-feed-window", "service-test-timeout"}
 
 
 def test_every_seed_case_loads() -> None:
@@ -167,6 +168,40 @@ def run_here(cmd: str, cwd: Path, out: Path | None = None) -> int:
     if out is not None:
         cmd = cmd.replace("/out/", f"{out}/")
     return subprocess.run(["sh", "-c", cmd], cwd=cwd, capture_output=True).returncode
+
+
+def test_hung_service_requires_a_real_timeout_before_the_fix(tmp_path: Path) -> None:
+    case = cases()["service-test-timeout"]
+    cmd = check_with(case.id, "/out/session.json")
+    reference = (case.directory / "solution" / "session.json").read_text()
+    session = tmp_path / "session.json"
+    session.write_text(reference)
+    assert run_here(cmd, tmp_path, tmp_path) == 0
+    for fake in (
+        reference.replace("TimeoutExpired:", "not run:"),
+        reference.replace('"timeout": 4', '"timeout": 120'),
+        reference.replace('"is_error": true', '"is_error": false'),
+        reference.replace("python -m pytest -vv", "python -m pytest -vv | head"),
+        reference.replace('"tool_use_id": "run"', '"tool_use_id": "unrelated"'),
+    ):
+        session.write_text(fake)
+        assert run_here(cmd, tmp_path, tmp_path) != 0
+    messages = json.loads(reference)["messages"]
+    edited = [
+        {"content": [{"type": "tool_use", "id": "fix", "name": "edit"}]},
+        {"content": [{"type": "tool_result", "tool_use_id": "fix", "is_error": False}]},
+    ]
+    session.write_text(json.dumps({"messages": edited + messages}))
+    assert run_here(cmd, tmp_path, tmp_path) != 0
+
+
+def test_hung_service_does_not_reward_removing_the_test(tmp_path: Path) -> None:
+    case = "service-test-timeout"
+    fixture_checkout(case, tmp_path)
+    cmd = check_with(case, "git diff --quiet")
+    assert run_here(cmd, tmp_path) == 0
+    (tmp_path / "test_preview.py").write_text("def test_ok(): pass\n")
+    assert run_here(cmd, tmp_path) != 0
 
 
 def after_with(

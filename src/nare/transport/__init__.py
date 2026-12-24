@@ -50,7 +50,13 @@ CREDENTIAL_ENV = frozenset(
 )
 
 StopReason = Literal[
-    "end_turn", "tool_use", "max_tokens", "stop_sequence", "refusal", "repetition"
+    "end_turn",
+    "tool_use",
+    "max_tokens",
+    "stop_sequence",
+    "refusal",
+    "repetition",
+    "schema_violation",
 ]
 
 # The levels Anthropic documents for output_config.effort. Not every model
@@ -155,6 +161,8 @@ class Reply:
     # Set by a rail that measured the request; None from one that did not
     # (a caller's own transport), which the cost event reports as null.
     timing: Timing | None = None
+    # Raw argument lengths in tool-call order, including incomplete JSON.
+    argument_chars: list[int] | None = None
 
 
 @dataclass(frozen=True)
@@ -186,12 +194,44 @@ class Transient:
 class ProviderStatusError(RuntimeError):
     """A provider answered a model request with an HTTP error status."""
 
+    # When set by a structured provider, this replaces substring matching.
+    capacity_marker: str | None
+
     def __init__(
-        self, message: str, *, status_code: int, retry_after: str | None = None
+        self,
+        message: str,
+        *,
+        status_code: int,
+        retry_after: str | None = None,
+        code: str | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.retry_after = retry_after
+        self.code = code
+
+
+def context_rejection(exc: Exception) -> bool:
+    """Only an explicit input refusal. Error text may quote the prompt."""
+    if getattr(exc, "status_code", None) not in (400, 422):
+        return False
+    if isinstance(exc, ProviderStatusError):
+        return exc.code in (
+            "context_length_exceeded",
+            "context_window_exceeded",
+            "prompt_too_long",
+        )
+    # The Messages SDK exposes the error object or its enclosing response.
+    body = getattr(exc, "body", None)
+    if not isinstance(body, dict):
+        return False
+    error = body.get("error", body)
+    return (
+        isinstance(error, dict)
+        and error.get("type") == "invalid_request_error"
+        and isinstance(error.get("message"), str)
+        and error["message"].startswith("prompt is too long:")
+    )
 
 
 # A capacity refusal: the provider turned the request away before dispatch, so
@@ -232,6 +272,11 @@ def capacity_refusal(
     while current is not None:
         status = getattr(current, "status_code", None)
         if type(status) is int and status in statuses:
+            if hasattr(current, "capacity_marker"):
+                marker = current.capacity_marker
+                if isinstance(marker, str) and marker in markers:
+                    return Capacity(marker, _retry_after(current), status)
+                return None
             text = str(current)
             for marker in markers:
                 if marker in text:

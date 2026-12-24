@@ -45,7 +45,7 @@ from nare.session import (
 from nare.transport import Transport
 
 # The first word that keeps meaning a subcommand. Anything else is a task.
-SUBCOMMANDS = ("run", "tui", "contract", "redact", "mcp")
+SUBCOMMANDS = ("doctor", "run", "tui", "contract", "redact", "mcp")
 # The person-facing commands this module answers, in Codex's spelling.
 SESSION_COMMANDS = ("sessions", "resume", "fork")
 AUTH_COMMANDS = ("auth", "login", "logout")
@@ -101,6 +101,7 @@ Start here:
   -c, -r <id>         continue the newest session here, or the one named;
                       --fork-session writes the continuation as a new one
   sessions            nare sessions: this directory's saved sessions
+  doctor              probe a model with small live requests
   auth                nare auth login|status|logout: store a key once
                       (also nare login, nare logout)
   resume, fork        nare resume [--last|<id>], nare fork [--last|<id>]:
@@ -630,6 +631,8 @@ def read_prompt(args: argparse.Namespace, prog: str) -> None:
         if context and context.strip():
             if not context.endswith("\n"):
                 context += "\n"
+            # Only the task can request command checks or tool totals.
+            args.task_prompt = args.prompt
             args.prompt = f"{args.prompt}\n\n<stdin>\n{context}</stdin>"
         return
     command = "nare -p" if prog == "nare" else prog

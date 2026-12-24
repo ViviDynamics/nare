@@ -176,6 +176,8 @@ class Session:
     last_input_messages: int = 0
     last_input_chars: int = 0
     last_input_image_input: bool | None = None
+    last_input_prefix: str | None = None
+    last_input_wire_chars: int = 0
     policy: dict[str, Any] = field(default_factory=dict)
     budget: dict[str, Any] = field(default_factory=dict)
     output: Any = None
@@ -189,6 +191,8 @@ class Session:
     # corrections spent; every correction made, free or charged, with its
     # codes; the distinct errors earlier answers made; and the fewest errors a
     # failing answer has made. Cleared by reopen(), as schema_retried is.
+    # Run setting, reset on reopen. The log remains the source of truth.
+    separate_corrections: bool = False
     schema_corrections: int = 0
     schema_correction_log: list[dict[str, Any]] = field(default_factory=list)
     schema_errors_seen: list[str] = field(default_factory=list)
@@ -208,6 +212,14 @@ class Session:
     # call order: the session's copy of the evidence its progress events
     # carried. A record, so reopen() keeps it.
     evidence: list[dict[str, Any]] = field(default_factory=list)
+    # Last successful read or write, separate from evidence of actual reads.
+    # Hash path keys too, so an absolute host path need not enter the session.
+    file_versions: dict[str, str] = field(default_factory=dict)
+    test_changes: list[dict[str, Any]] | None = None
+    # Redacted, bounded results. Handles never designate a path on disk.
+    tool_outputs: dict[str, str] = field(default_factory=dict)
+    pending_setting: str | None = None
+    pending_removal: bool = False
     # The bash calls a policy rule decided, as {tool_use_id, effect, patterns}
     # in call order: the session's copy of the progress events they carried.
     # Never the command text. A record, so reopen() keeps it.
@@ -248,6 +260,12 @@ class Session:
     contract: int = CONTRACT_VERSION
     nare: str = NARE_VERSION
     events: list[Event] = field(default_factory=list, compare=False)
+    # Only new_session and reopen supply the instruction for this invocation.
+    request: str | None = field(default=None, init=False, repr=False, compare=False)
+    # The current invocation's verdict never describes a reopened workspace.
+    verification: dict[str, Any] = field(
+        default_factory=dict, init=False, compare=False
+    )
     version: int = SESSION_VERSION
 
 
@@ -467,6 +485,7 @@ def _first_prompt(session: Session) -> str:
 
 def new_session(prompt: str, session_id: str | None = None) -> Session:
     s = Session(id=session_id or uuid.uuid4().hex)
+    s.request = prompt
     append_user_text(s, prompt)
     return s
 
@@ -514,6 +533,22 @@ def dumps(s: Session) -> str:
     """
     raw = asdict(s)
     raw.pop("events")
+    raw.pop("request")
+    raw.pop("verification")
+    raw.pop("separate_corrections")
+    if raw["test_changes"] is None:
+        raw.pop("test_changes")
+    if not raw["tool_outputs"]:
+        raw.pop("tool_outputs")
+    if raw["last_input_prefix"] is None:
+        raw.pop("last_input_prefix")
+        raw.pop("last_input_wire_chars")
+    if not raw["pending_removal"]:
+        raw.pop("pending_removal")
+    if raw["pending_setting"] is None:
+        raw.pop("pending_setting")
+    if not raw["file_versions"]:
+        raw.pop("file_versions")
     if not raw["mcp_loaded"]:
         raw.pop("mcp_loaded")
     if raw["started_at"] is None:
@@ -552,6 +587,10 @@ def dumps(s: Session) -> str:
     for message in redacted[first:]:
         message["content"] = without_sent_thinking(message["content"])
     raw["messages"] = redacted
+    if "test_changes" in raw:
+        raw["test_changes"] = redact_value(raw["test_changes"])
+    if "tool_outputs" in raw:
+        raw["tool_outputs"] = redact_value(raw["tool_outputs"])
     raw["system"] = redact_value(raw["system"])
     raw["forked_from"] = redact_value(raw["forked_from"])
     raw["summaries"] = redact_value(raw["summaries"])
@@ -597,6 +636,9 @@ def loads(text: str) -> Session:
         )
     # An older contract with this one's session shape: it is this nare's now.
     raw["contract"] = CONTRACT_VERSION
+    raw.pop("request", None)
+    # A raw dataclass snapshot may contain a verdict from another workspace.
+    raw.pop("verification", None)
     # Popped like version: once loaded, a session holds only valid thinking.
     vetted = raw.pop("stale_thinking_dropped", False) is True
     try:
@@ -621,6 +663,17 @@ def loads(text: str) -> Session:
             raw["process_groups"] = []
         if not isinstance(raw.get("evidence", []), list):
             raw["evidence"] = []
+        if (
+            not isinstance(raw.get("last_input_prefix"), (str, type(None)))
+            or type(raw.get("last_input_wire_chars", 0)) is not int
+        ):
+            raise TypeError("invalid context measurement")
+        if type(raw.get("pending_removal", False)) is not bool:
+            raise TypeError("pending_removal must be a boolean")
+        if not isinstance(raw.get("pending_setting"), (str, type(None))):
+            raise TypeError("pending_setting must be a string or null")
+        if not isinstance(raw.get("file_versions", {}), dict):
+            raise TypeError("file_versions must be an object")
         if not isinstance(raw.get("bash_rules", []), list):
             raw["bash_rules"] = []
         if not isinstance(raw.get("summaries", []), list):
@@ -637,6 +690,25 @@ def loads(text: str) -> Session:
             raise TypeError("failure must be an object or null")
         if not isinstance(raw.get("started_at"), (str, type(None))):
             raise TypeError("started_at must be a string or null")
+        saved = raw.get("tool_outputs", {})
+        if not isinstance(saved, dict) or not all(
+            isinstance(k, str) and k.startswith("nare-output:") and isinstance(v, str)
+            for k, v in saved.items()
+        ):
+            raise TypeError("invalid saved tool output")
+        changes = raw.get("test_changes")
+        if changes is not None and (
+            not isinstance(changes, list)
+            or not all(
+                isinstance(item, dict)
+                and isinstance(item.get("path"), str)
+                and item.get("change") in ("created", "modified", "deleted")
+                and isinstance(item.get("tool_use_ids", []), list)
+                and all(isinstance(call, str) for call in item.get("tool_use_ids", []))
+                for item in changes
+            )
+        ):
+            raise TypeError("invalid test change record")
         loaded = raw.get("mcp_loaded", {})
         if not isinstance(loaded, dict) or not all(
             isinstance(k, str) and isinstance(v, str) for k, v in loaded.items()
@@ -680,6 +752,8 @@ def reopen(s: Session, text: str | None = None) -> None:
     `ask` or follows up in the TUI. `output` is kept: an exhausted resume still
     reports the partial findings it already holds.
     """
+    s.request = text
+    s.verification = {}
     calls = unanswered(s.messages)
     if calls:
         # Whether the call ran is unknown: the model is told so, and checks.
@@ -706,6 +780,8 @@ def reopen(s: Session, text: str | None = None) -> None:
     # spent correction round would end on its first imperfect answer.
     s.schema_retried = False
     s.schema_corrections = 0
+    s.separate_corrections = False
+    s.test_changes = None
     s.schema_correction_log = []
     s.schema_errors_seen = []
     s.schema_fewest_errors = None

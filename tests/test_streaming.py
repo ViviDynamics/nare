@@ -594,8 +594,10 @@ def test_live_redaction_is_safe_at_every_chunk_boundary(credential: str) -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("window", [1000, 16000])
 async def test_incomplete_anthropic_tool_json_never_overwrites_file(
     tmp_path: Path,
+    window: int,
 ) -> None:
     from nare.loop import run
     from nare.session import new_session
@@ -644,10 +646,16 @@ async def test_incomplete_anthropic_tool_json_never_overwrites_file(
     _ = [
         event
         async for event in run(
-            session, transport=transport, budget_tokens=12, context_window=1000
+            session, transport=transport, budget_tokens=12, context_window=window
         )
     ]
     assert target.read_text() == "original"
+    if window == 1000:
+        # The tools and Claude's default 8192-token reply cannot fit.
+        assert session.stop_reason == "context" and session.turns == 0
+        assert not data.closed
+        return
+    assert data.closed
     assert session.messages[-1].content[0]["is_error"]
     assert "JSON" in session.messages[-1].content[0]["content"]
     assert session.usage.total_tokens == 15

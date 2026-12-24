@@ -29,6 +29,7 @@ from nare.caller_tools import (
     check_file_in_roots,
     command_check,
     command_tools,
+    command_verifier,
     parse_check_command,
 )
 from nare.capacity import (
@@ -41,6 +42,7 @@ from nare.capacity import (
     SharedStore,
     route_dir,
 )
+from nare.commands import CommandCheck
 from nare.compact import (
     COMPACTION_DEFAULT,
     COMPACTION_MODES,
@@ -56,7 +58,7 @@ from nare.contract import (
     describe,
 )
 from nare.corrections import SCHEMA_CORRECTIONS_DEFAULT
-from nare.events import Event, redact
+from nare.events import Event, redact, redact_value
 from nare.loop import (
     BUDGET_WRAPUP_DEFAULT,
     CAPACITY_REFUSALS_DEFAULT,
@@ -101,6 +103,7 @@ from nare.transport import (
     declared_concurrency,
     make_transport,
 )
+from nare.verification import validate_files
 
 log = logging.getLogger(__name__)
 
@@ -259,6 +262,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="print the installed nare version and exit",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    from nare import doctor
+
+    doctor.add_flags(
+        sub.add_parser("doctor", help="test configured models with live requests"),
+        PROVIDERS,
+    )
     sub.add_parser(
         "contract",
         help="print the machine contract this nare speaks, as JSON, and exit",
@@ -469,11 +478,63 @@ def add_run_command_flags(run_parser: argparse.ArgumentParser) -> None:
         type=int,
         metavar="N",
         help=(
-            "let the --schema answer be corrected up to N times in this run "
-            "(default 1). A correction is free, and does not count, when the "
-            "answer has fewer distinct errors than any earlier one; free corrections "
-            "need N above 1. Each correction names the earlier fixes to keep"
+            "allow N corrections across answer, schema, read, command and work "
+            "checks (default 1). With N above 1 a schema correction is free "
+            "when the answer has fewer distinct errors than any earlier one"
         ),
+    )
+    run_parser.add_argument(
+        "--separate-corrections",
+        action="store_true",
+        help="apply --max-corrections independently to each kind of correction",
+    )
+    run_parser.add_argument(
+        "--max-tool-repeats",
+        type=int,
+        metavar="N",
+        help="stop at N repeated tool calls without progress (N >= 2)",
+    )
+    run_parser.add_argument(
+        "--report-test-changes",
+        action="store_true",
+        help="include added, modified and deleted tests and specs in the result",
+    )
+    run_parser.add_argument(
+        "--test-pattern",
+        action="append",
+        default=[],
+        metavar="GLOB",
+        help="also treat root-relative paths matching GLOB as tests and report changes",
+    )
+    run_parser.add_argument(
+        "--protect-tests",
+        action="store_true",
+        help="block test edits and report any indirect changes as errors",
+    )
+    run_parser.add_argument(
+        "--save-tool-output",
+        action="store_true",
+        help="save large redacted tool results for read and search",
+    )
+    run_parser.add_argument(
+        "--require-unchanged",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="compare a file's final contents and permissions with its starting "
+        "state under the root. Repeat for more files",
+    )
+    run_parser.add_argument(
+        "--verify-command",
+        metavar="ARGV",
+        help="verify final work with a trusted JSON argv. Keep the verifier "
+        "outside the working roots. A nonzero exit requests a repair",
+    )
+    run_parser.add_argument(
+        "--verify-timeout",
+        type=float,
+        metavar="SECONDS",
+        help=f"timeout per --verify-command (default {COMMAND_TIMEOUT_DEFAULT:g})",
     )
     run_parser.add_argument(
         "--check-command",
@@ -519,6 +580,23 @@ def add_run_command_flags(run_parser: argparse.ArgumentParser) -> None:
             "or repetition. 0 ends at the first cut "
             f"(default {CUTOFFS_DEFAULT})"
         ),
+    )
+    run_parser.add_argument(
+        "--require-answer",
+        action="store_true",
+        help="require nonblank answer text and correct a tool-use stop without "
+        "a call (shares --max-corrections)",
+    )
+    run_parser.add_argument(
+        "--require-decision",
+        action="store_true",
+        help="ask about missing setting values, ambiguous removals and test conflicts",
+    )
+    run_parser.add_argument(
+        "--require-commands",
+        action="store_true",
+        help="check one exact bash command or numbered sequence in this prompt "
+        "before accepting an answer (requires bash)",
     )
     run_parser.add_argument(
         "--require-reads",
@@ -1188,6 +1266,11 @@ def add_run_flags(parser: argparse.ArgumentParser) -> None:
     )
     add_alias(parser, add_root, "--add-dir", action="append")
     parser.add_argument(
+        "--no-stale-check",
+        action="store_true",
+        help="allow writes to files changed since the last read or write",
+    )
+    parser.add_argument(
         "--bash-credentials",
         action="store_true",
         help=(
@@ -1508,6 +1591,7 @@ def policy_from_args(args: argparse.Namespace) -> Policy:
         extra_roots=extra_roots,
         pending=unresolved_names,
         bash_credentials=args.bash_credentials,
+        stale_check=not args.no_stale_check,
         bash_allow=frozenset(args.bash_allow),
         bash_deny=frozenset(args.bash_deny),
         approved_tools=approved,
@@ -1792,6 +1876,16 @@ def result_record(
     after the events; `nare -p --output-format json` prints it alone."""
     return {
         "type": "result",
+        **(
+            {"test_changes": redact_value(session.test_changes)}
+            if session.test_changes is not None
+            else {}
+        ),
+        **(
+            {"verification": redact_value(session.verification)}
+            if session.verification
+            else {}
+        ),
         "session_id": session.id,
         "status": session.status,
         "questions": session.questions,
@@ -1955,9 +2049,17 @@ async def _execute(
     reads_required = bool(
         args.require_reads or args.require_read or args.require_cited_reads
     )
-    # Reported for a schema run, or a run with reads required: each spends it.
+    # All completion checks spend the same correction budget.
     corrections_budget = (
-        corrections_limit if schema is not None or reads_required else None
+        corrections_limit
+        if schema is not None
+        or reads_required
+        or args.require_answer
+        or args.require_commands
+        or args.require_decision
+        or args.verifier is not None
+        or args.require_unchanged
+        else None
     )
     cutoffs_from = session.cutoffs
     timing = RequestTimingTotals()
@@ -2000,6 +2102,17 @@ async def _execute(
                 compaction_trigger=args.compaction_trigger,
                 compaction_target=args.compaction_target,
                 require_reads=args.require_reads or 0,
+                require_commands=args.require_commands,
+                require_decision=args.require_decision,
+                separate_corrections=args.separate_corrections,
+                max_tool_repeats=args.max_tool_repeats,
+                report_test_changes=args.report_test_changes,
+                test_patterns=args.test_pattern,
+                protect_tests=args.protect_tests,
+                save_tool_output=args.save_tool_output,
+                require_answer=args.require_answer,
+                verify=args.verifier,
+                require_unchanged=args.require_unchanged,
                 require_read=args.require_read or (),
                 require_cited_reads=args.require_cited_reads or (),
                 cited_read_map=cited_read_map,
@@ -2220,6 +2333,10 @@ def main(argv: list[str] | None = None, *, transport: Transport | None = None) -
         print(f"nare: {exc}", file=sys.stderr)
         return NEVER_STARTED
 
+    if args.command == "doctor":
+        from nare import doctor
+
+        return asyncio.run(doctor.diagnose(args, transport))
     if args.command == "contract":
         print(json.dumps(describe()), flush=True)
         return 0
@@ -2368,6 +2485,10 @@ def prepare_run(
         finite_number(args.timeout, "--timeout")
     if args.max_tool_calls is not None and args.max_tool_calls <= 0:
         raise ValueError("--max-tool-calls must be a positive integer")
+    if any(not pattern for pattern in args.test_pattern):
+        raise ValueError("--test-pattern requires a nonempty glob")
+    if args.max_tool_repeats is not None and args.max_tool_repeats < 2:
+        raise ValueError("--max-tool-repeats must be at least 2")
     if args.max_corrections is not None and args.max_corrections <= 0:
         raise ValueError("--max-corrections must be a positive integer")
     if args.max_cutoffs < 0:
@@ -2400,8 +2521,37 @@ def prepare_run(
     reads_required = bool(
         args.require_reads or args.require_read or args.require_cited_reads
     )
-    if args.max_corrections is not None and schema is None and not reads_required:
-        raise ValueError("--max-corrections requires --schema or a read requirement")
+    if (
+        args.max_corrections is not None
+        and schema is None
+        and not reads_required
+        and not args.require_answer
+        and not args.require_commands
+        and not args.require_decision
+        and args.verify_command is None
+        and not args.require_unchanged
+    ):
+        raise ValueError(
+            "--max-corrections requires --schema or a read requirement "
+            "or --require-answer or --require-commands or --require-decision "
+            "or work verification"
+        )
+    args.verifier = None
+    if args.verify_command is not None:
+        args.verifier = command_verifier(
+            parse_check_command(args.verify_command, flag="--verify-command"),
+            timeout=(
+                COMMAND_TIMEOUT_DEFAULT
+                if args.verify_timeout is None
+                else finite_number(args.verify_timeout, "--verify-timeout")
+            ),
+            root=policy.real_root or Path.cwd(),
+            extra_roots=policy.real_extra_roots,
+        )
+    elif args.verify_timeout is not None:
+        raise ValueError("--verify-timeout requires --verify-command")
+    if args.require_unchanged:
+        validate_files(policy.real_root or Path.cwd(), args.require_unchanged)
     if args.require_reads is not None and args.require_reads <= 0:
         raise ValueError("--require-reads must be a positive integer")
     if args.require_cited_reads and schema is None:
@@ -2425,6 +2575,16 @@ def prepare_run(
                 "need the read tool"
             )
     session = _load_or_new(args)
+    if args.verifier is not None or args.require_unchanged:
+        # A spent budget can skip run() entirely on resume.
+        session.output = None
+        session.verification = {"status": "unchecked"}
+    session.request = getattr(args, "task_prompt", session.request)
+    if args.require_decision:
+        session.output = None
+    if args.require_commands:
+        CommandCheck.build(session.request, bash="bash" in policy.tools)
+        session.output = None
     adopt_system(args, session)
     configure_budgets(
         session, args.budget_tokens, args.budget_usd, args.budget_cache_read_weight

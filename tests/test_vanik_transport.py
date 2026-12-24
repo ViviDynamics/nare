@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import secrets
 from typing import Any
 
 import httpx2
@@ -195,11 +196,57 @@ def test_the_keys_are_withheld_from_bash() -> None:
     assert {"VANIK_API_KEY", "VANIK_STAGING_API_KEY"} <= CREDENTIAL_ENV
 
 
-async def test_no_context_window_is_discovered() -> None:
-    server = Server()
-    assert await vanik(server).context_window() is None
-    assert await vanik(server).prices() is None
-    assert server.seen == []
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"context_window": True, "max_output_tokens": -1},
+        {"id": "another", "context_window": 99},
+        None,
+    ],
+)
+async def test_missing_or_invalid_limits_are_unknown(body: Any) -> None:
+    server = Server(httpx2.Response(200, json=body))
+    transport = vanik(server)
+    assert await transport.context_window() is None
+    assert await transport.prices() is None
+    assert len(server.seen) == 1
+
+
+@pytest.mark.parametrize("asked, sent", [(9000, 8192), (4096, 4096), (None, None)])
+async def test_vanik_published_limits(asked: int | None, sent: int | None) -> None:
+    server = Server(
+        httpx2.Response(
+            200,
+            json={
+                "id": "owner/flash",
+                "context_window": 128000,
+                "max_output_tokens": 8192,
+            },
+        ),
+        answer_stream(),
+    )
+    transport = vanik(
+        server, staging=True, model="owner/flash", max_tokens=asked, effort="max"
+    )
+    session = new_session("hi")
+    events = [e async for e in run(session, transport=transport, context_window=200000)]
+    assert session.status == "done", session.error
+    get, post = server.seen
+    assert str(get.url) == STAGING_BASE_URL + "/models/owner%2Fflash"
+    assert get.headers["authorization"] == f"Bearer {KEY}"
+    assert json.loads(post.content).get("max_tokens") == sent
+    [detail] = [e.detail for e in events if "context_window" in e.detail]
+    assert detail["context_window"] == {"source": "backend", "tokens": 128000}
+    cap = detail["capabilities"]
+    assert cap["source"] == "models" and cap["max_output_tokens"] == 8192
+    assert cap["requested"] == {
+        "max_tokens": asked,
+        "effort": "max",
+        "context_window": 200000,
+    }
+    assert cap["sent"] == {"max_tokens": sent, "effort": "xhigh"}
+    assert "effective" not in cap
 
 
 # The request ----------------------------------------------------------------
@@ -442,6 +489,7 @@ def test_a_503_is_a_capacity_status_only_where_the_transport_says_so() -> None:
 
 async def test_a_queued_503_is_waited_out_and_reported_with_its_status() -> None:
     server = Server(
+        httpx2.Response(404),
         refused(503, "no_eligible_offer", retriable=True, retry_after="2"),
         answer_stream("done"),
     )
@@ -462,6 +510,7 @@ async def test_a_queued_503_is_waited_out_and_reported_with_its_status() -> None
     assert session.capacity_refusals == 1
     assert session.retries == 0
     assert sleeps.waits == [2.0]
+    assert server.seen.pop(0).method == "GET"
     [first, second] = server.posts()
     assert first == second
     [event] = [e for e in events if "capacity" in e.detail]
@@ -478,8 +527,7 @@ async def test_a_queued_503_is_waited_out_and_reported_with_its_status() -> None
     reason="needs a Vanik staging key in VANIK_STAGING_API_KEY",
 )
 async def test_live_staging_smoke() -> None:
-    """One turn and one tool call against the staging deployment. The model is
-    VANIK_STAGING_MODEL; the test asserts shapes only, never server output."""
+    """The model must use fresh content returned by the tool."""
     model = os.environ.get("VANIK_STAGING_MODEL", "glm-5.3-flash")
     transport = make_transport(
         "vanik-staging",
@@ -502,10 +550,98 @@ async def test_live_staging_smoke() -> None:
             "required": ["path"],
         },
     }
-    called = await transport.turn(
-        [Message("user", [{"type": "text", "text": "Read the file README.md."}])],
-        [tool],
-    )
+    messages = [
+        Message(
+            "user",
+            [
+                {
+                    "type": "text",
+                    "text": "Read README.md and return only its exact contents.",
+                }
+            ],
+        )
+    ]
+    called = await transport.turn(messages, [tool])
     assert called.stop_reason == "tool_use"
     assert called.tool_calls and called.tool_calls[0].name == "read"
     assert isinstance(called.tool_calls[0].args.get("path"), str)
+
+    nonce = secrets.token_hex(12)
+    messages.extend(
+        [
+            Message("assistant", called.content),
+            Message(
+                "user",
+                [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": called.tool_calls[0].id,
+                        "content": nonce,
+                    }
+                ],
+            ),
+        ]
+    )
+    answer = await transport.turn(messages, [tool])
+    assert answer.stop_reason == "end_turn"
+    assert nonce in "".join(b.get("text", "") for b in answer.content)
+
+
+async def test_custom_url_preserves_the_model_endpoint() -> None:
+    server = Server(httpx2.Response(200, json={"context_window": 64000}))
+    transport = vanik(server, base_url="https://custom.test/proxy/v1/")
+    assert await transport.context_window() == 64000
+    assert str(server.seen[0].url) == "https://custom.test/proxy/v1/models/m"
+
+
+@pytest.mark.parametrize(
+    "status,code,retriable",
+    [
+        (503, "parallel_limit_exceeded", True),
+        (429, "no_eligible_offer", True),
+        (503, "no_eligible_offer", False),
+    ],
+)
+async def test_capacity_queue_requires_exact_retriable_pair(
+    status: int, code: str, retriable: bool
+) -> None:
+    assert (
+        capacity_of(await failure(refused(status, code, retriable=retriable))) is None
+    )
+
+
+async def test_vanik_combined_window_reserves_output() -> None:
+    server = Server(
+        httpx2.Response(200, json={"context_window": 2000, "max_output_tokens": 1500})
+    )
+    s = new_session("x" * 3000)
+    events = [e async for e in run(s, transport=vanik(server, max_tokens=3000))]
+    assert s.stop_reason == "context" and len(server.seen) == 1
+    assert events[-1].detail["context"]["output_reserve"] == 1500
+
+
+async def test_transient_discovery_failure_does_not_poison_another_key() -> None:
+    server = Server(
+        httpx2.Response(403), httpx2.Response(200, json={"context_window": 50000})
+    )
+    assert await vanik(server).context_window() is None
+    assert await vanik(server, api_key=STAGING_KEY).context_window() == 50000
+
+
+async def test_capacity_ignores_an_edge_page_mentioning_a_marker() -> None:
+    response = httpx2.Response(503, text="edge error: no_eligible_offer")
+    with pytest.raises(ProviderStatusError) as raised:
+        await vanik(Server(response)).turn(HELLO, [])
+    assert capacity_of(raised.value) is None
+
+
+async def test_discovery_preserves_advertised_max_effort() -> None:
+    server = Server(
+        httpx2.Response(200, json={"supported_reasoning_efforts": ["max", "low"]}),
+        answer_stream(),
+    )
+    t = vanik(server, effort="max")
+    settings = await t.generation_settings(None)
+    assert settings["sent"]["effort"] == "max"
+    await t.turn(HELLO, [])
+    assert json.loads(server.seen[-1].content)["reasoning_effort"] == "max"

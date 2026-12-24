@@ -143,11 +143,23 @@ changing what an existing flag does, as version 4 did for `--allowed-tools`
 | `--output-schema` | yes | | Codex's `--schema`; also takes the schema inline, as JSON |
 | `--structured-output` | yes | `json_schema`, `json_object`, `tool_call` | Select supported answer encoding, on the anthropic, bedrock and openai rails ([Schema-constrained answers](#schema-constrained-answers)) |
 | `--max-tool-calls` | yes | | Run at most this many tool calls in this invocation ([Budgets and partial results](#budgets-and-partial-results)) |
-| `--max-corrections` | yes | | Let a failing `--schema` answer be corrected up to this many times in the run, default 1 ([Schema corrections](#schema-corrections)) |
+| `--max-corrections` | yes | | Share this many corrections across answer, schema, read, command and work checks, default 1 ([Schema corrections](#schema-corrections)) |
+| `--separate-corrections` | no | | Give each correction kind its own allowance |
+| `--max-tool-repeats` | yes | | Stop after N matching calls without progress, minimum 2 |
+| `--report-test-changes` | no | | Compare test files before and after the run |
+| `--test-pattern` | yes | | Also report root-relative paths matching this glob. Repeatable |
+| `--protect-tests` | no | | Refuse direct test edits and fail on detected changes |
+| `--save-tool-output` | no | | Keep large redacted results for read and search |
+| `--require-unchanged` | yes | | Check the contents and permissions of a file under the root, repeatable ([Work verification](#work-verification)) |
+| `--verify-command` | yes | | Check the final workspace with a trusted JSON argv ([Work verification](#work-verification)) |
+| `--verify-timeout` | yes | | Seconds per verifier attempt, default 30 ([Work verification](#work-verification)) |
 | `--check-command` | yes | | A caller check the command line runs: a JSON array argv whose errors are corrected like schema errors ([A check from the command line](#a-check-from-the-command-line)) |
 | `--allow-check-in-root` | no | | Run a `--check-command` that names a file inside `--root` or an `--add-root` although the run allows `write`, `edit` or `bash`; needs `--check-command` ([A check from the command line](#a-check-from-the-command-line)) |
 | `--check-timeout` | yes | | How long `--check-command` may run on one answer, default 30 seconds ([A check from the command line](#a-check-from-the-command-line)) |
 | `--max-cutoffs` | yes | | Correct up to this many replies cut off at the output cap or by repeating one span, in this invocation ([Cut-off replies](#cut-off-replies)) |
+| `--require-answer` | no | | Require final text and correct missing tool calls ([Answer requirements](#answer-requirements)) |
+| `--require-decision` | no | | Check missing values, ambiguous removals and test changes ([Decision checks](#decision-checks)) |
+| `--require-commands` | no | | Require one exact shell command or numbered series from the current prompt ([Command requirements](#command-requirements)) |
 | `--require-reads` | yes | | Hold the final answer until the run has read at least this many distinct files ([Read requirements](#read-requirements)) |
 | `--require-read` | yes | | Hold the final answer until the run has read this path, relative to `--root`; repeatable ([Read requirements](#read-requirements)) |
 | `--require-cited-reads` | yes | | Hold the final answer until the run has read each path the answer cites, found by a JSON pointer into the `--schema` answer; repeatable ([Read requirements](#read-requirements)) |
@@ -170,7 +182,7 @@ changing what an existing flag does, as version 4 did for `--allowed-tools`
 | `--capacity-shared-dir` | yes | | A local directory where nare processes that name it share one limit per route. Needs `--capacity-adaptive` |
 | `--proxy-num-retries` | yes | | Send `num_retries` to an OpenAI-compatible proxy |
 | `--cache-breakpoints` | no | | Mark prompt-cache breakpoints on the openai rail ([Prompt-cache breakpoints](#prompt-cache-breakpoints)) |
-| `--provider` | yes | `anthropic`, `bedrock`, `openai`, `vanik`, `vanik-staging`, `fake` | Model provider (`bedrock` is Claude on Amazon Bedrock, signed with AWS credentials; `vanik` is the Vanik AI API and `vanik-staging` its staging deployment) |
+| `--provider` | yes | `anthropic`, `bedrock`, `openai`, `vanik`, `vanik-staging`, `fake` | Model provider (`bedrock` is Claude on Amazon Bedrock, signed with AWS credentials. `vanik` is the Vanik AI API and `vanik-staging` its staging deployment) |
 | `--replay` | yes | | JSON script of replies `--provider fake` replays ([Scripted runs](#scripted-runs)) |
 | `--model` | yes | | Model name, also `-m`. `provider/model` picks the provider too when neither `--provider`, `NARE_PROVIDER` nor `--base-url` names one ([Other tools' spellings](#other-tools-spellings)) |
 | `--base-url` | yes | | Override the provider endpoint (on `bedrock`, the Bedrock runtime endpoint) |
@@ -199,6 +211,7 @@ changing what an existing flag does, as version 4 did for `--allowed-tools`
 | `--root` | yes | | Confine file tools to a directory and run `bash` in it; pinned when the run starts ([Pinned roots](#pinned-roots)) |
 | `--add-root` | yes | | Let the file tools also reach this directory; needs `--root`; repeatable ([Added roots](#added-roots)) |
 | `--add-dir` | yes | | Claude Code's `--add-root`; repeatable |
+| `--no-stale-check` | no | | Allow built-in file changes after an intervening change |
 | `--bash-credentials` | no | | Let `bash` see the provider credentials nare reads ([The bash environment](#the-bash-environment)) |
 | `--bash-allow` | yes | | Run a `bash` command matching PATTERN without asking; repeatable ([Bash command rules](#bash-command-rules)) |
 | `--bash-deny` | yes | | Refuse a `bash` command matching PATTERN, even with `--yes`; repeatable ([Bash command rules](#bash-command-rules)) |
@@ -593,6 +606,14 @@ only works if a version keeps naming the same code, so:
 - **A version's container image is pushed once.** A rerun of the release
   workflow that finds `ghcr.io/vividynamics/nare:<version>` already published
   leaves it, and `latest`, alone.
+- **The image carries its release's wheel at a fixed path.** From the first
+  release after 2026.12.2, `ghcr.io/vividynamics/nare:<version>` holds
+  `/opt/nare-dist/nare-<version>-py3-none-any.whl` and
+  `/opt/nare-dist/requirements.txt`, the base runtime dependencies pinned with
+  their hashes, so a build on another Python installs that release with
+  `COPY --from` and the package index alone (README, "Other ways to
+  install"). A later release may add files there; it does not
+  move or remove these two.
 - **Versions only move forward.** CalVer `YYYY.M.N` is minted from the
   existing tags, which are never deleted, so a later release always compares
   greater than an earlier one.
@@ -642,10 +663,15 @@ has a kind, which says what a caller can do about it:
 | `budget` | `limit` | `error` | Session token/USD ceiling reached, or USD accounting is unknown, or the final answer turn before the ceiling (`--budget-wrapup`) did not end with an accepted answer, which can happen below the ceiling ([Final answer turn before the budget](#final-answer-turn-before-the-budget)) |
 | `timeout` | `limit` | `error` | Invocation's wall clock limit reached (`--timeout`; see Run deadline and stop signals) |
 | `tool_calls` | `limit` | `error` | Invocation's tool call cap reached (`--max-tool-calls`), and the model called a tool again after being told to answer |
+| `tool_repetition` | `limit` | `error` | Repeated calls reached the configured threshold without progress |
+| `test_changes` | `answer` | `error` | Protected tests changed or their integrity could not be verified |
 | `refusal` | `answer` | `error` | Provider refused to continue |
-| `schema_violation` | `answer` | `error` | A structured answer that fails once the run's correction budget is spent (`--max-corrections`, default one correction) |
+| `schema_violation` | `answer` | `error` | A structured answer failed after the correction budget was spent (`--max-corrections`, default one correction), or the provider failed schema enforcement without an answer schema to correct |
+| `decision_required` | `answer` | `error` | A choice is still unresolved after the correction budget is spent |
+| `commands_required` | `answer` | `error` | A required command has yet to run and the correction budget is spent |
+| `verification_failed` | `answer` | `error` | Work verification failed and the correction budget is spent |
 | `reads_required` | `answer` | `error` | A final answer came before the reads `--require-reads`, `--require-read` or `--require-cited-reads` demand, and the correction budget is spent |
-| `no_answer` | `answer` | `error` | The model sent reasoning and no answer, which is what a proxy that drops one of them produces |
+| `no_answer` | `answer` | `error` | The model sent reasoning alone, or `--require-answer` exhausted corrections for missing text or a missing tool call |
 | `interrupted` | `stopped` | `error` | SIGTERM or SIGINT stopped the run (see Run deadline and stop signals) |
 | null | `failure` | `error` | No completed response: the provider call raised (a transport failure, after any retries), or nare did. `failure` says which, and how (see [Provider failures](#provider-failures)) |
 | `mcp` | `failure` | `error` | An MCP server failed to start, list its tools, or close (see MCP tool sources) |
@@ -764,6 +790,12 @@ on it leaves out signed and redacted thinking, which the running session keeps.
 Each save writes `stale_thinking_dropped: true`. A file without it, from an
 older nare, has that thinking removed on load from the first message whose
 blocks sent to the model hold `[redacted]` or a compaction stub.
+
+When switching versions, keep a copy of an older session before resuming
+it. Sessions written by 2026.12.14 can be opened here. That release rejects
+the new optional fields for context calibration, file versions and pending
+choices. In an older session, the write guard starts tracking a path at its
+first successful read or write with the new version.
 
 Budget exhaustion exits 1 with `status=error`, `stop_reason=budget`. Callers
 must branch on that pair, not on the free-text error or exit 1 alone. Provider
@@ -925,6 +957,53 @@ turns; a file without it loads with 0. `nare contract` advertises the cap under
 `tool_call_limit`. The flag, the stop reason, the budget keys and the session
 field are additive and keep the contract version.
 
+### Context recovery
+
+The provider can reject a prompt that looked small enough locally. Before
+any streamed text or thinking arrives, Nare recognizes these HTTP 400 or
+422 responses.
+
+* Chat Completions returns `context_length_exceeded`,
+  `context_window_exceeded` or `prompt_too_long` in `error.code` or, if
+  absent, `error.type`.
+* Messages returns an `invalid_request_error` whose message starts with
+  `prompt is too long:`.
+
+With retries enabled, Nare can make **one smaller request per turn** even
+below the compaction trigger. It applies the usual elision rules, including
+the two protected recent turns, to a copy. It aims for the target divided
+by the trigger, normally 75% of the rejected estimate, capped at the usual
+target. It keeps the same tools and answer constraints. It runs no tool,
+approval or summary call to do this, even in summary mode.
+
+If the estimate does not shrink, the original failure stands. If the
+smaller request fails, its failure is reported and the history from before
+the recovery is kept for resume. After a reply, the shorter history is
+saved and a `progress` event carries `detail.context_recovery=true` and
+`detail.compaction`. Estimates cannot guarantee a fit.
+
+The changed input is a new model request with its own transient retry
+budget. Only transient resends increment `retries`. The rejected input adds
+no usage or turn. Set `--request-retries 0` to disable both recovery and
+transient retries.
+
+### Request size
+
+Before a turn, the built-in Chat Completions and Messages adapters size the
+encoded history, system instructions, offered tools and response format.
+Unsent definitions do not count. Image estimates use dimensions. A first
+estimate uses four characters per token. A matching request prefix lets the
+next estimate use actual input usage including cache hits and writes once.
+Changing the model, endpoint, system, tools or answer format resets that
+calibration. Only a digest and length are saved for it.
+
+A caller-supplied `--context-window` covers input and the transmitted output cap.
+A discovered `max_input_tokens` or the fallback input allowance already
+describes input alone. The reservation can trigger earlier compaction.
+The `context` detail on a built-in turn cost or local context stop reports
+`input_estimate`, `prefix_chars`, `output_reserve`, `window` and `calibrated`.
+An estimate can be wrong. Provider rejection recovery still applies.
+
 ### Compaction modes
 
     nare run --yes --jsonl --compaction summary --session run.json "..."
@@ -981,7 +1060,20 @@ version](#what-changes-the-version)), so a caller that depends on one compares
 | `elide` (default) | Elide old tool results, then old `write` and `edit` inputs, toward 60% | `context` if the estimate still reaches the window |
 | `summary` | The model summarizes its turns before the last two, and the summary replaces them | When no summary was applied, elide exactly as `elide` does; then the same `context` stop |
 
-In `elide` mode every request is the one nare sent before the option existed.
+**MCP and caller tool results.** Some tools consume a cursor or have side
+effects. When eliding their results, Nare avoids suggesting a repeat call.
+Successful results under 256 characters usually stay intact. For longer
+results, Nare applies its redaction rules before taking up to 1,024 characters
+from the beginning, the end and lines whose first word is uncommon after
+an optional timestamp. The excerpts stay inside the original tool result.
+They can miss important values. Keep a separate record if you need every line.
+
+These excerpts share an 8,192-character limit, counting the marker and JSON
+escaping across the active transcript, including after a resume. The
+[numbered command](#numbered-commands) excerpts have a separate limit and
+get space first. New excerpts together use at most half the estimated space
+left in the window after elision. If the window later fills, even short
+receipts and saved excerpts can give way. A summary may replace them too.
 
 **When a summary is asked for.** All of these must hold: at least one whole
 turn lies between the task and the last two turns; those turns hold, by the
@@ -1089,13 +1181,39 @@ record once and return the complete answer. The reply's tool calls do not run,
 as they never do on a cut-off turn. An empty cut-off reply is not kept in the
 transcript.
 
-A reply is `repetition` when its last 2048 characters repeat one span of at
-most 256 characters (at least eight copies), or when the same test holds with
-each run of digits folded to one digit over the last 4096 characters, which
-catches a loop that counts upward. A stream is read only until the loop shows,
-so the output cap is not paid for. A reply that repeats and then closes is not
-flagged, and a long list of records that differ only in their numbers can be
-read as a loop (about 4 KB of them).
+A reply longer than 2,048 characters is `repetition` when its tail meets
+any of these conditions.
+
+- The last 2,048 characters repeat a span of at most 256 characters.
+- A short loop has occasional interruptions. The last 256 characters repeat
+  a span of at most 32 characters, and the last 2,048 characters contain at
+  least 14 non-overlapping copies of the final 128 characters.
+- A phrase repeats with changing separators and then settles into a cycle.
+  The last 512 characters match a cycle of at most 96 characters, with at
+  least eight complete copies. A 32-character fragment sampled near the
+  end must occur at least five times without overlap in each of the four
+  512-character blocks of the last 2,048 characters.
+- After each run of digits is folded to one digit, the last 4,096 characters
+  repeat a span of at most 256 characters. This catches a loop that counts
+  upward. Long lists of records that differ only in their numbers can also
+  trigger this check.
+- A passage of up to 4,096 characters repeats verbatim at least eight times,
+  with the last 4,096 characters matching the text one passage earlier.
+  Numbers must match exactly in this check.
+
+A stream closes as soon as a check detects a loop. A finished reply that
+resumed varied text after repeating is judged by its final tail.
+
+For streaming Chat Completions, Nare also checks the arguments of each
+`read` call for a repeating tail once they exceed 4,096 characters. A match
+stops the entire reply as `repetition`, including any other tool calls.
+This argument check skips all other tools, so `write` and `edit` can carry
+repetitive file contents.
+
+When a Chat Completions reply contains tool calls, `cost.detail.argument_chars`
+lists the number of characters in each raw argument string in call order.
+This includes incomplete JSON up to the point the stream closed. The cost
+event omits the argument values.
 
 Each cut-off is a `progress` event with a `cutoff` detail (`kind`, the
 `output_tokens` the reply used, `attempt`, `limit`, `corrected`). The result
@@ -1425,6 +1543,33 @@ keys are not inherited. HTTP uses only explicitly configured headers. No model
 sampling callback or credential sharing is enabled. Remote servers remain owned
 by their hosts; nare terminates its connection, not their server process.
 
+## Sums of tool results
+
+For example, ask "Look up each price and report the total." If the same
+tool returns `0.10` and `0.20`, the model sees both results followed by
+`prices (2 successful calls): sum = 0.3`. The model still needs to check
+that it used the right inputs. A repeated lookup counts again.
+
+`nare run` and Python's `run()` look for the English words `sum`, `total`
+or `add up` in the current task. This is a keyword hint. It skips common
+negations such as "do not sum" and filenames such as `total.txt`.
+Optional piped context after a task cannot enable it. Each invocation
+starts fresh, including after a resume.
+
+Nare adds successful results separately for each MCP or caller tool,
+including tools called through `mcp_call`. It uses the numbers as returned,
+without rounding. It accepts signed integers and fixed-point decimals
+with up to 64 digits on each side of the point. It also accepts a single
+`result` field such as `{"result": "7"}`. A matching text and structured
+copy from MCP counts once. Failed calls contribute nothing. A successful
+result containing prose, conflicting copies or other ambiguous data ends
+the running sum for that tool for the rest of the invocation.
+
+After each batch, a text block gives up to six updates for tools with
+at least two successful calls. The original results stay in order.
+This adds no tool calls and changes no permissions. The hint does not
+validate the final answer.
+
 ## Caller tools
 
 A caller adds tools the model can call beside the built-ins, in one of two ways.
@@ -1698,10 +1843,20 @@ asyncio.run(main())
 | Option | Library default | Command line default | What it allows |
 | --- | --- | --- | --- |
 | `max_turns` | 50 | 50 (`--max-turns`) | Turns in this invocation |
-| `max_corrections` | 1 | 1 (`--max-corrections`) | Corrections of a failing answer or an unmet read requirement, per run. A free correction does not count |
+| `max_corrections` | 1 | 1 (`--max-corrections`) | Corrections for answer, schema, read, command and work requirements, per run. A free correction does not count |
+| `separate_corrections` | `False` | off (`--separate-corrections`) | Apply the limit per kind |
+| `max_tool_repeats` | `None` | off (`--max-tool-repeats`) | Matching calls without progress |
+| `report_test_changes` | `False` | off (`--report-test-changes`) | Report test changes |
+| `test_patterns` | `()` | none (`--test-pattern`) | Additional test file globs |
+| `protect_tests` | `False` | off (`--protect-tests`) | Protect tests and report changes |
+| `save_tool_output` | `False` | off (`--save-tool-output`) | Retain large tool results in this session |
 | `max_cutoffs` | `None`: no correction, the run ends at the first cut-off reply | 2 (`--max-cutoffs`) | Corrections of replies cut off at the output cap or by repetition, per invocation |
 | `budget_wrapup` | `None`: no final answer turn, the run stops at its budget | `0.85` (`--budget-wrapup`, `NARE_BUDGET_WRAPUP`) | The share of a token or USD budget at which the next turn is the final answer turn ([Final answer turn before the budget](#final-answer-turn-before-the-budget)) |
 | `cache_read_weight` | `None`: a cache read counts in full | 1 (`--budget-cache-read-weight`, `NARE_BUDGET_CACHE_READ_WEIGHT`) | The weight a cache read token counts at against `budget_tokens` ([Cache reads at a weight](#cache-reads-at-a-weight)) |
+| `require_answer` | `False` | off (`--require-answer`) | Correct missing final text or a tool-use stop without a call |
+| `require_decision` | `False` | off (`--require-decision`) | Ask for missing choices and protect existing tests |
+| `require_commands` | `False` | off (`--require-commands`) | Check one exact shell command or numbered series |
+| `verify`, `require_unchanged` | `None`, `()` | off (`--verify-command`, `--require-unchanged`) | Check the work before accepting an answer |
 | `require_reads`, `require_read` and `require_cited_reads` | 0, `()` and `()` | 0 and none (`--require-reads`, `--require-read`, `--require-cited-reads`) | Hold the final answer until N distinct files, each named path, or each path the answer cites, has been read |
 | `cited_read_map` | `None` | none (`--cited-read-map`) | Which `--root`-relative path, or paths, satisfies each cited value; an unmapped value is compared as cited |
 | `compaction` | `"elide"` | `elide` (`--compaction`, `NARE_COMPACTION`) | What happens first when the context estimate reaches the trigger, 80% of the window by default ([Compaction modes](#compaction-modes)) |
@@ -1798,6 +1953,7 @@ The `result` line of `--jsonl` has a Python counterpart on the session, which
 | `turns` | `session.turns` |
 | `usage.total` | `session.usage.total_tokens`: cache included, what `--budget-tokens` counts |
 | `corrections` | `session.schema_correction_log`: an empty list when no correction happened |
+| `verification` | `session.verification` for this invocation, present in the result only with [work verification](#work-verification) |
 | `cutoffs` | `session.cutoffs`: over the session's life, as on the command line |
 | `reads` | `nare.reads.read_record(session)`: present only when a read requirement was set |
 | `request_timing` | `nare.loop.RequestTimingTotals`, fed each event `run` yields: it sums the `cost` events' [timing](#request-timing) |
@@ -2292,6 +2448,265 @@ any tool's input refuses every tool call in that reply.
 `nare contract` describes the check under `tool_arguments`, including
 `repeated_keys`.
 
+## Answer requirements
+
+Use `--require-answer` or `run(..., require_answer=True)` to require at
+least one non-whitespace character in the final text. On a completed turn
+with no calls, Nare requests a replacement for blank or reasoning-only
+replies. A `tool_use` stop without a call also needs a replacement, even if
+it included text. A real tool call can still arrive without any text.
+Refusals, cutoffs and provider schema failures keep their own handling.
+
+Each rejected turn counts toward usage and turn limits. Nare keeps it out
+of the saved conversation, output and caller checks. Streamed progress
+may already have appeared. The next turn retains completed tool results.
+Each replacement spends one `--max-corrections` allowance (shared by default)
+and records kind `answer` with an `answer_correction` progress detail.
+Exhaustion ends the run with `error` and `no_answer`. A turn-limit summary
+or budget wrap-up cannot start another correction.
+
+The option is off by default. Without it, a run can accept blank text,
+and reasoning alone still ends with `no_answer`. The option checks for
+the presence of text. Use a schema or verifier to check its contents.
+`nare contract` describes this option under `answer_requirement`.
+
+## Run controls
+
+These options apply to the current invocation and are off by default.
+
+* `--separate-corrections` applies `--max-corrections` separately to
+  `answer`, `schema`, `domain`, `decision`, `reads`, `commands` and
+  `verification`. The result's `budget.corrections_by_kind` counts charged
+  corrections. `used_schema_corrections` remains their total and can exceed
+  the per-kind limit. The rule for free schema corrections is unchanged.
+  Turn, cost, token and cutoff limits still apply across the whole run.
+* `--max-tool-repeats N` stops at the Nth matching unsuccessful call,
+  nonzero shell exit, unchanged file write or edit, or read with identical
+  path, range and output. N must be at least two. Assistant prose and call
+  IDs do not count. Alternating calls can reach the threshold. A successful
+  command, external tool or content-changing edit clears the counts. Later
+  calls in the same turn get error results without running. The run ends
+  with `tool_repetition`. Leave this off for deliberate polling.
+* `--report-test-changes` compares file contents, permissions and link
+  targets across the root and added roots. It covers conventional test and
+  spec filenames, `.feature` files, and files under `tests`, `test`, `spec`,
+  `specs` and `__tests__`. It skips version control directories, virtual
+  environments, `node_modules` and common Python caches. It never follows
+  symlinks. `--test-pattern GLOB` adds a case-sensitive pattern matched
+  against the entire root-relative path with Python `fnmatchcase`. A star
+  can cross directories. Repeat it to add more patterns.
+* `--protect-tests` refuses built-in edits and writes to matching paths,
+  including new files. A detected indirect change or a failed comparison
+  stops the run with `test_changes`. This check does not sandbox or roll
+  back shell or external tools. It cannot see a temporary change restored
+  within a single call. Use a separate workspace for untrusted operations.
+
+Both test protection and extra patterns imply reporting. With reporting
+enabled, the result and session include `test_changes`, an empty list when
+nothing changed. Each record contains `path`, `change` (`created`,
+`modified` or `deleted`) and `tool_use_ids`. Added roots use a
+`root[1]/` prefix starting at one. The IDs mark calls after which Nare
+observed a change. A concurrent writer can affect the comparison. A
+`progress` event also carries nonempty changes. No model follow-up is needed.
+
+### Saved output
+
+`--save-tool-output` saves redacted text when a shell or external tool
+result exceeds the normal 30,000-character preview. The session's
+`tool_outputs` dictionary holds up to 4,000,000 characters in total and
+deduplicates identical output. The preview indicates when storage is full.
+Nare stores stdout followed by stderr. Retrieval uses the handle in the
+preview as the exact `path` of a `read` or `search` call. Both operations
+still require the corresponding permission and approval. Neither produces
+workspace read evidence. `read` takes a zero-based `offset` and a `limit`
+in rows. Rows wrap after 2,000 characters so a long line remains accessible.
+`search` takes a regular expression in `pattern` and can return a cursor.
+The handle is local to the session and never resolves to a filesystem path.
+Enable the option again on resume to retrieve saved output. The session
+file contains the saved text. Redaction cannot recognize every secret.
+
+### Model discovery
+
+`nare doctor --json` returns `models` in argument order. Each entry has a
+provider, model, `ok` and either an initialization error class or checks
+for `streaming`, `structured`, `tools` and `continuation`. A failed tool
+probe skips continuation. The report includes available limits without
+printing raw provider errors or credentials. Exit 1 means at least one
+model failed. Bad arguments exit 2.
+
+The Vanik providers look up the encoded model ID under `/models/` once
+per client. The `capabilities` progress detail records advertised limits,
+requested settings and sent settings. Missing model metadata leaves
+caller limits in effect. A discovered combined context window reserves
+the requested output allowance after clamping it to the published limit.
+
+## Decision checks
+
+    nare run --require-decision --root . --tools read,list,search,edit,write,ask "Increase the timeout."
+
+Use `--require-decision` or `run(..., require_decision=True)` to check
+three common sources of mistakes before a batch of tools runs.
+
+* A numeric setting needs a target, an explicit amount, a delegated choice
+  or a single matching requirement in a file the model read. A current value
+  alone leaves the choice open. An unanswered setting survives resume.
+* For a request to remove one helper, Nare looks for named function
+  declarations and references in files the model reads. Multiple plausible
+  targets call for a question. Name the helper to resolve the choice.
+  A whole-file replacement needs a complete read. The single-removal
+  restriction carries over to the reply on resume. For a single file,
+  common shell deletions such as `rm` cannot expand to a list or a glob.
+* Existing conventional test files require permission in the current
+  prompt. A request to make tests pass grants none. New files and exact
+  identifier replacements for a requested rename are allowed.
+
+The model can call `ask` alone to block with a question. Include `ask` in a
+custom tool set to allow this. A plain reply that reports an unresolved
+test conflict also calls for a question. A premature final answer spends a shared
+`--max-corrections` slot with kind `decision`. Exhaustion ends with
+`decision_required`. Set the option again on resume. A previous test-edit
+grant and text in a tool result cannot authorize changes on resume.
+
+These are English-language heuristics. They recognize literal assignments,
+common function declarations and direct mentions of test paths in shell
+commands. They cannot prove a function is unused or detect arbitrary
+indirect changes by a shell or external tool. Use a restricted tool set and
+`--require-unchanged` for files that must survive unmodified. Approvals
+and the existing tool policy still apply.
+
+## Command requirements
+
+Use `--require-commands` or `run(..., require_commands=True)` to hold the
+answer until the model has run the requested command or series. The option
+is off by default. It needs the `bash` tool and one recognized instruction
+in the current prompt. Nare rejects an unsupported prompt or missing tool
+before the run. Supply the instruction again when resuming. Saved history,
+tool results and extra context piped alongside a task cannot set the check.
+
+### One exact command
+
+    Before changing anything, run exactly 'python -m pytest -vv' with a timeout of 4 seconds. Investigate the hang.
+
+Use `run exactly` or `execute this exact command` followed by one line in
+single quotes, double quotes or backticks. Use a delimiter that does not
+appear in the command. A timeout directly after the command specifies the
+separate bash timeout in positive whole seconds. Say `first` or
+`before editing` to require the command before other actions. Reads and
+questions can still precede it. Otherwise unrelated setup is allowed.
+
+### Numbered commands
+
+    Run python inspect.py N for each N from 1 through 6, one at a time.
+    Read all results before writing. Save the matching lines in order.
+
+Use a plain command with a single letter as the last argument and an
+ascending range of nonnegative integers. Write `from ... through` or
+`from ... to`. Say `separately` or `individually` for distinct calls
+that may share a turn. Say `one at a time` or `one by one` to wait for
+each result. Nare reports the next expected command after each batch.
+Asking to read the results before writing holds `write` and `edit` until
+the final result has returned. A separate reminder then asks the model to
+preserve the requested format. Nare does not check the resulting file.
+
+When compaction elides a successful numbered command's long output, Nare
+can keep up to the first and last 128 characters after redaction. Excerpts
+stay in their original tool results and share a limit of 4,096 JSON-encoded
+characters. They can disappear when space runs out. A summary can also
+replace them. Save important output separately if you need it in full.
+
+### What counts
+
+Nare checks the whole turn before approval. A common variation such as
+an added pipe, redirect or shell loop can cause the whole batch to be
+refused. The model must supply the commands. Checks never run, rewrite or
+approve them. A refusal does not count. An actual timeout, signal or
+nonzero exit counts as an attempt, so the model can investigate without
+repeating a potentially destructive command. A completed requirement no
+longer restricts subsequent diagnostics.
+
+This is a heuristic for English prompts and common shell forms. It can miss
+equivalent invocations, and cannot prevent writes through other tools or
+arbitrary shell code. Use permissions, sandboxing and independent checks
+for those purposes.
+
+An early final answer spends one `--max-corrections` allowance shared with
+read, schema and work checks. The next turn has tools available. Once exhausted,
+the run ends with `commands_required` and status `error`. On a checked run,
+only an accepted final answer publishes structured output. Corrections
+have kind `commands` and a `command_correction` progress detail.
+`nare contract` describes this option under `command_requirements`.
+
+## Work verification
+
+    nare run --root . --jsonl --require-unchanged tests/test_parse.py \
+      --verify-command '["python3", "-I", "/opt/checks/parse.py"]' \
+      "Fix the parser. Leave the existing tests unchanged."
+
+Both options are off by default. They work independently with plain text or
+structured output. Nare checks an otherwise acceptable answer after command,
+schema and read requirements. A question or turn-limit summary gets no verdict.
+
+Repeat `--require-unchanged FILE` to name several existing regular files
+relative to the primary root. Nare compares file contents and permission
+bits with the start of this invocation. It rejects symlinks in the path.
+A missing, unreadable or changed file fails the check and holds the verifier.
+Nare checks the files again after the verifier returns. This checks final
+state only. It cannot prevent temporary edits or restore a file.
+
+`--verify-command` takes a JSON array of nonempty strings. Nare starts it
+in the working root without an implicit shell, with provider credentials
+removed. It receives one JSON object on stdin with `answer` (plain text or
+the parsed schema answer) and `reads` (the read records). Exit zero passes.
+A normal nonzero exit supplies a redacted, bounded diagnostic from stderr
+or stdout for repair. A launch failure, signal or timeout ends the run with
+`error` and a null stop reason. `--verify-timeout` defaults to 30 seconds
+per attempt. A separate [`--check-command`](#a-check-from-the-command-line)
+still requires a schema.
+
+Choose a trusted, read-only verifier. Nare rejects arguments naming existing
+files under the working root or added roots at setup and again before launch.
+That check cannot protect dependencies, interpreter imports or code under
+test. Keep the verifier and its dependencies outside the model's write access
+and isolate untrusted code. Diagnostics can reach the model.
+
+In Python, pass `run(require_unchanged=["tests/test_parse.py"], verify=check)`.
+The callback receives the answer and optionally a second positional argument
+with read records. It can be synchronous or async. Return a list of errors
+as for a [caller check](#a-check-from-the-command-line), or `None` for success.
+Raising an exception ends the run as a verifier error.
+
+Each failed check spends one shared `--max-corrections` allowance, with
+tools available for repair. Every new candidate must pass fresh checks.
+Exhaustion ends the run with `verification_failed`. An invocation that
+requires work verification withholds any earlier structured output.
+Progress events and the transcript may include rejected candidates.
+Only an `output` event publishes an accepted answer.
+
+For a checked invocation, require both `status: done` and
+`verification.status: passed`. Other verdicts are `unchecked`, `failed`
+and `error`. A completed check records `check` (whether the verifier ran),
+`required_unchanged` and `changed`. Events report verdicts in
+`detail.verification`. A later tool turn resets the verdict. The Python
+session holds the current verdict in memory. Saved sessions carry no verdict,
+file snapshot or verifier. Supply the options again on resume.
+`nare contract` describes this feature under `work_verification`.
+
+## Recovering from a shell timeout
+
+The `bash` tool's `timeout` is in seconds and defaults to 120. When it
+expires, Nare kills the shell's process group and allows up to one more
+second to drain the output pipes. The model receives an `is_error` result
+starting with `TimeoutExpired:` and the time limit. Each available stream
+includes up to 2,000 characters of partial output, with [redaction](#the-redaction-rule-set)
+applied before keeping the beginning and end. Buffered output or a child
+holding a pipe open can leave no diagnostics.
+
+The result warns that the command may have changed files. For a recognized
+pytest command it also suggests inspecting fixtures and isolating one test
+with a traceback timer. Nare never retries the command automatically.
+A program that exits with code 124 has an ordinary exit status. The tool
+timeout is independent of provider retries and the whole-run deadline.
+
 ## The tool output cap
 
 Every tool result's text is held to 30000 characters (`nare contract` prints
@@ -2480,7 +2895,9 @@ constrained. Transient means:
 | anthropic and bedrock rails: an `overloaded_error` sent mid-stream | `overloaded` |
 | vanik rails: an `event: error` frame mid-stream whose envelope says `retriable: true` | `stream` |
 
-Everything else is permanent and ends the run on the first attempt: a 400,
+An explicit prompt length refusal can trigger
+[context recovery](#context-recovery) with a smaller input.
+Other failures are permanent and end the run on the first attempt, including a 400,
 401, 403, 404 or 422, any other status, a stream that finished but lacks its
 usage or stop reason, and an error frame inside an openai-rail stream, whose
 meaning nare cannot tell. On the openai rail a 500 is permanent, because
@@ -2755,7 +3172,7 @@ refusal does (`status=error`, `stop_reason` null, not retried).
 | anthropic | `output_config: {"effort": LEVEL}` and `thinking: {"type": "adaptive"}` | No `budget_tokens`. Adaptive thinking is sent because Opus 4.7 and 4.8 do not think without it; where thinking is always on it is the same as omitting it |
 | bedrock | `output_config: {"effort": LEVEL}` and `thinking: {"type": "adaptive"}` | The same request as the anthropic rail, sent to Bedrock. Accepted by a self-hosted Bedrock-compatible endpoint; not yet confirmed against AWS Bedrock ([#301](https://github.com/ViviDynamics/nare/issues/301)) |
 | openai | `reasoning_effort: LEVEL` | Passed through. What a level means belongs to the server behind `--base-url`: one server may map an unknown level to its most expensive setting |
-| vanik, vanik-staging | `reasoning_effort: LEVEL`, with `max` sent as `xhigh` | Vanik's levels stop at `xhigh` and it refuses one it does not list. It maps each level onto the model's own |
+| vanik, vanik-staging | `reasoning_effort: LEVEL` | `max` maps to `xhigh` unless the model advertises `max` |
 
 Current Claude models refuse a fixed thinking budget with a 400. The older
 models that still need one (for example Haiku 4.5) are reached with
@@ -3015,7 +3432,8 @@ alternative's errors.
 one run. The default, 1, is one correction and then `schema_violation`. A
 correction is free, and does not count against N, when the answer has fewer
 distinct errors than every earlier failing answer in the run. Free corrections
-need N above 1, and `--max-corrections` requires `--schema`.
+need N above 1, and `--max-corrections` requires an answer, schema, read,
+command or work check.
 
 Each correction names the errors an earlier answer made that this one no longer
 makes, and asks the model to keep those fixes. The result's `budget` gains
@@ -3026,7 +3444,23 @@ it rejected. The list is present only when a correction happened. Each correctio
 `schema_correction` detail carries the same fields. The budget is per run: a
 resume starts it again, as the correction round is per run.
 
+### Changes between file operations
+
+Built-in `write` and `edit` compare the current file with the whole-file SHA-256
+from the latest successful read, write or edit in the session. A changed or
+missing file requires another read. A first write without a prior observation
+remains possible. The session keeps hashed paths and digests across resume.
+`--no-stale-check` or `Policy(stale_check=False)` disables this check.
+The check runs after approval. Another process can still race the final write.
+Shell commands and external tools do not go through this check.
+
 ### Read requirements
+
+At answer time all three requirements check the latest read against the
+current whole-file digest. A partial read covers the same digest. Changes
+by Nare also require a reread. A mapped citation needs one current target.
+A missing, inaccessible or changed file consumes the usual read correction
+if it leaves a requirement unmet. The result retains historical read receipts.
 
 `--require-reads N` holds a final answer until the run has read at least N
 distinct files, and `--require-read PATH` (repeatable) holds it until each named
@@ -3230,6 +3664,16 @@ refusal says which it was, so the correction turn tells the model what to fix:
 | Text after the document that starts a document the answer ends inside | `the answer has text after the JSON document that starts an incomplete JSON document at character N` |
 | A document with an object that repeats a key, at any depth, on any of the routes above | `findings[0].scope: duplicate key: file`, one clause per repeat, naming the key and the path to its object (`duplicate key: a` at the root). The answer is not read with the last value of the repeated key |
 
+If the opening characters of a reply go missing, a nested value can look like
+a complete answer. For example, `labels": ["fruit", "other"]}` contains a valid
+array, but the unmatched `}` signals a damaged document. When extracting JSON
+from prose, nare checks for a stray `}` or `]` after the value, including
+after intervening scalar members. It stops at prose and ignores brackets
+inside strings. An unmatched closing bracket produces `invalid_json` with its
+line and column. The usual correction allowance applies, and the model is
+asked to resend the whole answer. The inner value cannot become output or
+reach a caller's answer checks.
+
 Character positions count from 0 in the final turn's text; lines and columns
 count from 1. Prose after the document may hold braces or brackets that are not
 JSON (`{braces}`); one that does decode, such as a citation `[1]`, counts as a
@@ -3272,6 +3716,20 @@ The OpenAI rail also supports two explicit answer encodings on those same turns:
   Usage, refusal, truncation and streaming repetition handling are preserved.
 
 Anthropic and Bedrock support `json_schema` only. No mode is substituted silently.
+
+On these providers, [`schema_enforcement_failed`](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches)
+can end an HTTP 200 response. Nare counts the turn and usage, discards all
+of its content and runs none of its tools. This also applies if some JSON
+or a tool call looks complete. Live deltas may already have reached the
+caller. Only the final result establishes success.
+
+With an answer schema, this failure uses the same correction allowance as a
+local validation error. It always costs one correction if granted. The error
+code is `schema_enforcement_failed`. Once the allowance is spent, or if
+there is no answer schema, the run ends with `status` `error` and
+`stop_reason` `schema_violation`. A transport reply uses `schema_violation`
+for this stop reason too. The failed message stays out of the transcript
+on the correction turn and on resume.
 
 Two kinds of turn are constrained:
 
