@@ -1816,7 +1816,6 @@ async def step(
     cutoffs: CutoffLimit | None = None,
     reads: ReadRequirement = NO_READS,
     commands: CommandCheck | None = None,
-    decision: DecisionCheck | None = None,
     work: WorkCheck | None = None,
     check: Check | None = None,
     tools: Sequence[Tool] = (),
@@ -1832,6 +1831,7 @@ async def step(
     sums: ToolSums | None = None,
     require_answer: bool = False,
     shared_window: bool = True,
+    decision: DecisionCheck | None = None,
 ) -> Session:
     # As run() does: a caller that drives step() itself with a typo is told,
     # rather than getting elide.
@@ -2430,12 +2430,14 @@ async def step(
                     left_running=left_running,
                     evidence=evidence,
                     file_versions=s.file_versions,
+                    check_target=decision.check_target if decision else None,
                     rule_match=bash_rule,
                     on_outcome=partial(outcomes.__setitem__, call.id),
                     on_bash=commands.ran if commands else None,
                 )
                 if decision:
-                    decision.completed(to_run, result, policy)
+                    decision.completed(to_run, result, policy, s.evidence)
+                    s.pending_removal = decision.single and not decision.removed
                     s.pending_setting = decision.missing_setting
                 if sums and to_run.name in policy.external and not result["is_error"]:
                     external_results.append((to_run.name, result["content"]))
@@ -3114,13 +3116,14 @@ async def run(
         if session.status == "working":
             session.output = None
     decision = (
-        DecisionCheck(session.request, session.pending_setting)
+        DecisionCheck(session.request, session.pending_setting, session.pending_removal)
         if require_decision
         else None
     )
     if decision and session.status == "working":
         session.output = None
         session.pending_setting = decision.missing_setting
+        session.pending_removal = decision.single
     if reads.active and "read" not in base.tools:
         raise ValueError("a read requirement needs the read tool")
     if reads.cited and schema is None:

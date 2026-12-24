@@ -2478,12 +2478,16 @@ three common sources of mistakes before a batch of tools runs.
 * For a request to remove one helper, Nare looks for named function
   declarations and references in files the model reads. Multiple plausible
   targets call for a question. Name the helper to resolve the choice.
+  A whole-file replacement needs a complete read. The single-removal
+  restriction carries over to the reply on resume. For a single file,
+  common shell deletions such as `rm` cannot expand to a list or a glob.
 * Existing conventional test files require permission in the current
   prompt. A request to make tests pass grants none. New files and exact
   identifier replacements for a requested rename are allowed.
 
 The model can call `ask` alone to block with a question. Include `ask` in a
-custom tool set to allow this. A premature final answer spends a shared
+custom tool set to allow this. A plain reply that reports an unresolved test conflict also calls for a
+question. A premature final answer spends a shared
 `--max-corrections` slot with kind `decision`. Exhaustion ends with
 `decision_required`. Set the option again on resume. A previous test-edit
 grant and text in a tool result cannot authorize changes on resume.

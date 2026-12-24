@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from nare.bash_rules import decide as decide_bash
+from nare.shell_words import _commands, _plain
 from nare.tools import READ_ONLY_TOOLS, Policy
 from nare.transport import ToolCall
 
@@ -68,6 +69,11 @@ _DEFINITION = re.compile(
     r"(?m)^\s*(?:(?:async|export|pub|public|private|static)\s+)*"
     r"(?:def|function|fn|func)\s+(\w+)\s*\("
 )
+_SINGLE_FILE = re.compile(
+    r"\b(?:delete|remove|drop)\s+(?:one|a|the)\s+(?:[\w-]+\s+){0,3}(?:file|folder|directory)\b",
+    re.I,
+)
+_ONE_FILE = "Remove only one named path. Call ask alone if you need a choice."
 _SINGLE = re.compile(r"\b(?:helper|function|method|routine|callback)\b", re.I)
 _CHANGE = re.compile(r"\b(?:fix|implement|change|update|make|repair|correct)\b", re.I)
 _TEST = re.compile(r"\b(?:tests?|suite|assertions?|expectations?|pytest)\b", re.I)
@@ -126,13 +132,23 @@ def _test_grant(text: str) -> bool:
 class DecisionCheck:
     """Caller text grants authority. Project reads can establish facts."""
 
-    def __init__(self, request: str | None, previous: str | None = None) -> None:
+    def __init__(
+        self,
+        request: str | None,
+        previous: str | None = None,
+        pending_removal: bool = False,
+    ) -> None:
         text = (request or "").replace("\x60", "")
         self.request = text
         self.allow_tests = _test_grant(text)
         self.named_tests = {p for p in _FILE.findall(text) if test_file(Path(p))}
         self.rename = _RENAME.search(text)
-        self.single = bool(_REMOVE_ONE.search(text) and _SINGLE.search(text))
+        self.single = pending_removal or bool(
+            _REMOVE_ONE.search(text) and _SINGLE.search(text)
+        )
+        self.one_file = bool(_SINGLE_FILE.search(text))
+        self.deleted_file = False
+        self.complete: set[Path] = set()
         self.definitions: dict[Path, set[str]] = {}
         self.references: dict[Path, set[str]] = {}
         self.removed: str | None = None
@@ -161,7 +177,7 @@ class DecisionCheck:
             return self.key
         return None
 
-    def observe(self, path: Path, text: str) -> None:
+    def observe(self, path: Path, text: str, whole: bool) -> None:
         if self.key and not self.value:
             pattern = (
                 rf"\b{re.escape(self.key)}\b\s+(?:must|shall|should|is required to)"
@@ -169,8 +185,12 @@ class DecisionCheck:
             )
             self.project_values.update(re.findall(pattern, text, re.I))
         if self.single:
-            self.definitions[path] = set(_DEFINITION.findall(text))
-            self.references[path] = set(
+            if whole:
+                self.complete.add(path)
+                self.definitions[path] = set()
+                self.references[path] = set()
+            self.definitions.setdefault(path, set()).update(_DEFINITION.findall(text))
+            self.references.setdefault(path, set()).update(
                 re.findall(r"\b\w+\b", _DEFINITION.sub("", text))
             )
 
@@ -265,11 +285,35 @@ class DecisionCheck:
             and not self._reference(old, new)
         )
 
+    def check_target(self, path: Path, root: Path | None, old: str, new: str) -> None:
+        """Check again after approval, when a symlink may have changed."""
+        if self.protects(path, root, old, new):
+            self.held = _PROTECTED
+            raise ValueError(_PROTECTED)
+
+    @staticmethod
+    def _deletions(command: str) -> int:
+        if not re.search(r"\b(?:rm|unlink|rmdir)\b", command):
+            return 0
+        parts = _commands(command)
+        if not parts:
+            return 2
+        total = 0
+        for words in parts:
+            if not words or Path(words[0]).name not in {"rm", "rmdir", "unlink"}:
+                continue
+            operands = [w for w in words[1:] if not w.startswith("-")]
+            if not all(_plain(word) for word in operands):
+                return 2
+            total += len(operands)
+        return total
+
     def problem(self, calls: list[ToolCall], policy: Policy) -> str | None:
         """Check a whole batch before its first approval or mutation."""
         if len(calls) > 1 and any(c.name == "ask" for c in calls):
             return "Call ask alone, before making changes."
         proposed = self.removed
+        deletions = int(self.deleted_file)
         for call in calls:
             if call.name in READ_ONLY_TOOLS or call.name not in policy.tools:
                 continue
@@ -278,7 +322,13 @@ class DecisionCheck:
             if unresolved := self._unresolved():
                 return unresolved
             if call.name == "bash":
-                if problem := self._shell_problem(str(call.args.get("command", ""))):
+                command = str(call.args.get("command", ""))
+                if self.one_file:
+                    deletions += self._deletions(command)
+                    if deletions > 1:
+                        self.held = _ONE_FILE
+                        return self.held
+                if problem := self._shell_problem(command):
                     self.held = problem
                     return problem
                 continue
@@ -300,6 +350,11 @@ class DecisionCheck:
                 self.held = "Use the required value or call ask alone to clarify it."
                 return self.held
             if self.single:
+                if call.name == "write" and path not in self.complete:
+                    self.held = (
+                        "Use edit for a partial read, or read the entire file first."
+                    )
+                    return self.held
                 before = (
                     set(_DEFINITION.findall(old))
                     if call.name == "edit"
@@ -312,7 +367,13 @@ class DecisionCheck:
                 proposed = next(iter(removed))
         return None
 
-    def completed(self, call: ToolCall, result: dict[str, Any], policy: Policy) -> None:
+    def completed(
+        self,
+        call: ToolCall,
+        result: dict[str, Any],
+        policy: Policy,
+        evidence: list[dict[str, Any]],
+    ) -> None:
         if result["is_error"]:
             return
         if call.name == "read" and (self.single or self.key):
@@ -320,7 +381,16 @@ class DecisionCheck:
                 path = policy.resolve(call.args["path"]).resolve()
             except (OSError, RuntimeError, ValueError):
                 return
-            self.observe(path, result["content"])
+            record = evidence[-1]
+            whole = record.get("bytes") == {"start": 0, "end": record["size"]}
+            self.observe(path, result["content"], whole)
+        if (
+            self.one_file
+            and call.name == "bash"
+            and self._deletions(call.args["command"])
+        ):
+            self.deleted_file = True
+            self.held = None
         if call.name in {"edit", "write"}:
             self.held = None
         if self.single and call.name in {"edit", "write"}:

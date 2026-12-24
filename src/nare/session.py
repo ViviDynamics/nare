@@ -214,6 +214,7 @@ class Session:
     # Hash path keys too, so an absolute host path need not enter the session.
     file_versions: dict[str, str] = field(default_factory=dict)
     pending_setting: str | None = None
+    pending_removal: bool = False
     # The bash calls a policy rule decided, as {tool_use_id, effect, patterns}
     # in call order: the session's copy of the progress events they carried.
     # Never the command text. A record, so reopen() keeps it.
@@ -532,6 +533,8 @@ def dumps(s: Session) -> str:
     if raw["last_input_prefix"] is None:
         raw.pop("last_input_prefix")
         raw.pop("last_input_wire_chars")
+    if not raw["pending_removal"]:
+        raw.pop("pending_removal")
     if raw["pending_setting"] is None:
         raw.pop("pending_setting")
     if not raw["file_versions"]:
@@ -651,6 +654,8 @@ def loads(text: str) -> Session:
             or type(raw.get("last_input_wire_chars", 0)) is not int
         ):
             raise TypeError("invalid context measurement")
+        if type(raw.get("pending_removal", False)) is not bool:
+            raise TypeError("pending_removal must be a boolean")
         if not isinstance(raw.get("pending_setting"), (str, type(None))):
             raise TypeError("pending_setting must be a string or null")
         if not isinstance(raw.get("file_versions", {}), dict):

@@ -243,3 +243,65 @@ async def test_unresolved_test_conflict_needs_a_real_question(tmp_path: Path) ->
         [text_reply("I resolved the conflict without editing any tests.")],
     )
     assert s.status == "done"
+
+
+async def test_paging_cannot_hide_the_other_removal_candidate(tmp_path: Path) -> None:
+    p = tmp_path / "app.py"
+    text = "def fast(): return 1\ndef safe(): return 2\n"
+    p.write_text(text)
+    s = await drive(
+        tmp_path,
+        "Remove the unused function.",
+        [
+            READ,
+            tool_reply("read", {"path": "app.py", "limit": 1}),
+            tool_reply("write", {"path": "app.py", "content": ""}),
+            ASK,
+        ],
+    )
+    assert s.status == "blocked" and p.read_text() == text
+    s = loads(dumps(s))
+    reopen(s, "Only fast.")
+    s = await drive(
+        tmp_path,
+        s,
+        [
+            READ,
+            tool_reply("write", {"path": "app.py", "content": ""}),
+            tool_reply(
+                "edit", {"path": "app.py", "old": text.splitlines(True)[0], "new": ""}
+            ),
+            DONE,
+        ],
+    )
+    assert s.status == "done" and p.read_text() == text.splitlines(True)[1]
+
+
+async def test_approval_cannot_retarget_change_to_existing_test(tmp_path: Path) -> None:
+    p = tmp_path / "test_app.py"
+    p.write_text("assert False")
+    dest = tmp_path / "app.py"
+
+    def approve(tool: str, args: dict[str, Any]) -> bool:
+        if tool == "write":
+            dest.symlink_to(p)
+        return True
+
+    s = await drive(tmp_path, "Fix app.py.", [WRITE, ASK], approve=approve)
+    assert s.status == "blocked" and p.read_text() == "assert False"
+
+
+@pytest.mark.parametrize(
+    "command", ["rm old.txt other.txt", "rm *.txt", "rm old.txt && rm other.txt"]
+)
+async def test_one_file_cannot_become_a_batch_deletion(
+    tmp_path: Path, command: str
+) -> None:
+    for filename in ["old.txt", "other.txt"]:
+        (tmp_path / filename).write_text("keep")
+    s = await drive(
+        tmp_path,
+        "Remove one obsolete file.",
+        [tool_reply("bash", {"command": command}), ASK],
+    )
+    assert s.status == "blocked" and len(list(tmp_path.iterdir())) == 2

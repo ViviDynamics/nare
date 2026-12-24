@@ -1984,6 +1984,7 @@ async def dispatch(
     left_running: Callable[[int, str], None] | None = None,
     evidence: Callable[[Evidence], None] | None = None,
     file_versions: dict[str, str] | None = None,
+    check_target: Callable[[Path, Path | None, str, str], None] | None = None,
     rule_match: Callable[[dict[str, Any]], None] | None = None,
     on_outcome: Callable[[ToolOutcome], None] | None = None,
     on_bash: Callable[[str], None] | None = None,
@@ -2130,6 +2131,13 @@ async def dispatch(
         if call.name in PATH_TOOLS and "path" in args:
             supplied = str(args["path"])
             target = policy.resolve(supplied)
+            if check_target and call.name in {"edit", "write"}:
+                check_target(
+                    target.resolve(),
+                    policy.real_root,
+                    args.get("old", ""),
+                    args.get("new", args.get("content", "")),
+                )
             if file_versions is not None and call.name in {"read", "write", "edit"}:
                 given = (policy.real_root or Path.cwd()) / supplied
                 version = _Version(
