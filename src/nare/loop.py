@@ -2226,7 +2226,9 @@ async def step(
         if summary and work:
             # A turn-limit summary cannot stand in for verified completion.
             return s
-        if decision and (hint := decision.pending):
+        if decision and (
+            hint := decision.answer_problem(text if schema is None else "")
+        ):
             if not summary:
                 _hold_for_decision(s, hint, max_corrections)
             return s

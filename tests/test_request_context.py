@@ -241,3 +241,12 @@ async def test_contract_identifies_sizing_on_success_and_local_stop() -> None:
         ]
         assert set(detail) == set(entry["fields"])
         assert detail["output_reserve"] == 200
+
+
+async def test_messages_reserves_even_an_implicit_transmitted_cap() -> None:
+    endpoint = Endpoint()
+    client = AnthropicTransport(model="m", api_key="test", http_client=endpoint.client)
+    s = new_session("go")
+    events = await drive(s, client, 8192)
+    assert not endpoint.sent and s.stop_reason == "context"
+    assert events[-1].detail["context"]["output_reserve"] == client.max_tokens == 8192

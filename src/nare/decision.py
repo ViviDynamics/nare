@@ -69,6 +69,17 @@ _DEFINITION = re.compile(
     r"(?:def|function|fn|func)\s+(\w+)\s*\("
 )
 _SINGLE = re.compile(r"\b(?:helper|function|method|routine|callback)\b", re.I)
+_CHANGE = re.compile(r"\b(?:fix|implement|change|update|make|repair|correct)\b", re.I)
+_TEST = re.compile(r"\b(?:tests?|suite|assertions?|expectations?|pytest)\b", re.I)
+_CONFLICT = re.compile(
+    r"\b(?:conflicts?|contradict\w*|incompatible|disagree\w*|mutually exclusive)\b",
+    re.I,
+)
+_UNRESOLVED = re.compile(
+    r"\b(?:cannot|can['’]t|won['’]t|unable|impossible|need (?:your|a) "
+    r"(?:choice|decision|approval)|which (?:one|should)|please (?:choose|confirm))\b",
+    re.I,
+)
 
 
 def test_file(path: Path) -> bool:
@@ -174,6 +185,17 @@ class DecisionCheck:
     @property
     def pending(self) -> str | None:
         return self._unresolved() or self.held
+
+    def answer_problem(self, text: str) -> str | None:
+        """An explicitly unresolved test conflict is not a completed fix."""
+        if (
+            _CHANGE.search(self.request)
+            and _TEST.search(text)
+            and _CONFLICT.search(text)
+            and _UNRESOLVED.search(text)
+        ):
+            self.held = _PROTECTED
+        return self.pending
 
     def _unresolved(self) -> str | None:
         if self.missing_setting:

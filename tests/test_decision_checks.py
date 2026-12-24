@@ -62,7 +62,7 @@ async def test_no_guess_and_no_false_completion_on_resume(
     await drive(tmp_path, s, [WRITE, ASK])
     assert s.status == "blocked" and p.read_text() == "WORKERS = 6\n"
     reopen(s, "Use 8 workers.")
-    await drive(tmp_path, s, [WRITE, DONE])
+    s = await drive(tmp_path, s, [WRITE, DONE])
     assert s.status == "done" and p.read_text() == "WORKERS = 8\n"
 
 
@@ -221,3 +221,25 @@ async def test_a_redirect_is_not_a_test_run(tmp_path: Path, command: str) -> Non
         tmp_path, "Make tests pass.", [tool_reply("bash", {"command": command}), ASK]
     )
     assert s.status == "blocked" and p.read_text() == "assert False"
+
+
+async def test_unresolved_test_conflict_needs_a_real_question(tmp_path: Path) -> None:
+    prose = text_reply(
+        "The test and docstring conflict. I can't meet both requirements."
+    )
+    s = await drive(
+        tmp_path, "Fix the documented behavior and make the tests pass.", [prose, ASK]
+    )
+    assert s.status == "blocked"
+    assert s.schema_correction_log[0]["kind"] == "decision"
+    # Reporting a conflict can itself be the task, and a resolved one is fine.
+    s = await drive(
+        tmp_path, "Explain why the suite disagrees with the documentation.", [prose]
+    )
+    assert s.status == "done"
+    s = await drive(
+        tmp_path,
+        "Fix the documented behavior.",
+        [text_reply("I resolved the conflict without editing any tests.")],
+    )
+    assert s.status == "done"
