@@ -39,6 +39,7 @@ from nare.compact import (
     CompactionMode,
     CompactionPoint,
     CompactionReport,
+    RequestContext,
     SummaryPlan,
     apply_summary,
     check_compaction_point,
@@ -1658,6 +1659,7 @@ async def _summarize(
     plan: SummaryPlan,
     tier: SummaryTier,
     *,
+    sizing: RequestContext,
     window: int,
     prices: Prices | None,
     retry: RetryPolicy,
@@ -1730,6 +1732,7 @@ async def _summarize(
                 window,
                 image_input=policy.image_input,
                 notice=loop_notice,
+                sizing=sizing,
             )
             status = "applied" if report is not None else "too_long"
     if status != "applied":
@@ -1793,6 +1796,7 @@ async def step(
     diagnose: Check | None = None,
     sums: ToolSums | None = None,
     require_answer: bool = False,
+    shared_window: bool = True,
 ) -> Session:
     # As run() does: a caller that drives step() itself with a typo is told,
     # rather than getting elide.
@@ -1806,67 +1810,6 @@ async def step(
             policy,
             external={**policy.external, **external_tools(tools)},
         )
-    report: CompactionReport | None = None
-    tier = summary_tier if summary_tier is not None else SummaryTier()
-    # Not on the turn-limit summary: the run ends after that call, and a
-    # resume compacts on its first step anyway. Not once a summary has not
-    # been applied in this invocation.
-    spent = False
-    # Nor on a budget's final answer turn, which a summary request would
-    # only spend on.
-    if compaction == "summary" and not summary and not wrapup and not tier.failed:
-        cap = getattr(transport, "max_tokens", None)
-        plan = plan_summary(
-            s,
-            context_window,
-            image_input=policy.image_input,
-            point=point,
-            output_cap=(
-                cap
-                if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0
-                else None
-            ),
-        )
-        if plan is not None:
-            report, spent = await _summarize(
-                s,
-                transport,
-                policy,
-                plan,
-                tier,
-                window=context_window,
-                prices=prices,
-                retry=retry,
-                on_event=on_event,
-                capacity=capacity,
-            )
-    if report is None:
-        report = compact(
-            s,
-            context_window,
-            image_input=policy.image_input,
-            point=point,
-            command_results=commands.results if commands else (),
-        )
-    if report is not None:
-        report = replace(report, mode=compaction)
-        s.events.append(
-            Event("progress", _compaction_text(report), {"compaction": asdict(report)})
-        )
-    # A summary request that crossed a limit has still been kept when it passed
-    # its checks, and the turn is not sent. Checked before the context size, so
-    # the run ends `budget` even when the estimate still reaches the window.
-    if spent and check_budget(s):
-        return s
-    size = estimate(s, image_input=policy.image_input)
-    if size >= context_window:
-        s.status = "error"
-        s.stop_reason = "context"
-        s.error = f"context estimate {size:.0f} reaches window {context_window}"
-        s.events.append(Event("error", s.error))
-        return s
-    input_messages = len(s.messages)
-    input_chars = context_chars(s.messages, image_input=policy.image_input)
     offered = policy.schemas()
     # A summary keeps this turn's tools on the wire, so the request's prefix
     # matches the turn before it: signed thinking binds to the tools array, and
@@ -1882,6 +1825,124 @@ async def step(
     # answer is checked against the schema as any free answer is.
     keep_tools = (summary or wrapup) and bool(offered)
     constrained = not keep_tools and _constrained(s, schema, structured_output, offered)
+    constraints: dict[str, Any] = {"response_schema": schema}
+    if structured_output not in (None, "json_schema"):
+        constraints["response_mode"] = structured_output
+    parts = getattr(transport, "context_parts", None)
+    cap = getattr(transport, "max_tokens", None)
+    output_cap = cap if type(cap) is int and cap > 0 else None
+    reserve = (output_cap or 0) if shared_window else 0
+
+    def measure(definitions: list[dict[str, Any]], **options: Any) -> RequestContext:
+        if parts is None:
+            return RequestContext(reserve=reserve)
+        return RequestContext.build(
+            partial(parts, tools=definitions, **options), reserve
+        )
+
+    sizing = (
+        measure([], **constraints)
+        if constrained
+        else measure(offered, tool_choice="none")
+        if keep_tools
+        else measure(offered)
+    )
+    # If the fixed fields alone do not fit, keep the history for a resume.
+    fixed = sizing.prefix_chars if sizing.parts else len(s.system or "")
+    can_compact = reserve < context_window and (
+        sizing.calibrated(s) or fixed / 4 + reserve < context_window
+    )
+    report: CompactionReport | None = None
+    tier = summary_tier if summary_tier is not None else SummaryTier()
+    # Not on the turn-limit summary: the run ends after that call, and a
+    # resume compacts on its first step anyway. Not once a summary has not
+    # been applied in this invocation.
+    spent = False
+    # Nor on a budget's final answer turn, which a summary request would
+    # only spend on.
+    if (
+        can_compact
+        and compaction == "summary"
+        and not summary
+        and not wrapup
+        and not tier.failed
+    ):
+        plan = plan_summary(
+            s,
+            context_window,
+            image_input=policy.image_input,
+            point=point,
+            output_cap=output_cap,
+            sizing=sizing,
+            summary_size=measure(offered, tool_choice="none")
+            if offered
+            else measure([]),
+        )
+        if plan is not None:
+            report, spent = await _summarize(
+                s,
+                transport,
+                policy,
+                plan,
+                tier,
+                window=context_window,
+                sizing=sizing,
+                prices=prices,
+                retry=retry,
+                on_event=on_event,
+                capacity=capacity,
+            )
+    if can_compact and report is None:
+        report = compact(
+            s,
+            context_window,
+            image_input=policy.image_input,
+            point=point,
+            command_results=commands.results if commands else (),
+            sizing=sizing,
+        )
+    if report is not None:
+        report = replace(report, mode=compaction)
+        s.events.append(
+            Event("progress", _compaction_text(report), {"compaction": asdict(report)})
+        )
+    # A summary request that crossed a limit has still been kept when it passed
+    # its checks, and the turn is not sent. Checked before the context size, so
+    # the run ends `budget` even when the estimate still reaches the window.
+    if spent and check_budget(s):
+        return s
+
+    def measurement() -> tuple[int, float, dict[str, Any]]:
+        chars = sizing.chars(s.messages, policy.image_input)
+        size = (
+            sizing.tokens(s, chars)
+            if sizing.parts
+            else estimate(s, image_input=policy.image_input)
+        )
+        return (
+            chars,
+            size,
+            {
+                "input_estimate": math.ceil(size),
+                "prefix_chars": sizing.prefix_chars,
+                "output_reserve": reserve,
+                "window": context_window,
+                "calibrated": sizing.calibrated(s),
+            },
+        )
+
+    wire_chars, size, context = measurement()
+    if size + reserve >= context_window:
+        s.status = "error"
+        s.stop_reason = "context"
+        reserved = f" plus {reserve} reserved output tokens" if reserve else ""
+        s.error = (
+            f"context estimate {size:.0f}{reserved} reaches window {context_window}"
+        )
+        s.events.append(Event("error", s.error, {"context": context}))
+        return s
+    input_messages = len(s.messages)
+    input_chars = context_chars(s.messages, image_input=policy.image_input)
     if constrained:
         s.events.append(
             Event(
@@ -1896,9 +1957,6 @@ async def step(
                 },
             )
         )
-    constraints: dict[str, Any] = {"response_schema": schema}
-    if structured_output not in (None, "json_schema"):
-        constraints["response_mode"] = structured_output
     # Off, the transport is called exactly as before: (messages, tools).
     streamed = bool(getattr(transport, "streaming", False)) and on_delta is not None
 
@@ -1971,6 +2029,7 @@ async def step(
             point=point,
             command_results=command_results,
             rejected=True,
+            sizing=sizing,
         )
         if reduced is None or reduced.after >= reduced.before:
             raise
@@ -1981,6 +2040,7 @@ async def step(
         if commands:
             commands.results = command_results
         input_chars = context_chars(messages, image_input=policy.image_input)
+        wire_chars, _, context = measurement()
         s.events.append(
             Event(
                 "progress",
@@ -1994,13 +2054,18 @@ async def step(
     s.last_input_messages = input_messages
     s.last_input_chars = input_chars
     s.last_input_image_input = policy.image_input
+    s.last_input_prefix = sizing.key
+    s.last_input_wire_chars = wire_chars if sizing.key else 0
     usage = turn_usage(reply, prices)
     s.usage += usage
     s.turns += 1
+    cost = _cost_event(usage, reply=reply)
+    if sizing.parts:
+        cost.detail["context"] = context
     if reply.stop_reason == "schema_violation":
         # Count the turn, but never append a failed assistant message (even
         # an empty one) or allow any of its calls to reach the tools.
-        s.events.append(_cost_event(usage, reply=reply))
+        s.events.append(cost)
         s.stop_reason = reply.stop_reason
         if stop_for_replaced_root(s, policy):
             return s
@@ -2024,7 +2089,7 @@ async def step(
         and reply.stop_reason not in _UNFINISHED
         and (reply.stop_reason == "tool_use" or not _final_text(reply.content).strip())
     ):
-        s.events.append(_cost_event(usage, reply=reply))
+        s.events.append(cost)
         s.stop_reason = reply.stop_reason
         if stop_for_replaced_root(s, policy) or summary or wrapup:
             return s
@@ -2069,7 +2134,7 @@ async def step(
             s.events.append(Event("progress", block.get("text", "")))
         elif block.get("type") == "thinking":
             s.events.append(Event("thinking", block.get("thinking", "")))
-    s.events.append(_cost_event(usage, reply=reply))
+    s.events.append(cost)
 
     # A tool turn can carry already valid findings alongside its calls. Keep
     # the latest schema-valid document without claiming the task completed.
@@ -2444,6 +2509,7 @@ async def _live_step(
     diagnose: Check | None = None,
     sums: ToolSums | None = None,
     require_answer: bool = False,
+    shared_window: bool = True,
 ) -> AsyncGenerator[Event, None]:
     queue: asyncio.Queue[Event] = asyncio.Queue()
     buffers: dict[Literal["progress", "thinking"], LiveText] = {
@@ -2486,6 +2552,7 @@ async def _live_step(
             cutoffs=cutoffs,
             reads=reads,
             commands=commands,
+            shared_window=shared_window,
             require_answer=require_answer,
             sums=sums,
             work=work,
@@ -2797,6 +2864,7 @@ async def _run(
                             cutoffs,
                             reads,
                             commands=commands,
+                            shared_window=context_window is not None,
                             require_answer=require_answer,
                             sums=sums,
                             work=work,
@@ -2830,6 +2898,7 @@ async def _run(
                         cutoffs=cutoffs,
                         reads=reads,
                         commands=commands,
+                        shared_window=context_window is not None,
                         require_answer=require_answer,
                         sums=sums,
                         work=work,

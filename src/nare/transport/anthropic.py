@@ -561,6 +561,31 @@ class AnthropicTransport:
                 )
         return transient(exc)
 
+    def context_parts(
+        self, messages: list[Message], tools: list[dict[str, Any]], **options: Any
+    ) -> tuple[object, object, object]:
+        schema = options.get("response_schema")
+        choice = options.get("tool_choice")
+        history, definitions = self._wire(
+            messages, tools if schema is None or choice == "none" else []
+        )
+        prefix: dict[str, Any] = {"tools": definitions}
+        if self.system is not None:
+            prefix["system"] = self.system
+        if schema is not None or self.output_config:
+            prefix["output_config"] = self._output_config(schema)
+        if choice and definitions:
+            prefix["tool_choice"] = _tool_choice(choice, definitions)
+        origin = (
+            str(self._client.base_url),
+            self.provider,
+            self.model,
+            self.effort,
+            self.thinking_budget,
+            self.image_input,
+        )
+        return origin, prefix, history
+
     def _wire(
         self, messages: list[Message], tools: list[dict[str, Any]]
     ) -> tuple[list[MessageParam], list[ToolParam]]:

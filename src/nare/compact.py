@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -150,13 +151,75 @@ def _chars(s: Session, end: int | None = None, *, image_input: bool = True) -> i
     return context_chars(s.messages[:end], image_input=image_input)
 
 
-def estimate(s: Session, *, image_input: bool = True) -> float:
+Parts = Callable[[list[Message]], tuple[object, object, object]]
+
+
+@dataclass(frozen=True)
+class RequestContext:
+    parts: Parts | None = None
+    key: str | None = None
+    prefix_chars: int = 0
+    reserve: int = 0
+
+    @classmethod
+    def build(cls, parts: Parts, reserve: int) -> RequestContext:
+        origin, prefix, _ = parts([])
+        key = hashlib.sha256(json.dumps((origin, prefix)).encode()).hexdigest()
+        return cls(parts, key, len(json.dumps(prefix, ensure_ascii=False)), reserve)
+
+    def chars(self, messages: list[Message], image_input: bool) -> int:
+        # Images are billed by dimensions, never by the base64 string. Keep
+        # the existing tile estimate for turns that carry one.
+        if self.parts is None or any("image" in b for m in messages for b in m.content):
+            return self.prefix_chars + context_chars(messages, image_input=image_input)
+        _, _, history = self.parts(messages)
+        return self.prefix_chars + len(json.dumps(history, ensure_ascii=False))
+
+    def calibrated(self, s: Session) -> bool:
+        return bool(
+            self.key
+            and self.key == s.last_input_prefix
+            and s.last_input_tokens
+            and s.last_input_wire_chars > 0
+        )
+
+    def tokens(self, s: Session, chars: int) -> float:
+        if not self.calibrated(s):
+            return chars / 4
+        # The reported input already includes cached tokens and the fixed
+        # prompt. Scale the change by observed token density on dense logs,
+        # without assuming that a compressible turn makes new text cheap.
+        # On a short prompt, provider overhead can dominate the ratio.
+        # Elision should never credit more than the removed share of input.
+        delta = chars - s.last_input_wire_chars
+        rate = min(1.0, s.last_input_tokens / s.last_input_wire_chars)
+        if delta > 0:
+            rate = max(0.25, rate)
+        return max(0, s.last_input_tokens + delta * rate)
+
+    def trigger(self, window: int, point: CompactionPoint) -> float:
+        # Output can use the space above the trigger. Only start earlier if
+        # the transmitted cap would not fit in that space.
+        return min(window * point.trigger, window - self.reserve)
+
+    def target(self, window: int, point: CompactionPoint) -> float:
+        return min(window * point.target, window - self.reserve - 1)
+
+
+TRANSCRIPT = RequestContext()
+
+
+def estimate(
+    s: Session, *, image_input: bool = True, request: RequestContext = TRANSCRIPT
+) -> float:
+    if request.parts is not None:
+        return request.tokens(s, request.chars(s.messages, image_input))
     if (
         s.last_input_tokens == 0
         or s.last_input_image_input is not None
         and s.last_input_image_input != image_input
     ):
-        return _chars(s, image_input=image_input) / 4
+        return (len(s.system or "") + _chars(s, image_input=image_input)) / 4
     # Include new messages and changes to a measured prefix (elision, or user
     # feedback merged into a trailing user message). Saved boundaries make
     # the estimate stable across resumes. This is a heuristic, not a tokenizer.
@@ -244,14 +307,15 @@ def compact(
     point: CompactionPoint = DEFAULT_POINT,
     command_results: Sequence[dict[str, Any]] = (),
     rejected: bool = False,
+    sizing: RequestContext = TRANSCRIPT,
 ) -> CompactionReport | None:
-    before = estimate(s, image_input=image_input)
+    before = estimate(s, image_input=image_input, request=sizing)
     if rejected:
         # The provider reached its limit earlier than expected. Apply the
         # same proportional reduction (normally 80% to 60%) to this input.
         target = (before / window) * (point.target / point.trigger)
         point = replace(point, target=min(point.target, target))
-    elif before < window * point.trigger:
+    elif before < sizing.trigger(window, point):
         return None
     assistant_indices = [i for i, m in enumerate(s.messages) if m.role == "assistant"]
     protected_from = assistant_indices[-2] if len(assistant_indices) >= 2 else 0
@@ -310,7 +374,9 @@ def compact(
             if is_external and len(content) < 256:
                 expendable.append((i, block, stub))
                 continue
-            if estimate(s, image_input=image_input) <= window * point.target:
+            if estimate(s, image_input=image_input, request=sizing) <= sizing.target(
+                window, point
+            ):
                 at_target = True
                 continue
             if id(block) in selected and len(content) > 512:
@@ -335,14 +401,21 @@ def compact(
             elided += 1
             thinking += _drop_thinking(s, i)
     inputs, dropped = _elide_inputs(
-        s, window, protected_from, image_input=image_input, point=point
+        s, window, protected_from, image_input=image_input, point=point, sizing=sizing
     )
     thinking += dropped
     # Two protected turns alone can exceed the target. Allow at most half of
     # the headroom left in the window after ordinary elision. Count JSON
     # escaping as the estimator does, across the whole sequence.
     if excerpts or external:
-        room = math.floor(2 * (window - estimate(s, image_input=image_input)))
+        room = math.floor(
+            2
+            * (
+                window
+                - sizing.reserve
+                - estimate(s, image_input=image_input, request=sizing)
+            )
+        )
         used = sum(
             len(json.dumps(b["content"]))
             for b in command_results
@@ -351,13 +424,21 @@ def compact(
         room = _restore_excerpts(excerpts, room, _EXCERPT_LIMIT - used)
         _restore_excerpts(external, room, remaining)
     # Short receipts and earlier excerpts must never force a context stop.
-    if expendable and estimate(s, image_input=image_input) >= window:
+    if (
+        expendable
+        and estimate(s, image_input=image_input, request=sizing) + sizing.reserve
+        >= window
+    ):
         for _, block, stub in expendable:
             block["content"] = stub
             elided += 1
         thinking += _drop_thinking(s, expendable[0][0])
     # Earlier excerpts are expendable if a later turn fills the window.
-    if selected and estimate(s, image_input=image_input) >= window:
+    if (
+        selected
+        and estimate(s, image_input=image_input, request=sizing) + sizing.reserve
+        >= window
+    ):
         for i, message in enumerate(s.messages[:protected_from]):
             for block in message.content:
                 if id(block) in selected and block["content"].startswith(PREFIX):
@@ -372,7 +453,7 @@ def compact(
         CompactionReport(
             elided,
             before,
-            estimate(s, image_input=image_input),
+            estimate(s, image_input=image_input, request=sizing),
             window,
             inputs,
             thinking,
@@ -447,6 +528,8 @@ def plan_summary(
     image_input: bool = True,
     output_cap: int | None = None,
     point: CompactionPoint = DEFAULT_POINT,
+    sizing: RequestContext = TRANSCRIPT,
+    summary_size: RequestContext = TRANSCRIPT,
 ) -> SummaryPlan | None:
     """Plan a summary of the oldest turns, or None when one is not worth a call.
 
@@ -457,7 +540,9 @@ def plan_summary(
     """
     if unanswered(s.messages):
         return None
-    if estimate(s, image_input=image_input) < window * point.trigger:
+    if estimate(s, image_input=image_input, request=sizing) < sizing.trigger(
+        window, point
+    ):
         return None
     assistant = [i for i, m in enumerate(s.messages) if m.role == "assistant"]
     if len(assistant) < 2:
@@ -473,8 +558,8 @@ def plan_summary(
     bound = summary_bound(window, output_cap)
     request = deepcopy(s.messages[:cut])
     request[-1].content.append({"type": "text", "text": summary_instruction(bound)})
-    request_tokens = context_chars(request, image_input=image_input) / 4
-    if request_tokens + bound >= window:
+    request_tokens = summary_size.tokens(s, summary_size.chars(request, image_input))
+    if request_tokens + max(bound, summary_size.reserve) >= window:
         return None
     limit = s.budget.get("tokens")
     if limit is not None and counted_tokens(s) + request_tokens + bound >= limit:
@@ -523,6 +608,7 @@ def apply_summary(
     *,
     image_input: bool = True,
     notice: Callable[[str], bool] | None = None,
+    sizing: RequestContext = TRANSCRIPT,
 ) -> CompactionReport | None:
     """Replace the turns `plan` names with the summary `text`, or return None.
 
@@ -537,7 +623,7 @@ def apply_summary(
     that would not lower the estimate is refused with `s` untouched. Pure: the
     model call is loop.step()'s.
     """
-    before = estimate(s, image_input=image_input)
+    before = estimate(s, image_input=image_input, request=sizing)
     first = Message(
         "user",
         [
@@ -579,7 +665,7 @@ def apply_summary(
         last_input_chars=measured[2],
     )
     thinking = _drop_thinking(candidate, 0)
-    after = estimate(candidate, image_input=image_input)
+    after = estimate(candidate, image_input=image_input, request=sizing)
     if after >= before:
         return None
     s.summaries.append(
@@ -614,6 +700,7 @@ def _elide_inputs(
     *,
     image_input: bool,
     point: CompactionPoint = DEFAULT_POINT,
+    sizing: RequestContext = TRANSCRIPT,
 ) -> tuple[int, int]:
     """Elide old write contents and edit texts, oldest first.
 
@@ -667,7 +754,9 @@ def _elide_inputs(
             # estimate() serializes the whole session; run per block it cost
             # ~3.9 s per model call on a 280-turn session even with nothing
             # left to elide, so it runs only when this call can be elided.
-            if estimate(s, image_input=image_input) <= window * point.target:
+            if estimate(s, image_input=image_input, request=sizing) <= sizing.target(
+                window, point
+            ):
                 return inputs, thinking
             args.update(pending)
             inputs += 1

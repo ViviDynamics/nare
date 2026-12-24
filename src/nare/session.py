@@ -176,6 +176,8 @@ class Session:
     last_input_messages: int = 0
     last_input_chars: int = 0
     last_input_image_input: bool | None = None
+    last_input_prefix: str | None = None
+    last_input_wire_chars: int = 0
     policy: dict[str, Any] = field(default_factory=dict)
     budget: dict[str, Any] = field(default_factory=dict)
     output: Any = None
@@ -526,6 +528,9 @@ def dumps(s: Session) -> str:
     raw.pop("events")
     raw.pop("request")
     raw.pop("verification")
+    if raw["last_input_prefix"] is None:
+        raw.pop("last_input_prefix")
+        raw.pop("last_input_wire_chars")
     if not raw["file_versions"]:
         raw.pop("file_versions")
     if not raw["mcp_loaded"]:
@@ -638,6 +643,11 @@ def loads(text: str) -> Session:
             raw["process_groups"] = []
         if not isinstance(raw.get("evidence", []), list):
             raw["evidence"] = []
+        if (
+            not isinstance(raw.get("last_input_prefix"), (str, type(None)))
+            or type(raw.get("last_input_wire_chars", 0)) is not int
+        ):
+            raise TypeError("invalid context measurement")
         if not isinstance(raw.get("file_versions", {}), dict):
             raise TypeError("file_versions must be an object")
         if not isinstance(raw.get("bash_rules", []), list):

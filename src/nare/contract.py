@@ -367,6 +367,19 @@ def describe() -> dict[str, Any]:
             "stop_reason": "commands_required",
         },
         # Additive: reads a final answer must rest on, held as corrections.
+        "context_sizing": {
+            "events": ["cost", "error"],
+            "event_detail": "context",
+            "fields": [
+                "input_estimate",
+                "prefix_chars",
+                "output_reserve",
+                "window",
+                "calibrated",
+            ],
+            "recovery_detail": "context_recovery",
+            "max_recoveries_per_turn": 1,
+        },
         "file_versions": {
             "tools": ["write", "edit"],
             "opt_out_flag": "--no-stale-check",

@@ -971,6 +971,23 @@ budget. Only transient resends increment `retries`. The rejected input adds
 no usage or turn. Set `--request-retries 0` to disable both recovery and
 transient retries.
 
+### Request size
+
+Before a turn, the built-in Chat Completions and Messages adapters size the
+encoded history, system instructions, offered tools and response format.
+Unsent definitions do not count. Image estimates use dimensions. A first
+estimate uses four characters per token. A matching request prefix lets the
+next estimate use actual input usage including cache hits and writes once.
+Changing the model, endpoint, system, tools or answer format resets that
+calibration. Only a digest and length are saved for it.
+
+A caller-supplied `--context-window` covers input and the transmitted output cap.
+A discovered max_input_tokens or the fallback input allowance already
+describes input alone. The reservation can trigger earlier compaction.
+The context detail on a built-in turn cost or local context stop reports
+input_estimate, prefix_chars, output_reserve, window and calibrated.
+An estimate can be wrong. Provider rejection recovery still applies.
+
 ### Compaction modes
 
     nare run --yes --jsonl --compaction summary --session run.json "..."

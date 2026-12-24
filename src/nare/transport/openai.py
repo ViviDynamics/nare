@@ -436,6 +436,27 @@ class OpenAITransport:
     async def prices(self) -> Prices | None:
         return await self._metadata.prices()
 
+    def context_parts(
+        self, messages: list[Message], tools: list[dict[str, Any]], **options: Any
+    ) -> tuple[object, object, object]:
+        """Scope, fixed prompt fields and history, in this adapter's encoding."""
+        body = self._payload(messages, tools, **options)
+        history = body["messages"]
+        prefix: dict[str, Any] = {
+            k: body[k] for k in ("tools", "tool_choice", "response_format") if k in body
+        }
+        if self.system is not None:
+            prefix["system"] = history.pop(0)
+        origin = (
+            "chat",
+            self._base_url,
+            self.model,
+            self.effort,
+            self.image_input,
+            self.cache_breakpoints,
+        )
+        return origin, prefix, history
+
     def _payload(
         self,
         messages: list[Message],
