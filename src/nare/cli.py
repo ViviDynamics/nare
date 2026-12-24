@@ -549,6 +549,11 @@ def add_run_command_flags(run_parser: argparse.ArgumentParser) -> None:
         "a call (shares --max-corrections)",
     )
     run_parser.add_argument(
+        "--require-decision",
+        action="store_true",
+        help="ask about missing setting values, ambiguous removals and test conflicts",
+    )
+    run_parser.add_argument(
         "--require-commands",
         action="store_true",
         help="check one exact bash command or numbered sequence in this prompt "
@@ -1221,6 +1226,11 @@ def add_run_flags(parser: argparse.ArgumentParser) -> None:
     )
     add_alias(parser, add_root, "--add-dir", action="append")
     parser.add_argument(
+        "--no-stale-check",
+        action="store_true",
+        help="allow writes to files changed since the last read or write",
+    )
+    parser.add_argument(
         "--bash-credentials",
         action="store_true",
         help=(
@@ -1541,6 +1551,7 @@ def policy_from_args(args: argparse.Namespace) -> Policy:
         extra_roots=extra_roots,
         pending=unresolved_names,
         bash_credentials=args.bash_credentials,
+        stale_check=not args.no_stale_check,
         bash_allow=frozenset(args.bash_allow),
         bash_deny=frozenset(args.bash_deny),
         approved_tools=approved,
@@ -2000,6 +2011,7 @@ async def _execute(
         or reads_required
         or args.require_answer
         or args.require_commands
+        or args.require_decision
         or args.verifier is not None
         or args.require_unchanged
         else None
@@ -2046,6 +2058,7 @@ async def _execute(
                 compaction_target=args.compaction_target,
                 require_reads=args.require_reads or 0,
                 require_commands=args.require_commands,
+                require_decision=args.require_decision,
                 require_answer=args.require_answer,
                 verify=args.verifier,
                 require_unchanged=args.require_unchanged,
@@ -2455,12 +2468,14 @@ def prepare_run(
         and not reads_required
         and not args.require_answer
         and not args.require_commands
+        and not args.require_decision
         and args.verify_command is None
         and not args.require_unchanged
     ):
         raise ValueError(
             "--max-corrections requires --schema or a read requirement "
-            "or --require-answer or --require-commands or work verification"
+            "or --require-answer or --require-commands or --require-decision "
+            "or work verification"
         )
     args.verifier = None
     if args.verify_command is not None:
@@ -2506,6 +2521,8 @@ def prepare_run(
         session.output = None
         session.verification = {"status": "unchecked"}
     session.request = getattr(args, "task_prompt", session.request)
+    if args.require_decision:
+        session.output = None
     if args.require_commands:
         CommandCheck.build(session.request, bash="bash" in policy.tools)
         session.output = None

@@ -52,6 +52,16 @@ def _fingerprint(root: Path, name: str) -> tuple[int, bytes]:
         return stat.S_IMODE(mode), hashlib.file_digest(stream, "sha256").digest()
 
 
+def current_digest(path: Path) -> str | None:
+    """Hash a resolved absolute file. Missing files, links and pipes fail closed."""
+    try:
+        return _fingerprint(Path(path.anchor), str(path.relative_to(path.anchor)))[
+            1
+        ].hex()
+    except (ValueError, OSError):
+        return None
+
+
 def validate_files(root: Path, names: Sequence[str]) -> None:
     """Reject bad CLI paths before constructing a transport. Hash only at run."""
     for name in names:

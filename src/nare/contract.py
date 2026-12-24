@@ -90,6 +90,7 @@ STOP_REASONS: tuple[tuple[str | None, StopReasonKind, tuple[Status, ...]], ...] 
     ("refusal", "answer", ("error",)),
     ("schema_violation", "answer", ("error",)),
     ("reads_required", "answer", ("error",)),
+    ("decision_required", "answer", ("error",)),
     ("commands_required", "answer", ("error",)),
     ("verification_failed", "answer", ("error",)),
     ("no_answer", "answer", ("error",)),
@@ -354,6 +355,14 @@ def describe() -> dict[str, Any]:
             "event_detail": "answer_correction",
             "stop_reason": "no_answer",
         },
+        "decision_requirement": {
+            "flag": "--require-decision",
+            "argument": "require_decision",
+            "default": False,
+            "correction": {"kind": "decision", "budget": "--max-corrections"},
+            "event_detail": "decision_correction",
+            "stop_reason": "decision_required",
+        },
         "command_requirements": {
             "flag": "--require-commands",
             "argument": "require_commands",
@@ -367,7 +376,27 @@ def describe() -> dict[str, Any]:
             "stop_reason": "commands_required",
         },
         # Additive: reads a final answer must rest on, held as corrections.
+        "context_sizing": {
+            "events": ["cost", "error"],
+            "event_detail": "context",
+            "fields": [
+                "input_estimate",
+                "prefix_chars",
+                "output_reserve",
+                "window",
+                "calibrated",
+            ],
+            "recovery_detail": "context_recovery",
+            "max_recoveries_per_turn": 1,
+        },
+        "file_versions": {
+            "tools": ["write", "edit"],
+            "opt_out_flag": "--no-stale-check",
+            "policy": "stale_check",
+            "default": True,
+        },
         "read_requirements": {
+            "freshness": "latest read digest must match current file content",
             "flags": ["--require-reads", "--require-read"],
             "requires": "read",
             "counts": "successful reads inside the root, distinct files",

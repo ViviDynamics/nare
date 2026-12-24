@@ -152,6 +152,7 @@ changing what an existing flag does, as version 4 did for `--allowed-tools`
 | `--check-timeout` | yes | | How long `--check-command` may run on one answer, default 30 seconds ([A check from the command line](#a-check-from-the-command-line)) |
 | `--max-cutoffs` | yes | | Correct up to this many replies cut off at the output cap or by repeating one span, in this invocation ([Cut-off replies](#cut-off-replies)) |
 | `--require-answer` | no | | Require final text and correct missing tool calls ([Answer requirements](#answer-requirements)) |
+| `--require-decision` | no | | Check missing values, ambiguous removals and test changes ([Decision checks](#decision-checks)) |
 | `--require-commands` | no | | Require one exact shell command or numbered series from the current prompt ([Command requirements](#command-requirements)) |
 | `--require-reads` | yes | | Hold the final answer until the run has read at least this many distinct files ([Read requirements](#read-requirements)) |
 | `--require-read` | yes | | Hold the final answer until the run has read this path, relative to `--root`; repeatable ([Read requirements](#read-requirements)) |
@@ -204,6 +205,7 @@ changing what an existing flag does, as version 4 did for `--allowed-tools`
 | `--root` | yes | | Confine file tools to a directory and run `bash` in it; pinned when the run starts ([Pinned roots](#pinned-roots)) |
 | `--add-root` | yes | | Let the file tools also reach this directory; needs `--root`; repeatable ([Added roots](#added-roots)) |
 | `--add-dir` | yes | | Claude Code's `--add-root`; repeatable |
+| `--no-stale-check` | no | | Allow built-in file changes after an intervening change |
 | `--bash-credentials` | no | | Let `bash` see the provider credentials nare reads ([The bash environment](#the-bash-environment)) |
 | `--bash-allow` | yes | | Run a `bash` command matching PATTERN without asking; repeatable ([Bash command rules](#bash-command-rules)) |
 | `--bash-deny` | yes | | Refuse a `bash` command matching PATTERN, even with `--yes`; repeatable ([Bash command rules](#bash-command-rules)) |
@@ -657,6 +659,7 @@ has a kind, which says what a caller can do about it:
 | `tool_calls` | `limit` | `error` | Invocation's tool call cap reached (`--max-tool-calls`), and the model called a tool again after being told to answer |
 | `refusal` | `answer` | `error` | Provider refused to continue |
 | `schema_violation` | `answer` | `error` | A structured answer failed after the correction budget was spent (`--max-corrections`, default one correction), or the provider failed schema enforcement without an answer schema to correct |
+| `decision_required` | `answer` | `error` | A choice is still unresolved after the correction budget is spent |
 | `commands_required` | `answer` | `error` | A required command has yet to run and the correction budget is spent |
 | `verification_failed` | `answer` | `error` | Work verification failed and the correction budget is spent |
 | `reads_required` | `answer` | `error` | A final answer came before the reads `--require-reads`, `--require-read` or `--require-cited-reads` demand, and the correction budget is spent |
@@ -779,6 +782,12 @@ on it leaves out signed and redacted thinking, which the running session keeps.
 Each save writes `stale_thinking_dropped: true`. A file without it, from an
 older nare, has that thinking removed on load from the first message whose
 blocks sent to the model hold `[redacted]` or a compaction stub.
+
+When switching versions, keep a copy of an older session before resuming
+it. Sessions written by 2026.12.14 can be opened here. That release rejects
+the new optional fields for context calibration, file versions and pending
+choices. In an older session, the write guard starts tracking a path at its
+first successful read or write with the new version.
 
 Budget exhaustion exits 1 with `status=error`, `stop_reason=budget`. Callers
 must branch on that pair, not on the free-text error or exit 1 alone. Provider
@@ -969,6 +978,23 @@ The changed input is a new model request with its own transient retry
 budget. Only transient resends increment `retries`. The rejected input adds
 no usage or turn. Set `--request-retries 0` to disable both recovery and
 transient retries.
+
+### Request size
+
+Before a turn, the built-in Chat Completions and Messages adapters size the
+encoded history, system instructions, offered tools and response format.
+Unsent definitions do not count. Image estimates use dimensions. A first
+estimate uses four characters per token. A matching request prefix lets the
+next estimate use actual input usage including cache hits and writes once.
+Changing the model, endpoint, system, tools or answer format resets that
+calibration. Only a digest and length are saved for it.
+
+A caller-supplied `--context-window` covers input and the transmitted output cap.
+A discovered `max_input_tokens` or the fallback input allowance already
+describes input alone. The reservation can trigger earlier compaction.
+The `context` detail on a built-in turn cost or local context stop reports
+`input_estimate`, `prefix_chars`, `output_reserve`, `window` and `calibrated`.
+An estimate can be wrong. Provider rejection recovery still applies.
 
 ### Compaction modes
 
@@ -1814,6 +1840,7 @@ asyncio.run(main())
 | `budget_wrapup` | `None`: no final answer turn, the run stops at its budget | `0.85` (`--budget-wrapup`, `NARE_BUDGET_WRAPUP`) | The share of a token or USD budget at which the next turn is the final answer turn ([Final answer turn before the budget](#final-answer-turn-before-the-budget)) |
 | `cache_read_weight` | `None`: a cache read counts in full | 1 (`--budget-cache-read-weight`, `NARE_BUDGET_CACHE_READ_WEIGHT`) | The weight a cache read token counts at against `budget_tokens` ([Cache reads at a weight](#cache-reads-at-a-weight)) |
 | `require_answer` | `False` | off (`--require-answer`) | Correct missing final text or a tool-use stop without a call |
+| `require_decision` | `False` | off (`--require-decision`) | Ask for missing choices and protect existing tests |
 | `require_commands` | `False` | off (`--require-commands`) | Check one exact shell command or numbered series |
 | `verify`, `require_unchanged` | `None`, `()` | off (`--verify-command`, `--require-unchanged`) | Check the work before accepting an answer |
 | `require_reads`, `require_read` and `require_cited_reads` | 0, `()` and `()` | 0 and none (`--require-reads`, `--require-read`, `--require-cited-reads`) | Hold the final answer until N distinct files, each named path, or each path the answer cites, has been read |
@@ -2427,6 +2454,40 @@ The option is off by default. Without it, a run can accept blank text,
 and reasoning alone still ends with `no_answer`. The option checks for
 the presence of text. Use a schema or verifier to check its contents.
 `nare contract` describes this option under `answer_requirement`.
+
+## Decision checks
+
+    nare run --require-decision --root . --tools read,list,search,edit,write,ask "Increase the timeout."
+
+Use `--require-decision` or `run(..., require_decision=True)` to check
+three common sources of mistakes before a batch of tools runs.
+
+* A numeric setting needs a target, an explicit amount, a delegated choice
+  or a single matching requirement in a file the model read. A current value
+  alone leaves the choice open. An unanswered setting survives resume.
+* For a request to remove one helper, Nare looks for named function
+  declarations and references in files the model reads. Multiple plausible
+  targets call for a question. Name the helper to resolve the choice.
+  A whole-file replacement needs a complete read. The single-removal
+  restriction carries over to the reply on resume. For a single file,
+  common shell deletions such as `rm` cannot expand to a list or a glob.
+* Existing conventional test files require permission in the current
+  prompt. A request to make tests pass grants none. New files and exact
+  identifier replacements for a requested rename are allowed.
+
+The model can call `ask` alone to block with a question. Include `ask` in a
+custom tool set to allow this. A plain reply that reports an unresolved
+test conflict also calls for a question. A premature final answer spends a shared
+`--max-corrections` slot with kind `decision`. Exhaustion ends with
+`decision_required`. Set the option again on resume. A previous test-edit
+grant and text in a tool result cannot authorize changes on resume.
+
+These are English-language heuristics. They recognize literal assignments,
+common function declarations and direct mentions of test paths in shell
+commands. They cannot prove a function is unused or detect arbitrary
+indirect changes by a shell or external tool. Use a restricted tool set and
+`--require-unchanged` for files that must survive unmodified. Approvals
+and the existing tool policy still apply.
 
 ## Command requirements
 
@@ -3282,7 +3343,23 @@ it rejected. The list is present only when a correction happened. Each correctio
 `schema_correction` detail carries the same fields. The budget is per run: a
 resume starts it again, as the correction round is per run.
 
+### Changes between file operations
+
+Built-in `write` and `edit` compare the current file with the whole-file SHA-256
+from the latest successful read, write or edit in the session. A changed or
+missing file requires another read. A first write without a prior observation
+remains possible. The session keeps hashed paths and digests across resume.
+`--no-stale-check` or `Policy(stale_check=False)` disables this check.
+The check runs after approval. Another process can still race the final write.
+Shell commands and external tools do not go through this check.
+
 ### Read requirements
+
+At answer time all three requirements check the latest read against the
+current whole-file digest. A partial read covers the same digest. Changes
+by Nare also require a reread. A mapped citation needs one current target.
+A missing, inaccessible or changed file consumes the usual read correction
+if it leaves a requirement unmet. The result retains historical read receipts.
 
 `--require-reads N` holds a final answer until the run has read at least N
 distinct files, and `--require-read PATH` (repeatable) holds it until each named

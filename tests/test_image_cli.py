@@ -174,6 +174,9 @@ def invoke_image(
     if budget is not None:
         # The hard stop at the budget, without the final answer turn before it.
         args += ["--budget-tokens", budget, "--budget-wrapup", "off"]
+        # A combined 8192-token window cannot fit the default Messages
+        # output cap plus any input. The image alone would still exceed it.
+        args += ["--max-tokens", "512"]
     if enabled:
         args.append("--image-input")
     if resume:

@@ -12,7 +12,7 @@ those, and only those, leave an evidence record with the tool `read` (tools.py).
 A failed read or one refused as outside the roots leaves none.
 
 The surface for other modules is `ReadRequirement`, `build()` to make one from
-caller input, `unmet()` and `cited_unmet()` for the gaps in a session, and
+caller input, `unmet()` for the gaps in a session, and
 `read_record()` for the result's `reads` list.
 """
 
@@ -23,6 +23,8 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from nare.verification import current_digest
 
 if TYPE_CHECKING:
     from nare.session import Session
@@ -254,31 +256,45 @@ def read_paths(s: Session) -> dict[str, dict[str, Any]]:
     return latest
 
 
-def unmet(s: Session, requirement: ReadRequirement) -> list[str]:
-    """What the session still has to read, in words the model can act on."""
+def unmet(s: Session, requirement: ReadRequirement, answer: Any = None) -> list[str]:
+    """Recheck only relevant evidence, at most once per path per answer."""
     read = read_paths(s)
+    checked: dict[str, bool] = {}
+
+    def fresh(path: str) -> bool:
+        if path not in read:
+            return False
+        if path not in checked:
+            root = requirement.root
+            # Resumed evidence may belong to different roots. Do not open
+            # anything the current policy would refuse or resolve elsewhere.
+            valid = shown(path, root, requirement.extra_roots) == path
+            try:
+                target = (root / path) if root else Path(path).resolve()
+                checked[path] = valid and current_digest(target) == read[path]["sha256"]
+            except (ValueError, RuntimeError, OSError):
+                checked[path] = False
+        return checked[path]
+
     gaps: list[str] = []
-    if requirement.count and len(read) < requirement.count:
-        gaps.append(
-            f"read at least {requirement.count} distinct files "
-            f"(read {len(read)} so far)"
-        )
-    gaps.extend(f"read {path}" for path in requirement.paths if path not in read)
-    return gaps
-
-
-def cited_unmet(s: Session, requirement: ReadRequirement, answer: Any) -> list[str]:
-    """The paths the answer cites that the session has not read.
-
-    A cited path outside the root can never be read, so the gap asks the model
-    to remove it rather than to read it.
-    """
-    read = read_paths(s)
-    gaps: list[str] = []
+    if requirement.count:
+        count = 0
+        for name in read:
+            if fresh(name):
+                count += 1
+                if count == requirement.count:
+                    break
+        else:
+            gaps.append(
+                f"read at least {requirement.count} distinct files "
+                f"(read {count} so far)"
+            )
+    gaps.extend(f"read {path}" for path in requirement.paths if not fresh(path))
+    mapping = dict(requirement.cited_map)
     for given in cited_values(answer, requirement.cited):
-        targets = dict(requirement.cited_map).get(given)
+        targets = mapping.get(given)
         if targets is not None:
-            if not any(target in read for target in targets):
+            if not any(fresh(target) for target in targets):
                 which = (
                     targets[0] if len(targets) == 1 else "one of " + ", ".join(targets)
                 )
@@ -287,8 +303,15 @@ def cited_unmet(s: Session, requirement: ReadRequirement, answer: Any) -> list[s
         path = shown(given, requirement.root, requirement.extra_roots)
         if path is None:
             gaps.append(f"remove {given}, which is outside the root and cannot be read")
-        elif path not in read:
+        elif not fresh(path):
             gaps.append(f"read {path}, which the answer cites")
+    stale = [path for path, ok in checked.items() if not ok]
+    if gaps and stale:
+        gaps.insert(
+            0,
+            "Files changed since the last read or are unavailable. "
+            "Read again and revise the answer as needed: " + ", ".join(stale[:5])[:500],
+        )
     return gaps
 
 
