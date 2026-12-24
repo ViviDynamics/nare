@@ -13,7 +13,7 @@ from nare.transport import Effort, Transport
 # case names must never be able to request a different model.
 _COMPLEX = re.compile(
     r"\b(?:debug|diagnose|refactor|migrat\w*|concurren\w*|race condition|"
-    r"root cause|multi[- ]file|deadlock|redesign)\b",
+    r"parallel(?:ism|ize|ise)?|root cause|multi[- ]file|deadlock|redesign)\b",
     re.I,
 )
 _CHANGE = re.compile(
@@ -21,7 +21,9 @@ _CHANGE = re.compile(
     r"calculate|analyze|analyse|explain|then)\b",
     re.I,
 )
-_FILE = re.compile(r"(?<![\w./])(?:[\w-]+/)*[\w-]+\.[a-zA-Z][\w-]*\b")
+_FILE = re.compile(
+    r"(?<![\w./])(?:/|(?:\.\.?/)+)?(?:[\w-]+/)*[\w-]+(?:\.[\w-]+)*\.[a-zA-Z][\w-]*\b"
+)
 _LEVELS: tuple[Effort, ...] = ("low", "medium", "high")
 ESCALATE_AFTER = 2
 
@@ -31,7 +33,8 @@ def complexity(request: str | None, required_files: int) -> int:
     task = request or ""
     if len(task) >= 4000 or _COMPLEX.search(task):
         return 2
-    files = max(required_files, len(set(_FILE.findall(task))))
+    paths = {p for p in _FILE.findall(task) if p.casefold() not in {"e.g", "i.e"}}
+    files = max(required_files, len(paths))
     if files >= 3:
         return 2
     if files >= 2 or len(task) >= 1000 or _CHANGE.search(task):

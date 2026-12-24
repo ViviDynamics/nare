@@ -444,3 +444,18 @@ async def test_adaptive_vanik_uses_advertised_levels(
     )
     assert len(s.routing) == 1 and s.routing[0]["effort"] == sent
     assert t.effort is None
+
+
+@pytest.mark.parametrize(
+    ("task_text", "tier"),
+    [
+        ("Return the id in item.txt, e.g. name.", 0),
+        ("Read ./src/a.ts and /tmp/b.ts.", 1),
+        ("Can we safely process two messages in parallel?", 2),
+        ("Summarize tasks with unbounded parallelism.", 2),
+    ],
+)
+def test_local_file_counts_and_concurrency_terms(task_text: str, tier: int) -> None:
+    from nare.routing import complexity
+
+    assert complexity(task_text, 0) == tier
