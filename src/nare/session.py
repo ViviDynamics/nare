@@ -262,6 +262,10 @@ class Session:
     events: list[Event] = field(default_factory=list, compare=False)
     # Only new_session and reopen supply the instruction for this invocation.
     request: str | None = field(default=None, init=False, repr=False, compare=False)
+    # Selection is opt-in per invocation, never inherited on resume.
+    routing: list[dict[str, Any]] = field(
+        default_factory=list, init=False, compare=False
+    )
     # The current invocation's verdict never describes a reopened workspace.
     verification: dict[str, Any] = field(
         default_factory=dict, init=False, compare=False
@@ -535,6 +539,7 @@ def dumps(s: Session) -> str:
     raw.pop("events")
     raw.pop("request")
     raw.pop("verification")
+    raw.pop("routing")
     raw.pop("separate_corrections")
     if raw["test_changes"] is None:
         raw.pop("test_changes")
@@ -639,6 +644,7 @@ def loads(text: str) -> Session:
     raw.pop("request", None)
     # A raw dataclass snapshot may contain a verdict from another workspace.
     raw.pop("verification", None)
+    raw.pop("routing", None)
     # Popped like version: once loaded, a session holds only valid thinking.
     vetted = raw.pop("stale_thinking_dropped", False) is True
     try:
@@ -754,6 +760,7 @@ def reopen(s: Session, text: str | None = None) -> None:
     """
     s.request = text
     s.verification = {}
+    s.routing = []
     calls = unanswered(s.messages)
     if calls:
         # Whether the call ran is unknown: the model is told so, and checks.

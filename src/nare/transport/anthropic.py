@@ -6,9 +6,9 @@ import logging
 import os
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import asdict, replace
-from typing import Any, cast
+from typing import Any, Self, cast
 
 import httpx2
 from anthropic import (
@@ -482,6 +482,14 @@ class AnthropicTransport:
                 "no Anthropic API key: set ANTHROPIC_API_KEY in the environment "
                 "(there is no --api-key flag; argv is world-readable)"
             )
+
+    def with_effort(self, effort: Effort) -> Self:
+        # Keep the original request cap and SDK client (including Bedrock).
+        selected = copy(self)
+        selected.effort = effort
+        selected.output_config = {"effort": effort}
+        selected.thinking = {"type": "adaptive"}
+        return selected
 
     def _model_cap(self, model: str) -> int:
         """The model's own non-streaming output cap, before the global one."""

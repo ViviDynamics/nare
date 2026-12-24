@@ -145,6 +145,8 @@ changing what an existing flag does, as version 4 did for `--allowed-tools`
 | `--max-tool-calls` | yes | | Run at most this many tool calls in this invocation ([Budgets and partial results](#budgets-and-partial-results)) |
 | `--max-corrections` | yes | | Share this many corrections across answer, schema, read, command and work checks, default 1 ([Schema corrections](#schema-corrections)) |
 | `--separate-corrections` | no | | Give each correction kind its own allowance |
+| `--adaptive-effort` | no | | Choose reasoning effort locally and raise it after failed verification ([Reasoning effort](#reasoning-effort)) |
+| `--escalate-model` | yes | | Send the conversation to a second model on the same provider after two failed verifications. Requires at least two corrections |
 | `--max-tool-repeats` | yes | | Stop after N matching calls without progress, minimum 2 |
 | `--report-test-changes` | no | | Compare test files before and after the run |
 | `--test-pattern` | yes | | Also report root-relative paths matching this glob. Repeatable |

@@ -25,7 +25,7 @@ from __future__ import annotations
 import json
 import os
 from contextlib import aclosing
-from typing import Any
+from typing import Any, Self
 from urllib.parse import quote
 
 import httpx2
@@ -158,6 +158,11 @@ class VanikTransport(OpenAITransport):
         self._limits: dict[str, Any] | None = None
         if effort is not None:
             self.effort = EFFORTS.get(effort, effort)
+
+    def with_effort(self, effort: Effort) -> Self:
+        selected = super().with_effort(EFFORTS.get(effort, effort))
+        selected.requested_effort = effort
+        return selected
 
     async def _model_info(self) -> dict[str, Any]:
         # Keep discovery local to this client, including its deployment and key.
