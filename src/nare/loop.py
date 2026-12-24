@@ -230,6 +230,9 @@ class CapacityQueue:
     # holds this queue. None: no limit, only the queue. A refusal cuts it
     # whether or not the queue admits the refusal.
     limiter: RouteLimiter | None = None
+    # An escalation can have its own admission limit. Both routes consume
+    # the same per-run queue allowance.
+    escalation_limiter: RouteLimiter | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -2850,9 +2853,11 @@ async def _run(
     routing_enabled = adaptive_effort or escalation is not None
     first_correction = len(session.schema_correction_log)
     level = 0
+    requested_effort = None
     if adaptive_effort:
         level = routing.complexity(session.request, max(reads.count, len(reads.paths)))
-        transport = routing.select(transport, routing.effort_for(level, 0))
+        requested_effort = routing.effort_for(level, 0)
+        transport = routing.select(transport, requested_effort)
     settings = await _model_settings(session, transport, policy, context_window, prices)
     if settings is None:
         while session.events:
@@ -2968,15 +2973,22 @@ async def _run(
                 effort = (
                     routing.effort_for(level, failures) if adaptive_effort else None
                 )
-                if switch or (effort is not None and effort != session.effort):
+                if switch or (effort is not None and effort != requested_effort):
                     dropped = 0
                     if switch:
                         assert escalation is not None
                         transport = escalation
                         prices = escalation_prices
                         escalated = True
+                        if (
+                            capacity is not None
+                            and capacity.escalation_limiter is not None
+                        ):
+                            capacity.limiter = capacity.escalation_limiter
+                            session.capacity_limit = None
                         dropped = drop_signed_thinking(session)
                     if effort is not None:
+                        requested_effort = effort
                         transport = routing.select(transport, effort)
                     settings = await _model_settings(
                         session, transport, policy, context_window, prices
@@ -2986,6 +2998,8 @@ async def _run(
                             yield session.events.pop(0)
                         return
                     window, prices, policy, shared_window = settings
+                    if switch:
+                        session.policy = policy.recorded()
                     routing.record_route(
                         session, escalated=escalated, failures=failures, dropped=dropped
                     )
@@ -3374,3 +3388,8 @@ async def run(
         session.error = f"MCP connection failed: {exc}"
         session.failure = None
         yield Event("error", session.error)
+    finally:
+        # Escalation lasts one invocation. On resume the caller may be back
+        # on the primary, which cannot replay signatures from the other model.
+        if session.routing and session.routing[-1]["route"] == "escalated":
+            drop_signed_thinking(session)

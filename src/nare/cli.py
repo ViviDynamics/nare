@@ -1470,19 +1470,26 @@ def capacity_for_run(
     policy: Aimd | None = getattr(args, "capacity_policy", None)
     if queue is None or policy is None or transport is None:
         return queue
-    route = f"{args.provider}|{args.base_url or ''}|{args.model}"
-    store = (
-        SharedStore(route_dir(Path(args.capacity_shared_dir), route), policy.ceiling)
-        if args.capacity_shared_dir is not None
-        else LocalStore()
-    )
+
+    def limiter_for(model: str, target: Transport, aimd: Aimd) -> RouteLimiter:
+        route = f"{args.provider}|{args.base_url or ''}|{model}"
+        store = (
+            SharedStore(route_dir(Path(args.capacity_shared_dir), route), aimd.ceiling)
+            if args.capacity_shared_dir is not None
+            else LocalStore()
+        )
+        return RouteLimiter(
+            route, store=store, policy=aimd, declared=declared_concurrency(target)
+        )
+
+    other = getattr(args, "escalation_transport", None)
     return replace(
         queue,
-        limiter=RouteLimiter(
-            route,
-            store=store,
-            policy=policy,
-            declared=declared_concurrency(transport),
+        limiter=limiter_for(args.model, transport, policy),
+        escalation_limiter=(
+            limiter_for(args.escalate_model, other, policy)
+            if other is not None
+            else None
         ),
     )
 
@@ -2523,7 +2530,8 @@ def prepare_run(
             raise ValueError(
                 "--escalate-model requires --max-corrections of at least 2"
             )
-        if not args.escalate_model.strip() or args.escalate_model.strip() == args.model:
+        args.escalate_model = args.escalate_model.strip()
+        if not args.escalate_model or args.escalate_model == args.model:
             raise ValueError("--escalate-model must name a different model")
         if transport is not None or args.provider == "fake":
             raise ValueError("--escalate-model requires a configured model provider")

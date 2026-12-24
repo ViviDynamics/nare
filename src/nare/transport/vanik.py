@@ -154,6 +154,7 @@ class VanikTransport(OpenAITransport):
             request_timeout=request_timeout,
         )
         self.requested_effort = effort
+        self._adaptive_effort = False
         self.requested_max_tokens = max_tokens
         self._limits: dict[str, Any] | None = None
         if effort is not None:
@@ -162,6 +163,7 @@ class VanikTransport(OpenAITransport):
     def with_effort(self, effort: Effort) -> Self:
         selected = super().with_effort(EFFORTS.get(effort, effort))
         selected.requested_effort = effort
+        selected._adaptive_effort = True
         return selected
 
     async def _model_info(self) -> dict[str, Any]:
@@ -191,6 +193,18 @@ class VanikTransport(OpenAITransport):
         if limit and self.requested_max_tokens is not None:
             self.max_tokens = min(limit, self.requested_max_tokens)
         efforts = data.get("supported_reasoning_efforts")
+        if self._adaptive_effort and isinstance(efforts, list):
+            levels: tuple[Effort, ...] = ("low", "medium", "high")
+            # Do not send an unsupported setting. Prefer the closest cheaper
+            # tier, or the smallest on offer. Never opt in to xhigh or max.
+            assert self.requested_effort is not None
+            allowed = [v for v in levels if v in efforts]
+            target = levels.index(self.requested_effort)
+            self.effort = min(
+                allowed,
+                key=lambda v: (levels.index(v) > target, abs(levels.index(v) - target)),
+                default=None,
+            )
         if (
             self.requested_effort == "max"
             and isinstance(efforts, list)

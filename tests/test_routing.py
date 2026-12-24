@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import httpx2
@@ -263,11 +264,21 @@ def test_invalid_routes_are_refused_before_provider_setup(
 
 
 def test_cli_escalation_rechecks_work_on_the_same_endpoint(
-    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     import sys
 
     seen: list[dict[str, Any]] = []
+    from nare.capacity import Grant, RouteLimiter
+
+    routes = []
+    acquire = RouteLimiter.acquire
+
+    async def track(limiter: RouteLimiter) -> Grant:
+        routes.append(limiter.route.split("|")[-1])
+        return await acquire(limiter)
+
+    monkeypatch.setattr(RouteLimiter, "acquire", track)
     original = httpx2.AsyncClient
     stream = responder(seen, "bad", "bad", "correct")
 
@@ -296,6 +307,8 @@ def test_cli_escalation_rechecks_work_on_the_same_endpoint(
             "openai",
             "--model",
             "small",
+            "--capacity-queue",
+            "--capacity-adaptive",
             "--escalate-model",
             "large",
             "--adaptive-effort",
@@ -311,6 +324,7 @@ def test_cli_escalation_rechecks_work_on_the_same_endpoint(
     assert rc == 0
     last = json.loads(capsys.readouterr().out.splitlines()[-1])
     assert [p["model"] for p in seen] == ["small", "small", "large"]
+    assert routes == ["small", "small", "large"]
     assert last["verification"]["status"] == "passed" and last["turns"] == 3
     assert last["routing"][-1]["verification_failures"] == 2
 
@@ -379,3 +393,54 @@ async def test_summaries_do_not_dispatch_an_escalation() -> None:
         )
     ]
     assert s.stop_reason == "max_turns" and not fb.calls and len(first.calls) == 3
+
+
+async def test_signed_reply_from_escalation_is_safe_to_resume_on_primary() -> None:
+    reply = text_reply("correct")
+    signed = replace(
+        reply,
+        content=[
+            {"type": "thinking", "thinking": "secondary-only", "signature": "b"},
+            *reply.content,
+        ],
+    )
+    first = FakeProvider([text_reply("bad"), text_reply("bad"), text_reply("ok")])
+    s = new_session("go")
+    _ = [
+        e
+        async for e in run(
+            s,
+            transport=first,
+            escalation=FakeProvider([signed]),
+            verify=reject,
+            max_corrections=2,
+        )
+    ]
+    assert s.status == "done"
+    s = loads(dumps(s))
+    reopen(s, "continue")
+    _ = [e async for e in run(s, transport=first)]
+    assert "correct" in str(first.calls[-1])
+    assert "secondary-only" not in str(first.calls[-1])
+
+
+@pytest.mark.parametrize(("supported", "sent"), [(["low", "high"], "low"), ([], None)])
+async def test_adaptive_vanik_uses_advertised_levels(
+    supported: list[str], sent: str | None
+) -> None:
+    from test_vanik_transport import Server, answer_stream, vanik
+
+    server = Server(
+        httpx2.Response(200, json={"supported_reasoning_efforts": supported}),
+        answer_stream(),
+    )
+    t = vanik(server)
+    s = new_session("Edit one file")
+    _ = [e async for e in run(s, transport=t, adaptive_effort=True)]
+    assert s.status == "done"
+    get, post = server.seen
+    assert (
+        get.method == "GET" and json.loads(post.content).get("reasoning_effort") == sent
+    )
+    assert len(s.routing) == 1 and s.routing[0]["effort"] == sent
+    assert t.effort is None
