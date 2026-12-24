@@ -162,10 +162,10 @@ def verified_cost(records: Sequence[RepRecord]) -> VerifiedCost:
     incomplete = 0
     for r in records:
         # Older result files did not record retries or the judge's costs.
-        missing = r.retries != 0 or r.error_cause in (
-            "agent_http_error",
-            "timeout",
-            "no_result_line",
+        missing = (
+            r.retries != 0
+            or r.error_cause in ("agent_http_error", "timeout", "no_result_line")
+            or (r.status == "error" and r.stop_reason is None)
         )
         if r.judge_attempt_costs is None and (
             r.judge_met is not None or r.judge_max_tokens is not None or r.judge_failed
@@ -673,6 +673,14 @@ def _tokens(summary: CaseSummary | None, delta: CaseDelta) -> str:
     return text
 
 
+def _verified_total(comparison: Comparison) -> VerifiedCost | None:
+    current = [d.summary for d in comparison.deltas if d.summary is not None]
+    totals = [s.economics for s in current if s.economics is not None]
+    if totals and len(totals) == len(current):
+        return pooled_cost(totals)
+    return None
+
+
 def render(comparison: Comparison) -> str:
     """One row per case: pass count and interval, tokens, dollars per rep and
     per solved task, judge, and the verdict."""
@@ -710,10 +718,8 @@ def render(comparison: Comparison) -> str:
         for note in delta.notes:
             lines.append(f"{'':<24} {note}")
     lines.append("-" * len(header))
-    current = [d.summary for d in comparison.deltas if d.summary is not None]
-    totals = [s.economics for s in current if s.economics is not None]
-    if totals and len(totals) == len(current):
-        lines.append(pooled_cost(totals).render())
+    if total := _verified_total(comparison):
+        lines.append(total.render())
     if any_unknown:
         lines.append("* some reps reported no cost, so their dollars are not counted")
     if any(s.cost_estimated for d in comparison.deltas if (s := d.summary) is not None):
@@ -791,4 +797,11 @@ def render_matrix(
     if variants and any(text != "none" for text in variants.values()):
         named = "; ".join(f"{m}: {variants.get(m, 'none')}" for m in models)
         note += f" Run arguments: {named}."
+    totals = [
+        f"| {model} | {total.render()} |"
+        for model, comparison in columns
+        if (total := _verified_total(comparison)) is not None
+    ]
+    if totals:
+        lines.extend(["", "| Model | Verified cost |", "| --- | --- |", *totals])
     return "\n".join([*lines, "", note])

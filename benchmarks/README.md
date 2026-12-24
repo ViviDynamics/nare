@@ -109,8 +109,8 @@ a significant rise. Re-bless to record spreads on an old baseline.
 
 ## Cost per verified task
 
-The report footer pools known agent and judge costs from every repetition,
-including failed tasks and errors, and divides by the number of graded
+The report footer and model matrix pool agent and judge costs per model,
+including failed tasks and errors, and divide by the number of graded
 passes. Paid correction turns are already part of agent usage. Every judge
 reply counts, even a rejected first attempt. No passes, a missing price,
 a transport retry with no separate receipt or an older record without a

@@ -117,3 +117,31 @@ async def test_runner_keeps_routing_and_counts_repairs_on_all_outcomes(
     rep = await run_rep(sandboxed(tmp_path), CONFIG, None, 0, tmp_path / "r" / "s")
     assert rep.routing == [route] and rep.corrections == 1
     assert rep.cost == 0.01 and rep.retries == 0
+
+
+def test_matrix_keeps_verified_spend_separate_for_each_model() -> None:
+    def column(rows: list[RepRecord]) -> Comparison:
+        return Comparison(
+            tuple(
+                CaseDelta(s.case, "ok", s, None, None, ())
+                for s in report.summarize(rows)
+            ),
+            0,
+        )
+
+    matrix = report.render_matrix(
+        [
+            ("small", column([task(), task(case="hard", cost=0.35, outcome="fail")])),
+            ("large", column([task(cost=0.4), task(case="hard", cost=0.8)])),
+        ],
+        "judge",
+    )
+    assert "small | 1/2 verified, $0.450000 per verified task" in matrix
+    assert "large | 2/2 verified, $0.600000 per verified task" in matrix
+
+
+def test_unclassified_provider_error_has_an_incomplete_receipt() -> None:
+    failed = task(outcome="error", status="error", stop_reason=None, cost=0.0)
+    total = report.verified_cost([task(), failed])
+    assert total.incomplete == 1
+    assert total.known_usd == 0.1 and total.usd_per_verified is None
