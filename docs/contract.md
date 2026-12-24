@@ -144,6 +144,12 @@ changing what an existing flag does, as version 4 did for `--allowed-tools`
 | `--structured-output` | yes | `json_schema`, `json_object`, `tool_call` | Select supported answer encoding, on the anthropic, bedrock and openai rails ([Schema-constrained answers](#schema-constrained-answers)) |
 | `--max-tool-calls` | yes | | Run at most this many tool calls in this invocation ([Budgets and partial results](#budgets-and-partial-results)) |
 | `--max-corrections` | yes | | Share this many corrections across answer, schema, read, command and work checks, default 1 ([Schema corrections](#schema-corrections)) |
+| `--separate-corrections` | no | | Give each correction kind its own allowance |
+| `--max-tool-repeats` | yes | | Stop after N matching calls without progress, minimum 2 |
+| `--report-test-changes` | no | | Compare test files before and after the run |
+| `--test-pattern` | yes | | Also report root-relative paths matching this glob. Repeatable |
+| `--protect-tests` | no | | Refuse direct test edits and fail on detected changes |
+| `--save-tool-output` | no | | Keep large redacted results for read and search |
 | `--require-unchanged` | yes | | Check the contents and permissions of a file under the root, repeatable ([Work verification](#work-verification)) |
 | `--verify-command` | yes | | Check the final workspace with a trusted JSON argv ([Work verification](#work-verification)) |
 | `--verify-timeout` | yes | | Seconds per verifier attempt, default 30 ([Work verification](#work-verification)) |
@@ -176,7 +182,7 @@ changing what an existing flag does, as version 4 did for `--allowed-tools`
 | `--capacity-shared-dir` | yes | | A local directory where nare processes that name it share one limit per route. Needs `--capacity-adaptive` |
 | `--proxy-num-retries` | yes | | Send `num_retries` to an OpenAI-compatible proxy |
 | `--cache-breakpoints` | no | | Mark prompt-cache breakpoints on the openai rail ([Prompt-cache breakpoints](#prompt-cache-breakpoints)) |
-| `--provider` | yes | `anthropic`, `bedrock`, `openai`, `fake` | Model provider (`bedrock` is Claude on Amazon Bedrock, signed with AWS credentials) |
+| `--provider` | yes | `anthropic`, `bedrock`, `openai`, `vanik`, `vanik-staging`, `fake` | Model provider (`bedrock` is Claude on Amazon Bedrock, signed with AWS credentials. `vanik` is the Vanik AI API and `vanik-staging` its staging deployment) |
 | `--replay` | yes | | JSON script of replies `--provider fake` replays ([Scripted runs](#scripted-runs)) |
 | `--model` | yes | | Model name, also `-m`. `provider/model` picks the provider too when neither `--provider`, `NARE_PROVIDER` nor `--base-url` names one ([Other tools' spellings](#other-tools-spellings)) |
 | `--base-url` | yes | | Override the provider endpoint (on `bedrock`, the Bedrock runtime endpoint) |
@@ -657,6 +663,8 @@ has a kind, which says what a caller can do about it:
 | `budget` | `limit` | `error` | Session token/USD ceiling reached, or USD accounting is unknown, or the final answer turn before the ceiling (`--budget-wrapup`) did not end with an accepted answer, which can happen below the ceiling ([Final answer turn before the budget](#final-answer-turn-before-the-budget)) |
 | `timeout` | `limit` | `error` | Invocation's wall clock limit reached (`--timeout`; see Run deadline and stop signals) |
 | `tool_calls` | `limit` | `error` | Invocation's tool call cap reached (`--max-tool-calls`), and the model called a tool again after being told to answer |
+| `tool_repetition` | `limit` | `error` | Repeated calls reached the configured threshold without progress |
+| `test_changes` | `answer` | `error` | Protected tests changed or their integrity could not be verified |
 | `refusal` | `answer` | `error` | Provider refused to continue |
 | `schema_violation` | `answer` | `error` | A structured answer failed after the correction budget was spent (`--max-corrections`, default one correction), or the provider failed schema enforcement without an answer schema to correct |
 | `decision_required` | `answer` | `error` | A choice is still unresolved after the correction budget is spent |
@@ -1836,6 +1844,12 @@ asyncio.run(main())
 | --- | --- | --- | --- |
 | `max_turns` | 50 | 50 (`--max-turns`) | Turns in this invocation |
 | `max_corrections` | 1 | 1 (`--max-corrections`) | Corrections for answer, schema, read, command and work requirements, per run. A free correction does not count |
+| `separate_corrections` | `False` | off (`--separate-corrections`) | Apply the limit per kind |
+| `max_tool_repeats` | `None` | off (`--max-tool-repeats`) | Matching calls without progress |
+| `report_test_changes` | `False` | off (`--report-test-changes`) | Report test changes |
+| `test_patterns` | `()` | none (`--test-pattern`) | Additional test file globs |
+| `protect_tests` | `False` | off (`--protect-tests`) | Protect tests and report changes |
+| `save_tool_output` | `False` | off (`--save-tool-output`) | Retain large tool results in this session |
 | `max_cutoffs` | `None`: no correction, the run ends at the first cut-off reply | 2 (`--max-cutoffs`) | Corrections of replies cut off at the output cap or by repetition, per invocation |
 | `budget_wrapup` | `None`: no final answer turn, the run stops at its budget | `0.85` (`--budget-wrapup`, `NARE_BUDGET_WRAPUP`) | The share of a token or USD budget at which the next turn is the final answer turn ([Final answer turn before the budget](#final-answer-turn-before-the-budget)) |
 | `cache_read_weight` | `None`: a cache read counts in full | 1 (`--budget-cache-read-weight`, `NARE_BUDGET_CACHE_READ_WEIGHT`) | The weight a cache read token counts at against `budget_tokens` ([Cache reads at a weight](#cache-reads-at-a-weight)) |
@@ -2115,7 +2129,8 @@ at decode time on the anthropic rail.
 
 `bash` runs with nare's environment minus the provider credentials nare reads
 for its own requests: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
-`OPENAI_API_KEY`, and on the bedrock rail the AWS credential variables:
+`OPENAI_API_KEY`, `VANIK_API_KEY`, `VANIK_STAGING_API_KEY`, and on the
+bedrock rail the AWS credential variables:
 `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`,
 `AWS_SECURITY_TOKEN`, `AWS_BEARER_TOKEN_BEDROCK`, `AWS_WEB_IDENTITY_TOKEN_FILE`,
 `AWS_CONTAINER_AUTHORIZATION_TOKEN` and `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`.
@@ -2445,7 +2460,7 @@ Refusals, cutoffs and provider schema failures keep their own handling.
 Each rejected turn counts toward usage and turn limits. Nare keeps it out
 of the saved conversation, output and caller checks. Streamed progress
 may already have appeared. The next turn retains completed tool results.
-Each replacement spends one shared `--max-corrections` allowance (default 1)
+Each replacement spends one `--max-corrections` allowance (shared by default)
 and records kind `answer` with an `answer_correction` progress detail.
 Exhaustion ends the run with `error` and `no_answer`. A turn-limit summary
 or budget wrap-up cannot start another correction.
@@ -2454,6 +2469,76 @@ The option is off by default. Without it, a run can accept blank text,
 and reasoning alone still ends with `no_answer`. The option checks for
 the presence of text. Use a schema or verifier to check its contents.
 `nare contract` describes this option under `answer_requirement`.
+
+## Run controls
+
+These options apply to the current invocation and are off by default.
+
+* `--separate-corrections` applies `--max-corrections` separately to
+  `answer`, `schema`, `domain`, `decision`, `reads`, `commands` and
+  `verification`. The result's `budget.corrections_by_kind` counts charged
+  corrections. `used_schema_corrections` remains their total and can exceed
+  the per-kind limit. The rule for free schema corrections is unchanged.
+  Turn, cost, token and cutoff limits still apply across the whole run.
+* `--max-tool-repeats N` stops at the Nth matching unsuccessful call,
+  nonzero shell exit, unchanged file write or edit, or read with identical
+  path, range and output. N must be at least two. Assistant prose and call
+  IDs do not count. Alternating calls can reach the threshold. A successful
+  command, external tool or content-changing edit clears the counts. Later
+  calls in the same turn get error results without running. The run ends
+  with `tool_repetition`. Leave this off for deliberate polling.
+* `--report-test-changes` compares file contents, permissions and link
+  targets across the root and added roots. It covers conventional test and
+  spec filenames, `.feature` files, and files under `tests`, `test`, `spec`,
+  `specs` and `__tests__`. It skips version control directories, virtual
+  environments, `node_modules` and common Python caches. It never follows
+  symlinks. `--test-pattern GLOB` adds a case-sensitive pattern matched
+  against the entire root-relative path with Python `fnmatchcase`. A star
+  can cross directories. Repeat it to add more patterns.
+* `--protect-tests` refuses built-in edits and writes to matching paths,
+  including new files. A detected indirect change or a failed comparison
+  stops the run with `test_changes`. This check does not sandbox or roll
+  back shell or external tools. It cannot see a temporary change restored
+  within a single call. Use a separate workspace for untrusted operations.
+
+Both test protection and extra patterns imply reporting. With reporting
+enabled, the result and session include `test_changes`, an empty list when
+nothing changed. Each record contains `path`, `change` (`created`,
+`modified` or `deleted`) and `tool_use_ids`. Added roots use a
+`root[1]/` prefix starting at one. The IDs mark calls after which Nare
+observed a change. A concurrent writer can affect the comparison. A
+`progress` event also carries nonempty changes. No model follow-up is needed.
+
+### Saved output
+
+`--save-tool-output` saves redacted text when a shell or external tool
+result exceeds the normal 30,000-character preview. The session's
+`tool_outputs` dictionary holds up to 4,000,000 characters in total and
+deduplicates identical output. The preview indicates when storage is full.
+Nare stores stdout followed by stderr. Retrieval uses the handle in the
+preview as the exact `path` of a `read` or `search` call. Both operations
+still require the corresponding permission and approval. Neither produces
+workspace read evidence. `read` takes a zero-based `offset` and a `limit`
+in rows. Rows wrap after 2,000 characters so a long line remains accessible.
+`search` takes a regular expression in `pattern` and can return a cursor.
+The handle is local to the session and never resolves to a filesystem path.
+Enable the option again on resume to retrieve saved output. The session
+file contains the saved text. Redaction cannot recognize every secret.
+
+### Model discovery
+
+`nare doctor --json` returns `models` in argument order. Each entry has a
+provider, model, `ok` and either an initialization error class or checks
+for `streaming`, `structured`, `tools` and `continuation`. A failed tool
+probe skips continuation. The report includes available limits without
+printing raw provider errors or credentials. Exit 1 means at least one
+model failed. Bad arguments exit 2.
+
+The Vanik providers look up the encoded model ID under `/models/` once
+per client. The `capabilities` progress detail records advertised limits,
+requested settings and sent settings. Missing model metadata leaves
+caller limits in effect. A discovered combined context window reserves
+the requested output allowance after clamping it to the published limit.
 
 ## Decision checks
 
@@ -2693,6 +2778,7 @@ A time a rail or mode cannot measure is null:
 | --- | --- | --- | --- | --- |
 | openai, anthropic, bedrock | yes | measured | measured | measured |
 | openai, anthropic, bedrock | no | measured | null: the body is one response, with no first token apart from the rest | measured |
+| vanik, vanik-staging | either | measured | measured: every request is streamed on the wire | measured |
 | fake (`--replay`) | either | the reply's `timing`, else 0 | the reply's `timing`, else 0 with `--stream` and null without | the reply's `timing`, else 0 |
 
 `generation_seconds` follows from the other two on every rail. A summary
@@ -2807,6 +2893,7 @@ constrained. Transient means:
 | HTTP 429, 502, 503, 504, 524, 529 | `status` |
 | anthropic and bedrock rails: HTTP 500, which is Anthropic's `api_error` | `status` |
 | anthropic and bedrock rails: an `overloaded_error` sent mid-stream | `overloaded` |
+| vanik rails: an `event: error` frame mid-stream whose envelope says `retriable: true` | `stream` |
 
 An explicit prompt length refusal can trigger
 [context recovery](#context-recovery) with a smaller input.
@@ -2815,6 +2902,12 @@ Other failures are permanent and end the run on the first attempt, including a 4
 usage or stop reason, and an error frame inside an openai-rail stream, whose
 meaning nare cannot tell. On the openai rail a 500 is permanent, because
 behind a proxy it is as often a translation failure that resending repeats.
+
+On the vanik rails Vanik's error envelope, `{"code", "message", "retriable",
+"details"}`, has the last word: a response or stream error frame that says
+`retriable: false` is permanent whatever its status, so a `503` that Vanik
+calls final is not resent. An answer that is not an envelope, such as an edge
+error page, follows the table.
 
 The budget is per model request, not per run, so a long run that meets a
 failure every few turns does not run out early.
@@ -2928,7 +3021,9 @@ nare run --yes --jsonl --provider openai --capacity-queue \
 
 A provider or proxy can refuse a request for capacity before it dispatches
 anything: HTTP 429 with a capacity marker, such as LiteLLM's
-`max_parallel_requests` once its deployment is full. The model produced
+`max_parallel_requests` once its deployment is full, or Vanik's `429
+parallel_limit_exceeded` (the key's concurrency limit) and `503
+no_eligible_offer` (no host can serve the model now). The model produced
 nothing and nothing was charged, so waiting and sending the same request again
 is not a second attempt at the answer. `--capacity-queue` does exactly that.
 It is off by default, and it is not a retry: it has its own budget, `--request-retries 0`
@@ -2937,9 +3032,12 @@ keeps its meaning, and a refused request spends none of the retry budget.
 A refusal qualifies only when all of these hold:
 
 - the transport declares the marker. The openai rail declares
-  `max_parallel_requests`; the anthropic and bedrock rails declare none, so
+  `max_parallel_requests`; the vanik rails declare `parallel_limit_exceeded`
+  and `no_eligible_offer`; the anthropic and bedrock rails declare none, so
   they never queue;
-- it is HTTP 429 and its error text carries that marker;
+- it has a status the transport refuses for capacity with (429 on the openai
+  rail, 429 or 503 on the vanik rails) and its error text carries that marker.
+  The contract's `capacity_queue.refusals` lists each pair;
 - no response has started. On a streamed turn, nothing has reached the caller
   yet, so a refusal after the first stream item is never queued.
 
@@ -2968,6 +3066,8 @@ its own timestamp:
                          "refusals_limit": 50, "status": 429,
                          "reason": "max_parallel_requests"}}}
 ```
+
+`status` is the refusal's own: 503 for Vanik's `no_eligible_offer`.
 
 The `result` line and the session file carry `capacity_refusals` (the count over
 the session's life) and `capacity_wait_seconds`. Neither is part of `turns`,
@@ -3072,6 +3172,7 @@ refusal does (`status=error`, `stop_reason` null, not retried).
 | anthropic | `output_config: {"effort": LEVEL}` and `thinking: {"type": "adaptive"}` | No `budget_tokens`. Adaptive thinking is sent because Opus 4.7 and 4.8 do not think without it; where thinking is always on it is the same as omitting it |
 | bedrock | `output_config: {"effort": LEVEL}` and `thinking: {"type": "adaptive"}` | The same request as the anthropic rail, sent to Bedrock. Accepted by a self-hosted Bedrock-compatible endpoint; not yet confirmed against AWS Bedrock ([#301](https://github.com/ViviDynamics/nare/issues/301)) |
 | openai | `reasoning_effort: LEVEL` | Passed through. What a level means belongs to the server behind `--base-url`: one server may map an unknown level to its most expensive setting |
+| vanik, vanik-staging | `reasoning_effort: LEVEL` | `max` maps to `xhigh` unless the model advertises `max` |
 
 Current Claude models refuse a fixed thinking budget with a 400. The older
 models that still need one (for example Haiku 4.5) are reached with

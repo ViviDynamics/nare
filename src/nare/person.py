@@ -45,7 +45,7 @@ from nare.session import (
 from nare.transport import Transport
 
 # The first word that keeps meaning a subcommand. Anything else is a task.
-SUBCOMMANDS = ("run", "tui", "contract", "redact", "mcp")
+SUBCOMMANDS = ("doctor", "run", "tui", "contract", "redact", "mcp")
 # The person-facing commands this module answers, in Codex's spelling.
 SESSION_COMMANDS = ("sessions", "resume", "fork")
 AUTH_COMMANDS = ("auth", "login", "logout")
@@ -101,6 +101,7 @@ Start here:
   -c, -r <id>         continue the newest session here, or the one named;
                       --fork-session writes the continuation as a new one
   sessions            nare sessions: this directory's saved sessions
+  doctor              probe a model with small live requests
   auth                nare auth login|status|logout: store a key once
                       (also nare login, nare logout)
   resume, fork        nare resume [--last|<id>], nare fork [--last|<id>]:
@@ -385,7 +386,7 @@ def auth_main(argv: list[str]) -> int:
             has, where = credentials.source(provider)
             found = found or (has and provider == chosen)
             marker = "*" if provider == chosen else " "
-            print(f"{marker} {provider:9} {where}")
+            print(f"{marker} {provider:13} {where}")
         return 0 if found else 1
     except ValueError as exc:
         print(f"nare: {exc}", file=sys.stderr)

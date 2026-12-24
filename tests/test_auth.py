@@ -19,6 +19,7 @@ from nare import credentials, person
 from nare.cli import main, parse_args, transport_from_args
 from nare.transport.anthropic import AnthropicTransport
 from nare.transport.openai import OpenAITransport
+from nare.transport.vanik import STAGING_BASE_URL, VanikTransport
 
 KEY = "sk-ant-api03-" + "K" * 40
 OPENAI_KEY = "sk-proj-" + "Q" * 40
@@ -26,7 +27,13 @@ OPENAI_KEY = "sk-proj-" + "Q" * 40
 
 @pytest.fixture(autouse=True)
 def _no_keys(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "NARE_PROVIDER"):
+    for name in (
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "VANIK_API_KEY",
+        "VANIK_STAGING_API_KEY",
+        "NARE_PROVIDER",
+    ):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -291,6 +298,70 @@ def test_a_stored_openai_key_reaches_the_transport() -> None:
     transport = transport_from_args(args)
     assert isinstance(transport, OpenAITransport)
     assert transport._key == OPENAI_KEY
+
+
+VANIK_KEY = "vanik-test-" + "V" * 32
+VANIK_STAGING_KEY = "vanik-staging-test-" + "S" * 32
+
+
+def test_vanik_and_vanik_staging_keep_separate_keys(
+    home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    piped(monkeypatch, VANIK_KEY)
+    assert main(["auth", "login", "--provider", "vanik", "--with-api-key"]) == 0
+    piped(monkeypatch, VANIK_STAGING_KEY)
+    assert main(["auth", "login", "--provider", "vanik-staging", "--with-api-key"]) == 0
+    assert stored(home) == {
+        "vanik": {"api_key": VANIK_KEY},
+        "vanik-staging": {"api_key": VANIK_STAGING_KEY},
+    }
+    capsys.readouterr()
+    assert main(["auth", "status", "--provider", "vanik-staging"]) == 0
+    [line] = capsys.readouterr().out.splitlines()
+    assert line.startswith("* vanik-staging ") and str(home) in line
+    assert VANIK_STAGING_KEY not in line
+
+
+def test_status_lists_the_vanik_keys(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["auth", "status"]) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert any(
+        line.startswith("  vanik         not set: set VANIK_API_KEY") for line in lines
+    )
+    assert any(
+        line.startswith("  vanik-staging not set: set VANIK_STAGING_API_KEY")
+        for line in lines
+    )
+
+
+def test_a_stored_vanik_staging_key_reaches_the_transport() -> None:
+    credentials.store_key("vanik-staging", VANIK_STAGING_KEY)
+    args = parse_args(["run", "--yes", "--model", "vanik-staging/glm-5.3-flash", "x"])
+    transport = transport_from_args(args)
+    assert isinstance(transport, VanikTransport)
+    assert (transport.provider, transport.model) == ("vanik-staging", "glm-5.3-flash")
+    assert transport._key == VANIK_STAGING_KEY
+    assert transport._base_url == STAGING_BASE_URL
+
+
+def test_run_without_a_vanik_key_names_it(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["run", "--yes", "--provider", "vanik-staging", "-m", "m", "x"]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("nare: no API key: set VANIK_STAGING_API_KEY")
+
+
+def test_a_person_without_a_vanik_key_is_offered_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert main(["-p", "--provider", "vanik", "-m", "m", "x"]) == 2
+    [line] = capsys.readouterr().err.splitlines()
+    assert line == (
+        "nare: no Vanik API key: run nare auth login --provider vanik to store "
+        "one, or set VANIK_API_KEY"
+    )
 
 
 def test_run_without_a_key_says_what_it_always_said(

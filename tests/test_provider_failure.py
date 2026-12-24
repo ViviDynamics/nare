@@ -475,7 +475,7 @@ def test_the_contract_advertises_the_failure_record() -> None:
     assert describe()["provider_failure"] == {
         "reasons": ["timeout", "connection", "stream", "status", "overloaded", None],
         "fields": ["reason", "status", "transient", "constrained", "attempts"],
-        "providers": ["anthropic", "bedrock", "openai"],
+        "providers": ["anthropic", "bedrock", "openai", "vanik", "vanik-staging"],
         "event": "error",
         "event_detail": "failure",
         "result_field": "failure",

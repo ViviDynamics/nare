@@ -173,7 +173,7 @@ FORK_HELP = (
 )
 
 
-PROVIDERS = ("anthropic", "bedrock", "openai", "fake")
+PROVIDERS = ("anthropic", "bedrock", "openai", "vanik", "vanik-staging", "fake")
 PERMISSION_MODES = ("default", "acceptEdits", "plan", "bypassPermissions")
 ASK_FOR_APPROVAL = ("never", "on-request")
 SANDBOX_MODES = ("read-only", "workspace-write", "danger-full-access")
@@ -262,6 +262,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="print the installed nare version and exit",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    from nare import doctor
+
+    doctor.add_flags(
+        sub.add_parser("doctor", help="test configured models with live requests"),
+        PROVIDERS,
+    )
     sub.add_parser(
         "contract",
         help="print the machine contract this nare speaks, as JSON, and exit",
@@ -476,6 +482,39 @@ def add_run_command_flags(run_parser: argparse.ArgumentParser) -> None:
             "checks (default 1). With N above 1 a schema correction is free "
             "when the answer has fewer distinct errors than any earlier one"
         ),
+    )
+    run_parser.add_argument(
+        "--separate-corrections",
+        action="store_true",
+        help="apply --max-corrections independently to each kind of correction",
+    )
+    run_parser.add_argument(
+        "--max-tool-repeats",
+        type=int,
+        metavar="N",
+        help="stop at N repeated tool calls without progress (N >= 2)",
+    )
+    run_parser.add_argument(
+        "--report-test-changes",
+        action="store_true",
+        help="include added, modified and deleted tests and specs in the result",
+    )
+    run_parser.add_argument(
+        "--test-pattern",
+        action="append",
+        default=[],
+        metavar="GLOB",
+        help="also treat root-relative paths matching GLOB as tests and report changes",
+    )
+    run_parser.add_argument(
+        "--protect-tests",
+        action="store_true",
+        help="block test edits and report any indirect changes as errors",
+    )
+    run_parser.add_argument(
+        "--save-tool-output",
+        action="store_true",
+        help="save large redacted tool results for read and search",
     )
     run_parser.add_argument(
         "--require-unchanged",
@@ -1038,8 +1077,9 @@ def add_run_flags(parser: argparse.ArgumentParser) -> None:
         default=os.environ.get("NARE_PROVIDER", "anthropic"),
         help="model provider: anthropic, bedrock for Claude on Amazon Bedrock "
         "(AWS credentials, --region), or openai for anything speaking Chat "
-        "Completions, including a proxy or a local server via --base-url, or "
-        "fake to replay a --replay script with no key or network "
+        "Completions, including a proxy or a local server via --base-url, "
+        "vanik for the Vanik AI API (vanik-staging for its staging deployment), "
+        "or fake to replay a --replay script with no key or network "
         "(env: NARE_PROVIDER)",
     )
     parser.add_argument(
@@ -1837,6 +1877,11 @@ def result_record(
     return {
         "type": "result",
         **(
+            {"test_changes": redact_value(session.test_changes)}
+            if session.test_changes is not None
+            else {}
+        ),
+        **(
             {"verification": redact_value(session.verification)}
             if session.verification
             else {}
@@ -2059,6 +2104,12 @@ async def _execute(
                 require_reads=args.require_reads or 0,
                 require_commands=args.require_commands,
                 require_decision=args.require_decision,
+                separate_corrections=args.separate_corrections,
+                max_tool_repeats=args.max_tool_repeats,
+                report_test_changes=args.report_test_changes,
+                test_patterns=args.test_pattern,
+                protect_tests=args.protect_tests,
+                save_tool_output=args.save_tool_output,
                 require_answer=args.require_answer,
                 verify=args.verifier,
                 require_unchanged=args.require_unchanged,
@@ -2282,6 +2333,10 @@ def main(argv: list[str] | None = None, *, transport: Transport | None = None) -
         print(f"nare: {exc}", file=sys.stderr)
         return NEVER_STARTED
 
+    if args.command == "doctor":
+        from nare import doctor
+
+        return asyncio.run(doctor.diagnose(args, transport))
     if args.command == "contract":
         print(json.dumps(describe()), flush=True)
         return 0
@@ -2430,6 +2485,10 @@ def prepare_run(
         finite_number(args.timeout, "--timeout")
     if args.max_tool_calls is not None and args.max_tool_calls <= 0:
         raise ValueError("--max-tool-calls must be a positive integer")
+    if any(not pattern for pattern in args.test_pattern):
+        raise ValueError("--test-pattern requires a nonempty glob")
+    if args.max_tool_repeats is not None and args.max_tool_repeats < 2:
+        raise ValueError("--max-tool-repeats must be at least 2")
     if args.max_corrections is not None and args.max_corrections <= 0:
         raise ValueError("--max-corrections must be a positive integer")
     if args.max_cutoffs < 0:

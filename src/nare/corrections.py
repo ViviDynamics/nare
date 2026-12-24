@@ -42,6 +42,19 @@ def check_max_corrections(value: object) -> None:
         raise ValueError("max_corrections must be a positive integer")
 
 
+def charged_by_kind(s: Session) -> dict[str, int]:
+    """A legacy session may predate the correction log."""
+    counts: dict[str, int] = {}
+    for entry in s.schema_correction_log:
+        if entry.get("charged", True):
+            kind = entry.get("kind", "schema")
+            counts[kind] = counts.get(kind, 0) + 1
+    missing = s.schema_corrections - sum(counts.values())
+    if missing > 0:
+        counts["schema"] = counts.get("schema", 0) + missing
+    return counts
+
+
 def used(s: Session) -> int:
     """The charged corrections this run has spent."""
     return s.schema_corrections
@@ -101,7 +114,8 @@ def charge(
     codes = list(dict.fromkeys(code_of(error) for error in errors))
     fewest = s.schema_fewest_errors
     free = comparable and limit > 1 and fewest is not None and len(codes) < fewest
-    if not free and used(s) >= limit:
+    spent = charged_by_kind(s).get(kind, 0) if s.separate_corrections else used(s)
+    if not free and spent >= limit:
         return None
     earlier: list[str] = []
     if comparable:

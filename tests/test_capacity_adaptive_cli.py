@@ -194,7 +194,7 @@ def test_the_contract_advertises_adaptive_capacity() -> None:
     }
     assert entry["default"]["enable"] is False
     assert entry["default"]["shared_dir"] is None
-    assert entry["providers"] == ["openai"]
+    assert entry["providers"] == ["openai", "vanik", "vanik-staging"]
     assert entry["event_detail"] == "capacity_limit"
     flags = describe()["flags"]
     assert flags["--capacity-adaptive"] == {"takes_value": False, "choices": None}
