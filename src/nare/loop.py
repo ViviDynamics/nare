@@ -57,7 +57,7 @@ from nare.corrections import (
 )
 from nare.events import Event, LiveText, redact, redact_value
 from nare.mcp import Server, connect
-from nare.reads import NO_READS, ReadRequirement, cited_unmet, read_record, unmet
+from nare.reads import NO_READS, ReadRequirement, read_record, unmet
 from nare.reads import build as build_reads
 from nare.schema import DuplicateKeyError, SchemaError, extract_json, validate
 from nare.session import (
@@ -1459,7 +1459,7 @@ async def _hold_for_work(
     return True
 
 
-def _hold_for_reads(
+async def _hold_for_reads(
     s: Session, reads: ReadRequirement, max_corrections: int, answer: Any = None
 ) -> bool:
     """Hold a final answer the run has not read enough to rest on.
@@ -1471,11 +1471,12 @@ def _hold_for_reads(
     answer, which the cited-path requirement reads; it is set only for a
     schema answer, the only kind a cited requirement can have.
     """
-    gaps = unmet(s, reads)
-    if reads.cited:
-        gaps += cited_unmet(s, reads, answer)
+    if not reads.active:
+        return False
+    gaps = await asyncio.to_thread(unmet, s, reads, answer)
     if not gaps:
         return False
+    s.output = None
     # The turn after a read hold is an ordinary turn: an earlier schema
     # correction must not keep it constrained with its tools withheld, since
     # the model now has to read.
@@ -2137,7 +2138,7 @@ async def step(
                 summary=summary,
             ):
                 return s
-            if _hold_for_reads(s, reads, max_corrections):
+            if await _hold_for_reads(s, reads, max_corrections):
                 return s
             if work and await _hold_for_work(s, policy, work, text, max_corrections):
                 return s
@@ -2176,7 +2177,7 @@ async def step(
             return s
         if not errors:
             answer = extract_json(text)
-            if _hold_for_reads(s, reads, max_corrections, answer):
+            if await _hold_for_reads(s, reads, max_corrections, answer):
                 return s
             if work and await _hold_for_work(s, policy, work, answer, max_corrections):
                 return s
@@ -2315,6 +2316,7 @@ async def step(
                     approve,
                     left_running=left_running,
                     evidence=evidence,
+                    file_versions=s.file_versions,
                     rule_match=bash_rule,
                     on_outcome=partial(outcomes.__setitem__, call.id),
                     on_bash=commands.ran if commands else None,

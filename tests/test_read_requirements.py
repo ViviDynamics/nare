@@ -708,7 +708,7 @@ def test_the_cli_reports_the_reads_for_cited_reads(
 
 
 def test_a_mapped_citation_is_satisfied_by_reading_its_target(root: Path) -> None:
-    from nare.reads import build, cited_unmet
+    from nare.reads import build, unmet
 
     requirement = build(
         0, [], root=root, cited=["/checks/*/path"], cited_map={"src/x.py": "a.txt"}
@@ -716,17 +716,22 @@ def test_a_mapped_citation_is_satisfied_by_reading_its_target(root: Path) -> Non
     session = new_session("go")
     answer = {"checks": [{"path": "src/x.py"}]}
 
-    assert cited_unmet(session, requirement, answer) == [
+    assert unmet(session, requirement, answer) == [
         "read a.txt, which the answer cites as src/x.py"
     ]
     session.evidence.append(
-        {"tool": "read", "path": "a.txt", "sha256": "0" * 64, "size": 6}
+        {
+            "tool": "read",
+            "path": "a.txt",
+            "sha256": hashlib.sha256((root / "a.txt").read_bytes()).hexdigest(),
+            "size": 6,
+        }
     )
-    assert cited_unmet(session, requirement, answer) == []
+    assert unmet(session, requirement, answer) == []
 
 
 def test_any_one_of_several_targets_satisfies_a_citation(root: Path) -> None:
-    from nare.reads import build, cited_unmet
+    from nare.reads import build, unmet
 
     requirement = build(
         0,
@@ -738,23 +743,28 @@ def test_any_one_of_several_targets_satisfies_a_citation(root: Path) -> None:
     session = new_session("go")
     answer = {"checks": [{"path": "src/x.py"}]}
 
-    assert cited_unmet(session, requirement, answer) == [
+    assert unmet(session, requirement, answer) == [
         "read one of a.txt, b.txt, which the answer cites as src/x.py"
     ]
     session.evidence.append(
-        {"tool": "read", "path": "b.txt", "sha256": "0" * 64, "size": 6}
+        {
+            "tool": "read",
+            "path": "b.txt",
+            "sha256": hashlib.sha256((root / "b.txt").read_bytes()).hexdigest(),
+            "size": 6,
+        }
     )
-    assert cited_unmet(session, requirement, answer) == []
+    assert unmet(session, requirement, answer) == []
 
 
 def test_an_unmapped_citation_is_compared_as_cited(root: Path) -> None:
-    from nare.reads import build, cited_unmet
+    from nare.reads import build, unmet
 
     requirement = build(
         0, [], root=root, cited=["/checks/*/path"], cited_map={"src/x.py": "a.txt"}
     )
 
-    assert cited_unmet(new_session("go"), requirement, json.loads(cites("b.txt"))) == [
+    assert unmet(new_session("go"), requirement, json.loads(cites("b.txt"))) == [
         "read b.txt, which the answer cites"
     ]
 

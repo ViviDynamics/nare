@@ -152,6 +152,7 @@ changing what an existing flag does, as version 4 did for `--allowed-tools`
 | `--check-timeout` | yes | | How long `--check-command` may run on one answer, default 30 seconds ([A check from the command line](#a-check-from-the-command-line)) |
 | `--max-cutoffs` | yes | | Correct up to this many replies cut off at the output cap or by repeating one span, in this invocation ([Cut-off replies](#cut-off-replies)) |
 | `--require-answer` | no | | Require final text and correct missing tool calls ([Answer requirements](#answer-requirements)) |
+| `--no-stale-check` | no | | Allow built-in file changes after an intervening change |
 | `--require-commands` | no | | Require one exact shell command or numbered series from the current prompt ([Command requirements](#command-requirements)) |
 | `--require-reads` | yes | | Hold the final answer until the run has read at least this many distinct files ([Read requirements](#read-requirements)) |
 | `--require-read` | yes | | Hold the final answer until the run has read this path, relative to `--root`; repeatable ([Read requirements](#read-requirements)) |
@@ -1861,7 +1862,23 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-### Read requirements in-process
+### Changes between file operations
+
+Built-in `write` and `edit` compare the current file with the whole-file SHA-256
+from the latest successful read, write or edit in the session. A changed or
+missing file requires another read. A first write without a prior observation
+remains possible. The session keeps hashed paths and digests across resume.
+`--no-stale-check` or `Policy(stale_check=False)` disables this check.
+The check runs after approval. Another process can still race the final write.
+Shell commands and external tools do not go through this check.
+
+### Read requirements
+
+At answer time all three requirements check the latest read against the
+current whole-file digest. A partial read covers the same digest. Changes
+by Nare also require a reread. A mapped citation needs one current target.
+A missing, inaccessible or changed file consumes the usual read correction
+if it leaves a requirement unmet. The result retains historical read receipts. in-process
 
 `require_read` holds the final answer until each named path has been read, and
 each held answer is a correction charged to `max_corrections`. `require_cited_reads`
@@ -3282,7 +3299,23 @@ it rejected. The list is present only when a correction happened. Each correctio
 `schema_correction` detail carries the same fields. The budget is per run: a
 resume starts it again, as the correction round is per run.
 
+### Changes between file operations
+
+Built-in `write` and `edit` compare the current file with the whole-file SHA-256
+from the latest successful read, write or edit in the session. A changed or
+missing file requires another read. A first write without a prior observation
+remains possible. The session keeps hashed paths and digests across resume.
+`--no-stale-check` or `Policy(stale_check=False)` disables this check.
+The check runs after approval. Another process can still race the final write.
+Shell commands and external tools do not go through this check.
+
 ### Read requirements
+
+At answer time all three requirements check the latest read against the
+current whole-file digest. A partial read covers the same digest. Changes
+by Nare also require a reread. A mapped citation needs one current target.
+A missing, inaccessible or changed file consumes the usual read correction
+if it leaves a requirement unmet. The result retains historical read receipts.
 
 `--require-reads N` holds a final answer until the run has read at least N
 distinct files, and `--require-read PATH` (repeatable) holds it until each named

@@ -367,7 +367,14 @@ def describe() -> dict[str, Any]:
             "stop_reason": "commands_required",
         },
         # Additive: reads a final answer must rest on, held as corrections.
+        "file_versions": {
+            "tools": ["write", "edit"],
+            "opt_out_flag": "--no-stale-check",
+            "policy": "stale_check",
+            "default": True,
+        },
         "read_requirements": {
+            "freshness": "latest read digest must match current file content",
             "flags": ["--require-reads", "--require-read"],
             "requires": "read",
             "counts": "successful reads inside the root, distinct files",

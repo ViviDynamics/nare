@@ -1221,6 +1221,11 @@ def add_run_flags(parser: argparse.ArgumentParser) -> None:
     )
     add_alias(parser, add_root, "--add-dir", action="append")
     parser.add_argument(
+        "--no-stale-check",
+        action="store_true",
+        help="allow writes to files changed since the last read or write",
+    )
+    parser.add_argument(
         "--bash-credentials",
         action="store_true",
         help=(
@@ -1541,6 +1546,7 @@ def policy_from_args(args: argparse.Namespace) -> Policy:
         extra_roots=extra_roots,
         pending=unresolved_names,
         bash_credentials=args.bash_credentials,
+        stale_check=not args.no_stale_check,
         bash_allow=frozenset(args.bash_allow),
         bash_deny=frozenset(args.bash_deny),
         approved_tools=approved,

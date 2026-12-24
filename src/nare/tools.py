@@ -39,6 +39,7 @@ from nare.schema import validate
 from nare.shell_words import _commands
 from nare.tool_outcomes import ToolOutcome
 from nare.transport import CREDENTIAL_ENV, ToolCall
+from nare.verification import current_digest
 
 MAX_TOOL_OUTPUT = 30_000
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
@@ -260,14 +261,59 @@ def read_file(path: str, offset: int = 0, limit: int = 2000) -> str:
     return _read_lines(Path(path).read_bytes(), offset, limit)[0]
 
 
-def write_file(path: str, content: str) -> str:
+@dataclass(frozen=True)
+class _Version:
+    versions: dict[str, str]
+    target: Path
+    given: Path
+    check: bool
+
+    @property
+    def key(self) -> str:
+        return hashlib.sha256(os.fsencode(self.target)).hexdigest()
+
+    @property
+    def alias(self) -> str:
+        return "alias:" + hashlib.sha256(os.fsencode(self.given)).hexdigest()
+
+    def remember(self, digest: str) -> None:
+        self.versions[self.key] = digest
+        self.versions[self.alias] = self.key
+
+    def verify(self) -> None:
+        if not self.check:
+            return
+        previous = self.versions.get(self.key)
+        if self.versions.get(self.alias, self.key) != self.key or (
+            previous is not None and current_digest(self.target) != previous
+        ):
+            raise ValueError(
+                f"{self.given} changed since the last read or write. "
+                "Read it again before changing it and preserve unrelated changes."
+            )
+
+
+def _save(target: Path, content: str, version: _Version | None) -> None:
+    data = content.replace("\n", os.linesep).encode("utf-8")
+    if version:
+        version.verify()
+    target.write_bytes(data)
+    if version:
+        # Do not credit a concurrent writer's bytes to this tool.
+        version.remember(hashlib.sha256(data).hexdigest())
+
+
+def write_file(path: str, content: str, *, version: _Version | None = None) -> str:
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
+    if not target.parent.is_dir():
+        if version:
+            version.verify()
+        target.parent.mkdir(parents=True, exist_ok=True)
+    _save(target, content, version)
     return f"wrote {len(content)} characters to {path}"
 
 
-def edit_file(path: str, old: str, new: str) -> str:
+def edit_file(path: str, old: str, new: str, *, version: _Version | None = None) -> str:
     """Replace the one exact occurrence of `old`, or fail saying why not.
 
     Exact text that fails cleanly is the design: a fuzzy or line-numbered
@@ -276,6 +322,8 @@ def edit_file(path: str, old: str, new: str) -> str:
     or on which lines it appears more than once. The edit still fails.
     """
     target = Path(path)
+    if version:
+        version.verify()
     text = target.read_text(encoding="utf-8")
     if not old:
         raise ValueError("old is empty; to replace a whole file, use write")
@@ -288,7 +336,7 @@ def edit_file(path: str, old: str, new: str) -> str:
             f"{_listed(_occurrences(text, old))}; include enough "
             "surrounding context to make it unique"
         )
-    target.write_text(text.replace(old, new), encoding="utf-8")
+    _save(target, text.replace(old, new), version)
     return f"edited {path}"
 
 
@@ -1558,6 +1606,7 @@ class Policy:
     # so every copy of a policy shares them, and a replaced root seen through
     # one copy stops them all. Not a caller's setting.
     pins: RootPins | None = field(default=None, repr=False, compare=False)
+    stale_check: bool = True
 
     def __post_init__(self) -> None:
         unknown = sorted(self.tools - set(TOOLS) - self.external.keys() - self.pending)
@@ -1688,6 +1737,7 @@ class Policy:
                 else {}
             ),
             **({"bash_credentials": True} if self.bash_credentials else {}),
+            **({} if self.stale_check else {"stale_check": False}),
             **({"bash_allow": sorted(self.bash_allow)} if self.bash_allow else {}),
             **({"bash_deny": sorted(self.bash_deny)} if self.bash_deny else {}),
             **(
@@ -1933,6 +1983,7 @@ async def dispatch(
     *,
     left_running: Callable[[int, str], None] | None = None,
     evidence: Callable[[Evidence], None] | None = None,
+    file_versions: dict[str, str] | None = None,
     rule_match: Callable[[dict[str, Any]], None] | None = None,
     on_outcome: Callable[[ToolOutcome], None] | None = None,
     on_bash: Callable[[str], None] | None = None,
@@ -2075,8 +2126,18 @@ async def dispatch(
             if call.name in NAVIGATION_TOOLS and args.get("path") in (None, ""):
                 args["path"] = "."
             args["base"] = str(policy.real_root) if policy.real_root else os.getcwd()
+        version = None
         if call.name in PATH_TOOLS and "path" in args:
-            args["path"] = str(policy.resolve(str(args["path"])))
+            supplied = str(args["path"])
+            target = policy.resolve(supplied)
+            if file_versions is not None and call.name in {"read", "write", "edit"}:
+                given = (policy.real_root or Path.cwd()) / supplied
+                version = _Version(
+                    file_versions, target.resolve(), given, policy.stale_check
+                )
+                if call.name != "read":
+                    args["version"] = version
+            args["path"] = str(target)
         if call.name == "bash" and policy.real_root is not None:
             args["cwd"] = str(policy.real_root)
         if call.name == "bash":
@@ -2089,6 +2150,8 @@ async def dispatch(
             args["image_input"] = policy.image_input
             args["image_model"] = policy.image_model
             output, record = await asyncio.to_thread(_read_with_image, **args)
+            if version:
+                version.remember(record["sha256"])
         elif call.name in NAVIGATION_TOOLS:
             page: Callable[..., tuple[str, Evidence]] = (
                 _list_page if call.name == "list" else _search_page

@@ -208,6 +208,9 @@ class Session:
     # call order: the session's copy of the evidence its progress events
     # carried. A record, so reopen() keeps it.
     evidence: list[dict[str, Any]] = field(default_factory=list)
+    # Last successful read or write, separate from evidence of actual reads.
+    # Hash path keys too, so an absolute host path need not enter the session.
+    file_versions: dict[str, str] = field(default_factory=dict)
     # The bash calls a policy rule decided, as {tool_use_id, effect, patterns}
     # in call order: the session's copy of the progress events they carried.
     # Never the command text. A record, so reopen() keeps it.
@@ -523,6 +526,8 @@ def dumps(s: Session) -> str:
     raw.pop("events")
     raw.pop("request")
     raw.pop("verification")
+    if not raw["file_versions"]:
+        raw.pop("file_versions")
     if not raw["mcp_loaded"]:
         raw.pop("mcp_loaded")
     if raw["started_at"] is None:
@@ -633,6 +638,8 @@ def loads(text: str) -> Session:
             raw["process_groups"] = []
         if not isinstance(raw.get("evidence", []), list):
             raw["evidence"] = []
+        if not isinstance(raw.get("file_versions", {}), dict):
+            raise TypeError("file_versions must be an object")
         if not isinstance(raw.get("bash_rules", []), list):
             raw["bash_rules"] = []
         if not isinstance(raw.get("summaries", []), list):
