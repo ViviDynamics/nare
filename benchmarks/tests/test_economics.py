@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -91,3 +92,28 @@ async def test_unparseable_paid_judge_replies_still_count() -> None:
     t = Priced("bad", '{"met":[true,true],"reasons":["ok","ok"]}')
     _, _, attempts = await score(test_judge.CASE, "diff", "done", transport=t)
     assert [x.cost for x in attempts] == [0.03, 0.03]
+
+
+@pytest.mark.parametrize("status", ["done", "error"])
+async def test_runner_keeps_routing_and_counts_repairs_on_all_outcomes(
+    status: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from benchmarks.runner.__main__ import run_rep
+    from benchmarks.runner.sandbox import RunArtifacts
+    from benchmarks.tests.test_main import CONFIG, fake_sandbox, sandboxed
+
+    route = {"turn": 2, "route": "primary", "effort": "medium"}
+    line = json.dumps(
+        {
+            "type": "result",
+            "status": status,
+            "retries": 0,
+            "routing": [route],
+            "corrections": [{"kind": "domain"}],
+            "usage": {"cost": 0.01},
+        }
+    )
+    fake_sandbox(monkeypatch, RunArtifacts(line, "", 0, False, 1.0))
+    rep = await run_rep(sandboxed(tmp_path), CONFIG, None, 0, tmp_path / "r" / "s")
+    assert rep.routing == [route] and rep.corrections == 1
+    assert rep.cost == 0.01 and rep.retries == 0

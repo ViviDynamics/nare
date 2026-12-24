@@ -118,3 +118,43 @@ def test_panel_does_not_trust_a_claim_that_files_were_edited(
     assert len(seen) == 3
     [trials] = tmp_path.glob("*/trials.jsonl")
     assert json.loads(trials.read_text())["outcome"] == "fail"
+
+
+def test_five_slots_rotate_on_matched_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from benchmarks.runner.panel import MODELS, task
+
+    answers = [task("extract", rep).answer for rep in (1, 2) for _ in MODELS]
+    seen = serve(monkeypatch, answers)
+    for slot in MODELS:
+        monkeypatch.setenv(f"NARE_BENCH_{slot.upper()}_MODEL", slot)
+    assert (
+        main(["economics", "--case", "extract", "--reps", "2", "--out", str(tmp_path)])
+        == 0
+    )
+    assert [q["model"] for q in seen] == [*MODELS, *MODELS[1:], MODELS[0]]
+    [trials] = tmp_path.glob("*/trials.jsonl")
+    rows = [json.loads(line) for line in trials.read_text().splitlines()]
+    assert len(rows) == 10 and all(r["outcome"] == "pass" for r in rows)
+    for rep in (1, 2):
+        assert len({r["case_hash"] for r in rows if r["rep"] == rep}) == 1
+    [report] = tmp_path.glob("*/summary.json")
+    assert all(
+        x["verified"] == 2 for x in json.loads(report.read_text())["models"].values()
+    )
+
+
+def test_incomplete_week_cannot_be_billed_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime
+
+    seen = serve(monkeypatch, [])
+    partial = tmp_path / datetime.now(UTC).strftime("%G-W%V")
+    partial.mkdir()
+    (partial / "trials.jsonl").write_text("reserved\n")
+    assert (
+        main(["economics", "--weekly", "--models", "glm", "--out", str(tmp_path)]) == 2
+    )
+    assert not seen and (partial / "trials.jsonl").read_text() == "reserved\n"
