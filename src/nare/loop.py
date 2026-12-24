@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from nare import mcp_defer as deferral
+from nare import routing
 from nare.accounting import Prices, finite_number, turn_usage
 from nare.activity import RepetitionCheck, TestMonitor
 from nare.caller_tools import Tool, external_tools
@@ -229,6 +230,9 @@ class CapacityQueue:
     # holds this queue. None: no limit, only the queue. A refusal cuts it
     # whether or not the queue admits the refusal.
     limiter: RouteLimiter | None = None
+    # An escalation can have its own admission limit. Both routes consume
+    # the same per-run queue allowance.
+    escalation_limiter: RouteLimiter | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -2713,10 +2717,92 @@ def _end_wrapup(s: Session) -> None:
     )
 
 
+async def _model_settings(
+    session: Session,
+    transport: Transport,
+    policy: Policy | None,
+    context_window: int | None,
+    prices: Prices | None,
+) -> tuple[int, Prices | None, Policy, bool] | None:
+    """Bind limits, image support and prices to the actual model for this turn."""
+    window = context_window
+    source = "flag"
+    discover_prices = getattr(transport, "prices", None)
+    try:
+        settings = getattr(transport, "generation_settings", None)
+        capabilities = await settings(window) if settings is not None else None
+        if capabilities is not None:
+            limit = capabilities["context_window"]
+            if limit and (window is None or limit < window):
+                source, window = "backend", limit
+        elif window is None:
+            window = await transport.context_window()
+            source = "backend"
+        if prices is None and discover_prices is not None:
+            prices = await discover_prices()
+    except Exception as exc:
+        # A provider failure like any other, not a failure of the MCP
+        # connection that run() wraps this generator in.
+        session.status = "error"
+        session.stop_reason = None
+        session.error = f"{type(exc).__name__}: {exc}"
+        classify = getattr(transport, "transient", None) or transient
+        found = classify(exc)
+        record = provider_failure(exc, found, constrained=False, attempts=1)
+        # Discovery also parses what came back, so a failure nothing names
+        # may be nare's own: it has no record.
+        session.failure = (
+            record if found is not None or record["reason"] is not None else None
+        )
+        session.events.append(
+            Event("error", session.error, _failure_detail(session.failure))
+        )
+        return None
+    if window is None:
+        window = 32000
+        source = "default"
+    session.events.append(
+        Event(
+            "progress",
+            f"context window {window} ({source})",
+            {
+                **({"capabilities": capabilities} if capabilities is not None else {}),
+                "context_window": {
+                    "tokens": window,
+                    "source": source,
+                },
+            },
+        )
+    )
+    policy = Policy() if policy is None else policy
+    policy = replace(
+        policy,
+        image_input=(
+            getattr(transport, "supports_image_input", False) is True
+            and getattr(transport, "image_input", False) is True
+        ),
+        image_model=(
+            f"{type(transport).__name__}/model="
+            f"{getattr(transport, 'model', 'unspecified')}"
+        ),
+    )
+    # What this invocation sent, not what the session first ran with: a
+    # resume without the flags sends none.
+    session.effort = getattr(transport, "effort", None)
+    session.thinking_budget = getattr(transport, "thinking_budget", None)
+    shared = context_window is not None or bool(
+        capabilities and capabilities.get("window_kind") == "combined"
+    )
+    return window, prices, policy, shared
+
+
 async def _run(
     session: Session,
     *,
     transport: Transport,
+    adaptive_effort: bool = False,
+    escalation: Transport | None = None,
+    escalation_prices: Prices | None = None,
     approve: Approve = approve_all,
     policy: Policy | None = None,
     schema: dict[str, Any] | None = None,
@@ -2764,69 +2850,23 @@ async def _run(
         while session.events:
             yield session.events.pop(0)
         return
-    window = context_window
-    source = "flag"
-    discover_prices = getattr(transport, "prices", None)
-    try:
-        settings = getattr(transport, "generation_settings", None)
-        capabilities = await settings(window) if settings is not None else None
-        if capabilities is not None:
-            limit = capabilities["context_window"]
-            if limit and (window is None or limit < window):
-                source, window = "backend", limit
-        elif window is None:
-            window = await transport.context_window()
-            source = "backend"
-        if prices is None and discover_prices is not None:
-            prices = await discover_prices()
-    except Exception as exc:
-        # A provider failure like any other, not a failure of the MCP
-        # connection that run() wraps this generator in.
-        session.status = "error"
-        session.stop_reason = None
-        session.error = f"{type(exc).__name__}: {exc}"
-        classify = getattr(transport, "transient", None) or transient
-        found = classify(exc)
-        record = provider_failure(exc, found, constrained=False, attempts=1)
-        # Discovery also parses what came back, so a failure nothing names
-        # may be nare's own: it has no record.
-        session.failure = (
-            record if found is not None or record["reason"] is not None else None
-        )
-        session.events.append(
-            Event("error", session.error, _failure_detail(session.failure))
-        )
+    routing_enabled = adaptive_effort or escalation is not None
+    first_correction = len(session.schema_correction_log)
+    level = 0
+    requested_effort = None
+    if adaptive_effort:
+        level = routing.complexity(session.request, max(reads.count, len(reads.paths)))
+        requested_effort = routing.effort_for(level, 0)
+        transport = routing.select(transport, requested_effort)
+    settings = await _model_settings(session, transport, policy, context_window, prices)
+    if settings is None:
         while session.events:
             yield session.events.pop(0)
         return
-    if window is None:
-        window = 32000
-        source = "default"
-    session.events.append(
-        Event(
-            "progress",
-            f"context window {window} ({source})",
-            {
-                **({"capabilities": capabilities} if capabilities is not None else {}),
-                "context_window": {
-                    "tokens": window,
-                    "source": source,
-                },
-            },
-        )
-    )
-    policy = Policy() if policy is None else policy
-    policy = replace(
-        policy,
-        image_input=(
-            getattr(transport, "supports_image_input", False) is True
-            and getattr(transport, "image_input", False) is True
-        ),
-        image_model=(
-            f"{type(transport).__name__}/model="
-            f"{getattr(transport, 'model', 'unspecified')}"
-        ),
-    )
+    window, prices, policy, shared_window = settings
+    escalated = False
+    if routing_enabled:
+        routing.record_route(session, escalated=False, failures=0)
     if decision and session.status == "working":
         append_user_text(session, GUIDE)
     if commands and commands.pending and session.status == "working":
@@ -2870,10 +2910,6 @@ async def _run(
             )
         )
     session.policy = recorded
-    # What this invocation sent, not what the session first ran with: a
-    # resume without the flags sends none.
-    session.effort = getattr(transport, "effort", None)
-    session.thinking_budget = getattr(transport, "thinking_budget", None)
     # Counted from where this invocation started, not from the session's
     # lifetime total. A caller may resume the same session once per feedback
     # round, and a cumulative budget makes every resume past the Nth die
@@ -2921,6 +2957,52 @@ async def _run(
                 if wrapup_limit is not None and not summary
                 else None
             )
+            # Never route an extra turn, a turn-limit summary or a forced
+            # budget wrap-up. Only rejected, repairable checks in this run
+            # count. Failed HTTP attempts and schema syntax errors do not.
+            if routing_enabled and not summary and wrapup is None:
+                failures = sum(
+                    entry["kind"] in ("verification", "domain")
+                    for entry in session.schema_correction_log[first_correction:]
+                )
+                switch = (
+                    not escalated
+                    and escalation is not None
+                    and failures >= routing.ESCALATE_AFTER
+                )
+                effort = (
+                    routing.effort_for(level, failures) if adaptive_effort else None
+                )
+                if switch or (effort is not None and effort != requested_effort):
+                    dropped = 0
+                    if switch:
+                        assert escalation is not None
+                        transport = escalation
+                        prices = escalation_prices
+                        escalated = True
+                        if (
+                            capacity is not None
+                            and capacity.escalation_limiter is not None
+                        ):
+                            capacity.limiter = capacity.escalation_limiter
+                            session.capacity_limit = None
+                        dropped = drop_signed_thinking(session)
+                    if effort is not None:
+                        requested_effort = effort
+                        transport = routing.select(transport, effort)
+                    settings = await _model_settings(
+                        session, transport, policy, context_window, prices
+                    )
+                    if settings is None:
+                        while session.events:
+                            yield session.events.pop(0)
+                        return
+                    window, prices, policy, shared_window = settings
+                    if switch:
+                        session.policy = policy.recorded()
+                    routing.record_route(
+                        session, escalated=escalated, failures=failures, dropped=dropped
+                    )
             if wrapup is not None:
                 assert wrapup_limit is not None
                 wrapup_limit.taken = True
@@ -2965,11 +3047,7 @@ async def _run(
                             reads,
                             commands=commands,
                             decision=decision,
-                            shared_window=context_window is not None
-                            or bool(
-                                capabilities
-                                and capabilities.get("window_kind") == "combined"
-                            ),
+                            shared_window=shared_window,
                             require_answer=require_answer,
                             sums=sums,
                             work=work,
@@ -3004,11 +3082,7 @@ async def _run(
                         reads=reads,
                         commands=commands,
                         decision=decision,
-                        shared_window=context_window is not None
-                        or bool(
-                            capabilities
-                            and capabilities.get("window_kind") == "combined"
-                        ),
+                        shared_window=shared_window,
                         require_answer=require_answer,
                         sums=sums,
                         work=work,
@@ -3095,6 +3169,9 @@ async def run(
     session: Session,
     *,
     transport: Transport,
+    adaptive_effort: bool = False,
+    escalation: Transport | None = None,
+    escalation_prices: Prices | None = None,
     approve: Approve | None = None,
     policy: Policy | None = None,
     schema: dict[str, Any] | None = None,
@@ -3138,6 +3215,21 @@ async def run(
     budget_wrapup: float | None = None,
     cache_read_weight: float | None = None,
 ) -> AsyncGenerator[Event, None]:
+    session.routing = []
+    routing.validate_routes(
+        transport,
+        adaptive_effort,
+        escalation,
+        verified=verify is not None
+        or bool(require_unchanged)
+        or check is not None
+        or diagnose is not None,
+        max_corrections=max_corrections,
+    )
+    if escalation is None and escalation_prices is not None:
+        raise ValueError("escalation_prices requires escalation")
+    if escalation is not None:
+        check_structured_output(escalation, schema, structured_output)
     check_structured_output(transport, schema, structured_output)
     # Refused before any call: a bad registration is the caller's error, not a
     # tool's, so it raises from the generator rather than ending the run.
@@ -3255,6 +3347,9 @@ async def run(
                 _run(
                     session,
                     transport=transport,
+                    adaptive_effort=adaptive_effort,
+                    escalation=escalation,
+                    escalation_prices=escalation_prices,
                     approve=approver,
                     policy=active,
                     schema=schema,
@@ -3293,3 +3388,8 @@ async def run(
         session.error = f"MCP connection failed: {exc}"
         session.failure = None
         yield Event("error", session.error)
+    finally:
+        # Escalation lasts one invocation. On resume the caller may be back
+        # on the primary, which cannot replay signatures from the other model.
+        if session.routing and session.routing[-1]["route"] == "escalated":
+            drop_signed_thinking(session)

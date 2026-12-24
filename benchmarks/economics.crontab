@@ -1,0 +1,2 @@
+# Optional user crontab entry. See benchmarks/README.md for setup and costs.
+15 6 * * 1 . "$HOME/.config/nare/economics.sh" && cd "$NARE_CHECKOUT" && bin/bench economics --weekly

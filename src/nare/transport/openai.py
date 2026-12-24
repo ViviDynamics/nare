@@ -20,8 +20,9 @@ import os
 import re
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
+from copy import copy
 from dataclasses import replace
-from typing import Any
+from typing import Any, Self
 
 import httpx2
 
@@ -421,6 +422,12 @@ class OpenAITransport:
             self.model,
             {"authorization": f"Bearer {self._key}"},
         )
+
+    def with_effort(self, effort: Effort) -> Self:
+        """A per-run view sharing the connection pool and metadata."""
+        selected = copy(self)
+        selected.effort = effort
+        return selected
 
     def declared_concurrency(self) -> int | None:
         """No provider-agnostic limit can be read from a Chat Completions endpoint.

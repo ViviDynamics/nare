@@ -614,6 +614,14 @@ def describe() -> dict[str, Any]:
             "event": "progress",
             "event_detail": "structured_output",
         },
+        "routing": {
+            "adaptive_effort": "--adaptive-effort",
+            "levels": ["low", "medium", "high"],
+            "escalate_model": "--escalate-model",
+            "verification_failures": 2,
+            "requires_verification_for_escalation": True,
+            "result_field": "routing",
+        },
         # Additive: the levels --effort takes and what each rail sends.
         "effort": {
             "flag": "--effort",

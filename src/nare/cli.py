@@ -489,6 +489,19 @@ def add_run_command_flags(run_parser: argparse.ArgumentParser) -> None:
         help="apply --max-corrections independently to each kind of correction",
     )
     run_parser.add_argument(
+        "--adaptive-effort",
+        action="store_true",
+        help="choose low, medium or high effort from the task "
+        "and raise it after verification failures",
+    )
+    run_parser.add_argument(
+        "--escalate-model",
+        metavar="MODEL",
+        help="send the conversation to this model on the same provider "
+        "after two failed checks. Requires verification and --max-corrections "
+        "of at least 2",
+    )
+    run_parser.add_argument(
         "--max-tool-repeats",
         type=int,
         metavar="N",
@@ -1457,19 +1470,26 @@ def capacity_for_run(
     policy: Aimd | None = getattr(args, "capacity_policy", None)
     if queue is None or policy is None or transport is None:
         return queue
-    route = f"{args.provider}|{args.base_url or ''}|{args.model}"
-    store = (
-        SharedStore(route_dir(Path(args.capacity_shared_dir), route), policy.ceiling)
-        if args.capacity_shared_dir is not None
-        else LocalStore()
-    )
+
+    def limiter_for(model: str, target: Transport, aimd: Aimd) -> RouteLimiter:
+        route = f"{args.provider}|{args.base_url or ''}|{model}"
+        store = (
+            SharedStore(route_dir(Path(args.capacity_shared_dir), route), aimd.ceiling)
+            if args.capacity_shared_dir is not None
+            else LocalStore()
+        )
+        return RouteLimiter(
+            route, store=store, policy=aimd, declared=declared_concurrency(target)
+        )
+
+    other = getattr(args, "escalation_transport", None)
     return replace(
         queue,
-        limiter=RouteLimiter(
-            route,
-            store=store,
-            policy=policy,
-            declared=declared_concurrency(transport),
+        limiter=limiter_for(args.model, transport, policy),
+        escalation_limiter=(
+            limiter_for(args.escalate_model, other, policy)
+            if other is not None
+            else None
         ),
     )
 
@@ -1876,6 +1896,7 @@ def result_record(
     after the events; `nare -p --output-format json` prints it alone."""
     return {
         "type": "result",
+        **({"routing": session.routing} if session.routing else {}),
         **(
             {"test_changes": redact_value(session.test_changes)}
             if session.test_changes is not None
@@ -2105,6 +2126,8 @@ async def _execute(
                 require_commands=args.require_commands,
                 require_decision=args.require_decision,
                 separate_corrections=args.separate_corrections,
+                adaptive_effort=args.adaptive_effort,
+                escalation=args.escalation_transport,
                 max_tool_repeats=args.max_tool_repeats,
                 report_test_changes=args.report_test_changes,
                 test_patterns=args.test_pattern,
@@ -2487,6 +2510,31 @@ def prepare_run(
         raise ValueError("--max-tool-calls must be a positive integer")
     if any(not pattern for pattern in args.test_pattern):
         raise ValueError("--test-pattern requires a nonempty glob")
+    args.escalation_transport = None
+    if args.adaptive_effort and (
+        args.effort is not None or args.thinking_budget is not None
+    ):
+        raise ValueError(
+            "--adaptive-effort conflicts with --effort and --thinking-budget"
+        )
+    if args.adaptive_effort and args.provider == "fake":
+        raise ValueError("--adaptive-effort requires a provider with reasoning effort")
+    if args.escalate_model is not None:
+        if (
+            args.verify_command is None
+            and not args.require_unchanged
+            and args.check_command is None
+        ):
+            raise ValueError("--escalate-model requires work or domain verification")
+        if args.max_corrections is None or args.max_corrections < 2:
+            raise ValueError(
+                "--escalate-model requires --max-corrections of at least 2"
+            )
+        args.escalate_model = args.escalate_model.strip()
+        if not args.escalate_model or args.escalate_model == args.model:
+            raise ValueError("--escalate-model must name a different model")
+        if transport is not None or args.provider == "fake":
+            raise ValueError("--escalate-model requires a configured model provider")
     if args.max_tool_repeats is not None and args.max_tool_repeats < 2:
         raise ValueError("--max-tool-repeats must be at least 2")
     if args.max_corrections is not None and args.max_corrections <= 0:
@@ -2595,6 +2643,13 @@ def prepare_run(
         transport = None
     elif transport is None:
         transport = transport_from_args(args)
+        if args.escalate_model is not None:
+            other = argparse.Namespace(**vars(args))
+            other.model = args.escalate_model
+            args.escalation_transport = transport_from_args(other)
+            check_structured_output(
+                args.escalation_transport, schema, args.structured_output
+            )
     if transport is not None:
         check_structured_output(transport, schema, args.structured_output)
     return session, transport, policy, schema, prices, check, cited_read_map
