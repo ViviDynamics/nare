@@ -23,13 +23,14 @@ import subprocess
 import tempfile
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass, field
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Any, TypeGuard
 
 from PIL import Image
 
 from nare import mcp_defer, sandbox
+from nare.activity import RepetitionCheck, TestMonitor
 from nare.bash_rules import decide as decide_bash
 from nare.bash_rules import validate as validate_bash_rules
 from nare.events import redact
@@ -42,6 +43,8 @@ from nare.transport import CREDENTIAL_ENV, ToolCall
 from nare.verification import current_digest
 
 MAX_TOOL_OUTPUT = 30_000
+MAX_SAVED_CHARS = 4_000_000
+OUTPUT_ROW = 2_000
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
 MAX_IMAGE_PIXELS = 20_000_000
 MAX_IMAGE_EDGE = 8000
@@ -81,7 +84,9 @@ def _cut_middle(text: str, room: int, what: str, hint: str = "") -> str:
     return text[:head] + marker + text[len(text) - (keep - head) :]
 
 
-def _cap_streams(out: str, err: str, cap: int = MAX_TOOL_OUTPUT) -> str:
+def _cap_streams(
+    out: str, err: str, cap: int = MAX_TOOL_OUTPUT, hint: str = _BASH_HINT
+) -> str:
     """stdout then stderr, within `cap` together, each cut in its middle.
 
     Capped apart, so a flood of stdout cannot push stderr out: a stream that
@@ -96,8 +101,8 @@ def _cap_streams(out: str, err: str, cap: int = MAX_TOOL_OUTPUT) -> str:
         err_room = cap - len(out)
     else:
         err_room = half
-    return _cut_middle(out, cap - err_room, "stdout", _BASH_HINT) + _cut_middle(
-        err, err_room, "stderr", _BASH_HINT
+    return _cut_middle(out, cap - err_room, "stdout", hint) + _cut_middle(
+        err, err_room, "stderr", hint
     )
 
 
@@ -709,6 +714,7 @@ async def bash_outcome(
     cwd: str | None = None,
     credentials: bool = False,
     confine: sandbox.Confinement | None = None,
+    saved_outputs: dict[str, str] | None = None,
 ) -> BashOutcome:
     """Run a command, confined when `confine` is given, else as a plain shell.
 
@@ -718,7 +724,12 @@ async def bash_outcome(
     """
     if confine is None:
         return await _run_shell(
-            command, timeout, cwd=cwd, credentials=credentials, argv=_shell(command)
+            command,
+            timeout,
+            cwd=cwd,
+            credentials=credentials,
+            argv=_shell(command),
+            saved_outputs=saved_outputs,
         )
     # Resolved: Seatbelt matches the real path, and macOS temp folders are
     # reached through /var, a link to /private/var.
@@ -732,6 +743,7 @@ async def bash_outcome(
             credentials=credentials,
             argv=argv,
             scratch=scratch,
+            saved_outputs=saved_outputs,
         )
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -745,6 +757,7 @@ async def _run_shell(
     credentials: bool,
     argv: list[str],
     scratch: Path | None = None,
+    saved_outputs: dict[str, str] | None = None,
 ) -> BashOutcome:
     """Run `argv` (the shell, possibly wrapped) in its own process group, with no
     stdin.
@@ -837,8 +850,8 @@ async def _run_shell(
     finally:
         if not communication.done():
             communication.cancel()
-    output = _cap_streams(
-        out.decode(errors="replace"), err.decode(errors="replace")
+    output = _limited_result(
+        saved_outputs, out.decode(errors="replace"), err.decode(errors="replace")
     ).strip()
     code = proc.returncode
     assert code is not None  # communicate() returns after the exit
@@ -1229,6 +1242,84 @@ def _lines(
             yield number, text, digest
 
 
+def _limited_result(
+    saved: dict[str, str] | None, out: str, err: str | None = None
+) -> str:
+    """Save before truncation. Redact before cutting through a possible secret."""
+    if saved is None or len(out) + len(err or "") <= MAX_TOOL_OUTPUT:
+        return (
+            _cap_streams(out, err)
+            if err is not None
+            else _cut_middle(out, MAX_TOOL_OUTPUT, "the result")
+        )
+    out = redact(out)
+    if err is not None:
+        err = redact(err)
+    full = out + (err or "")
+    ref = "nare-output:" + hashlib.sha256(full.encode()).hexdigest()[:20]
+    if ref in saved or len(full) + sum(map(len, saved.values())) <= MAX_SAVED_CHARS:
+        saved[ref] = full
+        note = (
+            f"[Saved output: use search with path={ref} and pattern, or "
+            "read with this path, "
+            f"zero-based offset and limit. Lines wrap at {OUTPUT_ROW} characters.]\n"
+        )
+    else:
+        note = "[Session output storage full. This result was not saved.]\n"
+    room = MAX_TOOL_OUTPUT - len(note)
+    if err is not None:
+        return note + _cap_streams(out, err, room, "")
+    return note + _cut_middle(out, room, "the result")
+
+
+def _saved_page(saved: dict[str, str], name: str, args: dict[str, Any]) -> str:
+    path = args["path"]
+    if path not in saved:
+        raise ValueError("unknown output handle in this session")
+    source = StringIO(saved[path], newline=None)
+
+    def rows() -> Iterator[tuple[int, str]]:
+        for i, row in enumerate(iter(lambda: source.readline(OUTPUT_ROW), "")):
+            yield i, row.rstrip("\n")
+
+    if name == "read":
+        start, limit = args.get("offset", 0), args.get("limit", 2000)
+        if start < 0 or limit < 1:
+            raise ValueError("saved output needs offset >= 0 and limit >= 1")
+        lines: list[str] = []
+        size = 0
+        for i, line in rows():
+            if i < start:
+                continue
+            if len(lines) >= limit or size + len(line) > MAX_TOOL_OUTPUT - 80:
+                lines.append(f"[more: read with offset={i}]")
+                break
+            lines.append(line)
+            size += len(line) + 1
+        return "\n".join(lines)
+    pattern = args.get("pattern")
+    if not pattern:
+        raise ValueError("search of a saved output needs a pattern")
+    query = _call_id(path, pattern)
+    start_at = _position(args.get("cursor"), query)
+    if start_at is None:
+        start_at = 0
+    if type(start_at) is not int or start_at < 0:
+        raise ValueError("invalid saved output cursor")
+    regex = re.compile(pattern)
+    hits = ((i, line) for i, line in rows() if i >= start_at and regex.search(line))
+    header = f"{path} (zero-based offsets)"
+    page, cursor = _paginate(
+        hits,
+        lambda x: f"{x[0]}: {x[1]}",
+        lambda x: x[0] + 1,
+        query,
+        _clamp(args.get("limit"), SEARCH_LIMIT),
+        len(header) + 1,
+    )
+    return _render(header, (text for _, text in page), cursor)
+
+
 def _count(n: int, noun: str) -> str:
     return f"{n} {noun}" + ("" if n == 1 else "s")
 
@@ -1607,6 +1698,12 @@ class Policy:
     # one copy stops them all. Not a caller's setting.
     pins: RootPins | None = field(default=None, repr=False, compare=False)
     stale_check: bool = True
+    # Initialized by run(), never inherited from a recorded policy.
+    repetitions: RepetitionCheck | None = field(default=None, repr=False, compare=False)
+    monitor: TestMonitor | None = field(default=None, repr=False, compare=False)
+    saved_outputs: dict[str, str] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         unknown = sorted(self.tools - set(TOOLS) - self.external.keys() - self.pending)
@@ -2115,11 +2212,21 @@ async def dispatch(
                 text, failed = await external.call(checked)
             return tool_result(
                 call.id,
-                _cut_middle(text, MAX_TOOL_OUTPUT, "the result"),
+                _limited_result(policy.saved_outputs, text),
                 is_error=failed,
             )
         assert function is not None
         args = checked
+        if (
+            policy.saved_outputs is not None
+            and call.name in {"read", "search"}
+            and str(args.get("path", "")).startswith("nare-output:")
+        ):
+            # Only after allowlist, argument validation, approval and root checks.
+            text = await asyncio.to_thread(
+                _saved_page, policy.saved_outputs, call.name, args
+            )
+            return tool_result(call.id, text)
         if call.name in EVIDENCE_TOOLS:
             # Paths in results and evidence are relative to the root, which
             # `read` accepts. Set here, after the model's arguments, so it
@@ -2131,6 +2238,8 @@ async def dispatch(
         if call.name in PATH_TOOLS and "path" in args:
             supplied = str(args["path"])
             target = policy.resolve(supplied)
+            if policy.monitor and call.name in {"edit", "write"}:
+                policy.monitor.check_target(supplied, target.resolve())
             if check_target and call.name in {"edit", "write"}:
                 check_target(
                     target.resolve(),
@@ -2152,6 +2261,8 @@ async def dispatch(
             # Set after the model's arguments, so it cannot be moved by them.
             args["credentials"] = policy.bash_credentials
             args["confine"] = policy.confinement()
+            if policy.saved_outputs is not None:
+                args["saved_outputs"] = policy.saved_outputs
         output: str | dict[str, Any]
         record: Evidence | None = None
         if call.name == "read":
@@ -2183,7 +2294,16 @@ async def dispatch(
                 left_running(outcome.group, group_label(str(args["command"])))
             return tool_result(call.id, outcome.text, is_error=outcome.failed)
         else:
+            watched = policy.repetitions if call.name in {"edit", "write"} else None
+            if watched:
+                watched.before = await asyncio.to_thread(
+                    current_digest, target.resolve()
+                )
             output = await asyncio.to_thread(function, **args)
+            if watched:
+                watched.after = await asyncio.to_thread(
+                    current_digest, target.resolve()
+                )
         if record is not None and evidence is not None:
             evidence({"tool": call.name, "tool_use_id": call.id, **record})
         if isinstance(output, dict):

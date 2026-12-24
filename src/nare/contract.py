@@ -23,6 +23,9 @@ if TYPE_CHECKING:
 
 CONTRACT_VERSION = 4
 
+# The Vanik AI providers: production and its staging deployment.
+VANIK = ["vanik", "vanik-staging"]
+
 # The contract versions whose session files this nare reads. Version 4 changed
 # what --allowed-tools means (#350), not a session field, so a version 3 file
 # has this version's shape and still resumes; it is written back as version 4.
@@ -87,6 +90,8 @@ STOP_REASONS: tuple[tuple[str | None, StopReasonKind, tuple[Status, ...]], ...] 
     ("budget", "limit", ("error",)),
     ("timeout", "limit", ("error",)),
     ("tool_calls", "limit", ("error",)),
+    ("tool_repetition", "limit", ("error",)),
+    ("test_changes", "answer", ("error",)),
     ("refusal", "answer", ("error",)),
     ("schema_violation", "answer", ("error",)),
     ("reads_required", "answer", ("error",)),
@@ -202,6 +207,7 @@ def describe() -> dict[str, Any]:
         MAX_IMAGE_EDGE,
         MAX_IMAGE_PIXELS,
         MAX_PAGE,
+        MAX_SAVED_CHARS,
         MAX_TOOL_OUTPUT,
         NAVIGATION_TOOLS,
         SEARCH_LIMIT,
@@ -336,6 +342,30 @@ def describe() -> dict[str, Any]:
             "stop_reason": "schema_violation",
             "budget_keys": ["schema_corrections", "used_schema_corrections"],
             "result": "corrections",
+        },
+        "separate_corrections": {
+            "flag": "--separate-corrections",
+            "limit": "--max-corrections",
+            "budget_key": "corrections_by_kind",
+            "default": False,
+        },
+        "tool_repetition": {
+            "flag": "--max-tool-repeats",
+            "minimum": 2,
+            "default": None,
+            "stop_reason": "tool_repetition",
+        },
+        "test_integrity": {
+            "flags": ["--report-test-changes", "--test-pattern", "--protect-tests"],
+            "result_field": "test_changes",
+            "changes": ["created", "modified", "deleted"],
+            "stop_reason": "test_changes",
+        },
+        "saved_tool_output": {
+            "flag": "--save-tool-output",
+            "session_field": "tool_outputs",
+            "tools": ["read", "search"],
+            "max_chars": MAX_SAVED_CHARS,
         },
         "work_verification": {
             "flags": ["--verify-command", "--verify-timeout", "--require-unchanged"],
@@ -558,9 +588,11 @@ def describe() -> dict[str, Any]:
                 "anthropic": ["json_schema"],
                 "bedrock": ["json_schema"],
                 "openai": ["json_schema", "json_object", "tool_call"],
+                "vanik": ["json_schema", "json_object", "tool_call"],
+                "vanik-staging": ["json_schema", "json_object", "tool_call"],
             },
             "requires": "--schema",
-            "providers": ["anthropic", "bedrock", "openai"],
+            "providers": ["anthropic", "bedrock", "openai", *VANIK],
             "constrained_turns": ["schema_correction", "tool_free_run"],
             # Sent through the SDK's transform, which moves these into
             # descriptions; nare's validator still enforces every one.
@@ -599,6 +631,15 @@ def describe() -> dict[str, Any]:
                     "request": {"reasoning_effort": "LEVEL"},
                     "meaning": "server",
                 },
+            }
+            | {
+                # Vanik stops at xhigh, so max is sent as xhigh.
+                name: {
+                    "request": {"reasoning_effort": "LEVEL"},
+                    "meaning": "server",
+                    "sent_as": {"max": "xhigh"},
+                }
+                for name in VANIK
             },
             "thinking_budget": {
                 "flag": "--thinking-budget",
@@ -619,7 +660,7 @@ def describe() -> dict[str, Any]:
             },
             "default": {"retries": RETRIES_DEFAULT, "seconds": RETRY_SECONDS_DEFAULT},
             "per": "model_request",
-            "providers": ["anthropic", "bedrock", "openai"],
+            "providers": ["anthropic", "bedrock", "openai", *VANIK],
             "event": "progress",
             "event_detail": "retry",
             "result_field": "retries",
@@ -645,7 +686,18 @@ def describe() -> dict[str, Any]:
                 "refusals": CAPACITY_REFUSALS_DEFAULT,
             },
             "per": "model_request",
-            "providers": ["openai"],
+            "providers": ["openai", *VANIK],
+            # What each provider refuses for capacity with, before dispatch.
+            "refusals": {
+                "openai": [{"status": 429, "marker": "max_parallel_requests"}],
+            }
+            | {
+                name: [
+                    {"status": 429, "marker": "parallel_limit_exceeded"},
+                    {"status": 503, "marker": "no_eligible_offer"},
+                ]
+                for name in VANIK
+            },
             "event": "progress",
             "event_detail": "capacity",
             "result_field": "capacity_refusals",
@@ -682,7 +734,7 @@ def describe() -> dict[str, Any]:
                 "adaptive": "--capacity-queue with --capacity-adaptive",
             },
             "per": "model_request",
-            "providers": ["openai"],
+            "providers": ["openai", *VANIK],
             "event": "progress",
             "event_detail": "capacity_limit",
             "result_field": "capacity_limit",
@@ -725,7 +777,7 @@ def describe() -> dict[str, Any]:
         "provider_failure": {
             "reasons": [*get_args(TransientReason), None],
             "fields": list(FAILURE_FIELDS),
-            "providers": ["anthropic", "bedrock", "openai"],
+            "providers": ["anthropic", "bedrock", "openai", *VANIK],
             "event": "error",
             "event_detail": "failure",
             "result_field": "failure",
@@ -735,7 +787,7 @@ def describe() -> dict[str, Any]:
             "flag": "--request-timeout",
             "env": "NARE_REQUEST_TIMEOUT",
             "default": 600.0,
-            "providers": ["anthropic", "bedrock", "openai"],
+            "providers": ["anthropic", "bedrock", "openai", *VANIK],
         },
         "proxy_num_retries": {
             "flag": "--proxy-num-retries",
@@ -809,6 +861,23 @@ def describe() -> dict[str, Any]:
                     },
                 }
                 for rail in ("anthropic", "bedrock", "openai")
+            }
+            | {
+                # Streamed on the wire whatever --stream says, so every time
+                # is measured.
+                name: {
+                    kind: dict.fromkeys(
+                        [
+                            "headers_seconds",
+                            "first_token_seconds",
+                            "total_seconds",
+                            "generation_seconds",
+                        ],
+                        True,
+                    )
+                    for kind in ("streamed", "unstreamed")
+                }
+                for name in VANIK
             }
             | {"fake": "the reply's timing, else zeros (first token null unstreamed)"},
             "result_field": "request_timing",

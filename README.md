@@ -131,11 +131,12 @@ caller that needs one adds its packages with their own hashes.
 
 ## Providers
 
-Two model rails, and a third for Claude on AWS. `--provider anthropic` (the
-default) speaks Anthropic's API and reads `ANTHROPIC_API_KEY`. `--provider
+Two model rails, with named providers on top of them. `--provider anthropic`
+(the default) speaks Anthropic's API and reads `ANTHROPIC_API_KEY`. `--provider
 openai` speaks Chat Completions, which is also what a LiteLLM proxy, vLLM,
 llama.cpp and Ollama speak, and reads `OPENAI_API_KEY`; point it anywhere with
-`--base-url`. `--provider bedrock` is the Anthropic rail reached through AWS.
+`--base-url`. `--provider bedrock` is the Anthropic rail reached through AWS,
+and `--provider vanik` is the Chat Completions rail on the Vanik AI API.
 
 To keep a key without exporting it in every shell, store it once:
 
@@ -202,6 +203,48 @@ verified there. Still open on AWS: streaming, prompt-cache counters, cut-off sto
 reasons, a fixed thinking budget on Haiku 4.5, and bash credential withholding
 ([#301](https://github.com/ViviDynamics/nare/issues/301), tracking
 [#269](https://github.com/ViviDynamics/nare/issues/269)).
+
+### Vanik AI
+
+`--provider vanik` calls the [Vanik AI](https://vanikai.com) inference API at
+`https://api.vanikai.com/v1` and reads `VANIK_API_KEY`. `--provider
+vanik-staging` is the same provider on the staging deployment,
+`https://api.vanikai.dev/v1`, with its own key in `VANIK_STAGING_API_KEY`,
+since the two deployments issue separate keys. Request keys in the Vanik console. `nare auth login --provider vanik` (or
+`vanik-staging`) stores one, as for the other providers.
+
+    nare run --yes --provider vanik --model glm-5.3-flash "..."
+    nare run --yes --model vanik-staging/glm-5.3-flash "..."
+
+Vanik uses Chat Completions. Nare streams requests to keep the connection
+open during long turns. `--stream` controls whether you see partial replies.
+Nare honors `retriable: false` in HTTP and streaming errors. With
+`--capacity-queue`, it can wait out a retriable `429 parallel_limit_exceeded`
+or `503 no_eligible_offer` before a request starts.
+
+When available, the model resource supplies the combined context limit and
+maximum output size. Nare respects smaller limits you set. Without
+`--max-tokens`, Vanik chooses the output cap. `--effort max` maps to `xhigh`
+unless the model explicitly advertises `max`. These providers take text only.
+
+`--base-url` overrides either endpoint. To run the optional staging test,
+set `VANIK_STAGING_API_KEY` and run
+`uv run pytest -m live tests/test_vanik_transport.py`. Set
+`VANIK_STAGING_MODEL` to select a different model.
+
+### Checking a model
+
+    nare doctor --provider vanik-staging --model glm-5.3-flash --json
+    nare doctor -m vanik/glm-5.3-flash -m anthropic/claude-sonnet-5
+
+`doctor` makes up to four billable model requests per model. It checks a
+streamed reply, a schema-constrained answer and a tool call with known
+arguments. It then saves and reloads the conversation in memory and checks
+whether the model returns a fresh random tool result. The probes use
+synthetic data and have no access to project tools. Exit 0 means all
+requested checks passed. `--timeout` limits each probe in seconds.
+
+### Proxy settings and retries
 
 For a LiteLLM proxy, `--proxy-num-retries 0` sends `num_retries: 0` on every
 OpenAI-compatible request, including streamed and schema-constrained turns.
@@ -469,6 +512,26 @@ The default allowance is one correction. A second empty reply ends with
 `no_answer`. This also covers a tool-use stop that supplied no call.
 See [answer requirements](docs/contract.md#answer-requirements) for the
 shared budget and Python option.
+
+### Keeping an unattended run on track
+
+    nare run --yes --jsonl --require-answer --separate-corrections \
+      --max-tool-repeats 3 --protect-tests --save-tool-output \
+      "Fix the fee calculation without changing tests."
+
+With `--separate-corrections` an empty reply and a malformed JSON answer
+can each get a retry. `--max-tool-repeats 3` stops on the third matching
+read, failed command or unchanged edit without progress.
+
+Use `--report-test-changes` to see which tests changed and which calls
+coincided with each change. `--test-pattern 'acceptance/*.golden'` adds
+project-specific checks. `--protect-tests` also blocks direct test writes
+and fails the run if tests change indirectly. It cannot undo shell commands.
+
+`--save-tool-output` keeps large redacted command and external tool results
+in the session. The model can use `read` or `search` on a saved result if
+you allow those tools. Treat session files as private. See
+[run controls](docs/contract.md#run-controls) for storage and detection limits.
 
 ### Checking shell commands
 

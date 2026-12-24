@@ -28,6 +28,7 @@ from typing import Any, Literal, cast
 
 from nare import mcp_defer as deferral
 from nare.accounting import Prices, finite_number, turn_usage
+from nare.activity import RepetitionCheck, TestMonitor
 from nare.caller_tools import Tool, external_tools
 from nare.capacity import Change, Grant, RouteLimiter
 from nare.commands import CommandCheck, CommandSeries
@@ -52,6 +53,7 @@ from nare.corrections import (
     CORRECTION_LEAD,
     SCHEMA_CORRECTIONS_DEFAULT,
     charge,
+    charged_by_kind,
     check_max_corrections,
     correction_text,
     record,
@@ -373,6 +375,8 @@ def budget_record(
     if max_corrections is not None:
         record["schema_corrections"] = max_corrections
         record["used_schema_corrections"] = s.schema_corrections
+        if s.separate_corrections:
+            record["corrections_by_kind"] = charged_by_kind(s)
     if max_cutoffs is not None:
         record["cutoffs"] = max_cutoffs
     if cutoffs_from is not None:
@@ -1156,6 +1160,9 @@ async def _with_retries(
     """
     classify = getattr(transport, "transient", None) or transient
     markers: tuple[str, ...] = getattr(transport, "capacity_markers", ())
+    statuses: tuple[int, ...] = getattr(
+        transport, "capacity_statuses", (CAPACITY_STATUS,)
+    )
     limiter = capacity.limiter if capacity is not None else None
 
     async def admitted() -> Reply:
@@ -1173,7 +1180,10 @@ async def _with_retries(
         except Exception as exc:
             if capacity is not None:
                 refusal = capacity_refusal(
-                    exc, markers, emitted=emitted is not None and emitted.any
+                    exc,
+                    markers,
+                    emitted=emitted is not None and emitted.any,
+                    statuses=statuses,
                 )
                 if refusal is not None:
                     if limiter is not None:
@@ -1197,7 +1207,7 @@ async def _with_retries(
                         s.capacity_wait += wait
                         event = Event(
                             "progress",
-                            f"capacity refusal (HTTP {CAPACITY_STATUS}, "
+                            f"capacity refusal (HTTP {refusal.status}, "
                             f"{refusal.marker}); queued {queued} for {wait:g}s, "
                             "then resent unchanged",
                             {
@@ -1207,7 +1217,7 @@ async def _with_retries(
                                     "waited": queued_wait,
                                     "refusals": capacity.refused,
                                     "refusals_limit": capacity.max_refusals,
-                                    "status": CAPACITY_STATUS,
+                                    "status": refusal.status,
                                     "reason": refusal.marker,
                                 }
                             },
@@ -2370,6 +2380,13 @@ async def step(
             # measurably slow because of it, and not before.
             refused = False
             for call in reply.tool_calls:
+                if s.status == "error":
+                    results.append(
+                        tool_result(
+                            call.id, "Skipped after the run stopped.", is_error=True
+                        )
+                    )
+                    continue
                 if summary or wrapup:
                     results.append(
                         tool_result(
@@ -2435,7 +2452,23 @@ async def step(
                     on_outcome=partial(outcomes.__setitem__, call.id),
                     on_bash=commands.ran if commands else None,
                 )
-                if decision:
+                if policy.repetitions:
+                    policy.repetitions.completed(s, to_run, result)
+                if (
+                    policy.monitor
+                    and (
+                        to_run.name == "bash"
+                        or to_run.name in policy.external
+                        or to_run.name in {"edit", "write"}
+                    )
+                    and policy.replaced_root() is None
+                ):
+                    await policy.monitor.check(s, to_run.id)
+                if decision and not (
+                    to_run.name == "read"
+                    and str(to_run.args.get("path", "")).startswith("nare-output:")
+                    and policy.saved_outputs is not None
+                ):
                     decision.completed(to_run, result, policy, s.evidence)
                     s.pending_removal = decision.single and not decision.removed
                     s.pending_setting = decision.missing_setting
@@ -2514,6 +2547,8 @@ async def step(
     # The calls after a replacement were refused by dispatch; the run ends with
     # the turn that saw it.
     if stop_for_replaced_root(s, policy):
+        return s
+    if s.status == "error":
         return s
     if unfinished and corrected:
         # Merged into the tool results just kept, so the turn stays well formed.
@@ -2733,7 +2768,13 @@ async def _run(
     source = "flag"
     discover_prices = getattr(transport, "prices", None)
     try:
-        if window is None:
+        settings = getattr(transport, "generation_settings", None)
+        capabilities = await settings(window) if settings is not None else None
+        if capabilities is not None:
+            limit = capabilities["context_window"]
+            if limit and (window is None or limit < window):
+                source, window = "backend", limit
+        elif window is None:
             window = await transport.context_window()
             source = "backend"
         if prices is None and discover_prices is not None:
@@ -2766,10 +2807,11 @@ async def _run(
             "progress",
             f"context window {window} ({source})",
             {
+                **({"capabilities": capabilities} if capabilities is not None else {}),
                 "context_window": {
                     "tokens": window,
                     "source": source,
-                }
+                },
             },
         )
     )
@@ -2923,7 +2965,11 @@ async def _run(
                             reads,
                             commands=commands,
                             decision=decision,
-                            shared_window=context_window is not None,
+                            shared_window=context_window is not None
+                            or bool(
+                                capabilities
+                                and capabilities.get("window_kind") == "combined"
+                            ),
                             require_answer=require_answer,
                             sums=sums,
                             work=work,
@@ -2958,7 +3004,11 @@ async def _run(
                         reads=reads,
                         commands=commands,
                         decision=decision,
-                        shared_window=context_window is not None,
+                        shared_window=context_window is not None
+                        or bool(
+                            capabilities
+                            and capabilities.get("window_kind") == "combined"
+                        ),
                         require_answer=require_answer,
                         sums=sums,
                         work=work,
@@ -3024,6 +3074,19 @@ async def _run(
                         f"Type `continue` for up to {max_turns} more."
                     )
                     session.events.append(Event("error", session.error))
+        if (
+            policy.monitor
+            and session.status != "working"
+            and session.stop_reason != "test_changes"
+            and policy.replaced_root() is None
+        ):
+            await policy.monitor.check(session)
+        if session.status != "working" and session.test_changes:
+            changes = session.test_changes
+            details = ", ".join(f"{c['change']} {c['path']}" for c in changes)
+            session.events.append(
+                Event("progress", f"Test changes: {details}", {"test_changes": changes})
+            )
         while session.events:
             yield session.events.pop(0)
 
@@ -3051,6 +3114,12 @@ async def run(
     require_reads: int = 0,
     require_commands: bool = False,
     require_decision: bool = False,
+    separate_corrections: bool = False,
+    max_tool_repeats: int | None = None,
+    report_test_changes: bool = False,
+    test_patterns: Sequence[str] = (),
+    protect_tests: bool = False,
+    save_tool_output: bool = False,
     require_answer: bool = False,
     verify: Check | None = None,
     require_unchanged: Sequence[str] = (),
@@ -3085,12 +3154,30 @@ async def run(
             )
     check_max_tool_calls(max_tool_calls)
     check_max_corrections(max_corrections)
+    if max_tool_repeats is not None and (
+        type(max_tool_repeats) is not int or max_tool_repeats < 2
+    ):
+        raise ValueError("max_tool_repeats must be an integer of at least 2")
+    session.separate_corrections = separate_corrections
     check_max_cutoffs(max_cutoffs)
     check_compaction(compaction)
     check_compaction_point(compaction_trigger, compaction_target)
     # No policy: read-only tools, whatever approver is passed. Only an explicit
     # policy enables write, edit or bash; the approver gates what it allows.
     base = Policy(tools=READ_ONLY_TOOLS) if policy is None else policy
+    monitor = None
+    if isinstance(test_patterns, str) or not all(
+        isinstance(p, str) and p for p in test_patterns
+    ):
+        raise ValueError("test_patterns takes a sequence of nonempty globs")
+    if report_test_changes or protect_tests or test_patterns:
+        try:
+            monitor = await asyncio.to_thread(
+                TestMonitor, base, protect_tests, tuple(test_patterns)
+            )
+        except OSError as exc:
+            raise ValueError(f"could not snapshot test files: {exc}") from exc
+    session.test_changes = [] if monitor else None
     approver = approve_all if approve is None else approve
     reads = build_reads(
         require_reads,
@@ -3158,6 +3245,11 @@ async def run(
                 external=external,
                 pending=frozenset(),
                 defer_mcp=base.defer_mcp or mcp_defer,
+                repetitions=RepetitionCheck(max_tool_repeats)
+                if max_tool_repeats
+                else None,
+                monitor=monitor,
+                saved_outputs=session.tool_outputs if save_tool_output else None,
             )
             async with aclosing(
                 _run(

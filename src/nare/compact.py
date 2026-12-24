@@ -368,7 +368,12 @@ def compact(
             if at_target:
                 continue
             header = f"{PREFIX} {len(content)} chars of output from turn {turn}."
-            stub = header + (_OMITTED if is_external else _RERUN)
+            # Keep only handles that exist in this session, never instructions
+            # supplied by the tool. A one-use command might not be repeatable.
+            handle = next((ref for ref in s.tool_outputs if ref in content[:256]), None)
+            if handle:
+                header += f" Use read or search with path={handle}."
+            stub = header + (_OMITTED if is_external or handle else _RERUN)
             if len(stub) >= len(content) and not (image_input and "image" in block):
                 continue
             if is_external and len(content) < 256:

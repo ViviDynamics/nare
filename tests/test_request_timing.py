@@ -603,7 +603,16 @@ def test_contract_advertises_request_timing() -> None:
     assert entry["attempt"] == "the attempt that answered"
     assert entry["result_field"] == "request_timing"
     assert entry["result_per"] == "invocation"
-    assert set(entry["providers"]) == {"anthropic", "bedrock", "openai", "fake"}
+    assert set(entry["providers"]) == {
+        "anthropic",
+        "bedrock",
+        "openai",
+        "vanik",
+        "vanik-staging",
+        "fake",
+    }
+    # Streamed on the wire whatever --stream says, so every time is measured.
+    assert entry["providers"]["vanik"]["unstreamed"]["first_token_seconds"] is True
     assert entry["providers"]["openai"]["unstreamed"]["first_token_seconds"] is False
     assert entry["providers"]["openai"]["streamed"]["first_token_seconds"] is True
 

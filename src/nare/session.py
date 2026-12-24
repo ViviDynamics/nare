@@ -191,6 +191,8 @@ class Session:
     # corrections spent; every correction made, free or charged, with its
     # codes; the distinct errors earlier answers made; and the fewest errors a
     # failing answer has made. Cleared by reopen(), as schema_retried is.
+    # Run setting, reset on reopen. The log remains the source of truth.
+    separate_corrections: bool = False
     schema_corrections: int = 0
     schema_correction_log: list[dict[str, Any]] = field(default_factory=list)
     schema_errors_seen: list[str] = field(default_factory=list)
@@ -213,6 +215,9 @@ class Session:
     # Last successful read or write, separate from evidence of actual reads.
     # Hash path keys too, so an absolute host path need not enter the session.
     file_versions: dict[str, str] = field(default_factory=dict)
+    test_changes: list[dict[str, Any]] | None = None
+    # Redacted, bounded results. Handles never designate a path on disk.
+    tool_outputs: dict[str, str] = field(default_factory=dict)
     pending_setting: str | None = None
     pending_removal: bool = False
     # The bash calls a policy rule decided, as {tool_use_id, effect, patterns}
@@ -530,6 +535,11 @@ def dumps(s: Session) -> str:
     raw.pop("events")
     raw.pop("request")
     raw.pop("verification")
+    raw.pop("separate_corrections")
+    if raw["test_changes"] is None:
+        raw.pop("test_changes")
+    if not raw["tool_outputs"]:
+        raw.pop("tool_outputs")
     if raw["last_input_prefix"] is None:
         raw.pop("last_input_prefix")
         raw.pop("last_input_wire_chars")
@@ -577,6 +587,10 @@ def dumps(s: Session) -> str:
     for message in redacted[first:]:
         message["content"] = without_sent_thinking(message["content"])
     raw["messages"] = redacted
+    if "test_changes" in raw:
+        raw["test_changes"] = redact_value(raw["test_changes"])
+    if "tool_outputs" in raw:
+        raw["tool_outputs"] = redact_value(raw["tool_outputs"])
     raw["system"] = redact_value(raw["system"])
     raw["forked_from"] = redact_value(raw["forked_from"])
     raw["summaries"] = redact_value(raw["summaries"])
@@ -676,6 +690,25 @@ def loads(text: str) -> Session:
             raise TypeError("failure must be an object or null")
         if not isinstance(raw.get("started_at"), (str, type(None))):
             raise TypeError("started_at must be a string or null")
+        saved = raw.get("tool_outputs", {})
+        if not isinstance(saved, dict) or not all(
+            isinstance(k, str) and k.startswith("nare-output:") and isinstance(v, str)
+            for k, v in saved.items()
+        ):
+            raise TypeError("invalid saved tool output")
+        changes = raw.get("test_changes")
+        if changes is not None and (
+            not isinstance(changes, list)
+            or not all(
+                isinstance(item, dict)
+                and isinstance(item.get("path"), str)
+                and item.get("change") in ("created", "modified", "deleted")
+                and isinstance(item.get("tool_use_ids", []), list)
+                and all(isinstance(call, str) for call in item.get("tool_use_ids", []))
+                for item in changes
+            )
+        ):
+            raise TypeError("invalid test change record")
         loaded = raw.get("mcp_loaded", {})
         if not isinstance(loaded, dict) or not all(
             isinstance(k, str) and isinstance(v, str) for k, v in loaded.items()
@@ -747,6 +780,8 @@ def reopen(s: Session, text: str | None = None) -> None:
     # spent correction round would end on its first imperfect answer.
     s.schema_retried = False
     s.schema_corrections = 0
+    s.separate_corrections = False
+    s.test_changes = None
     s.schema_correction_log = []
     s.schema_errors_seen = []
     s.schema_fewest_errors = None
