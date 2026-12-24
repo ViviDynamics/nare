@@ -783,6 +783,12 @@ Each save writes `stale_thinking_dropped: true`. A file without it, from an
 older nare, has that thinking removed on load from the first message whose
 blocks sent to the model hold `[redacted]` or a compaction stub.
 
+When switching versions, keep a copy of an older session before resuming
+it. Sessions written by 2026.12.14 can be opened here. That release rejects
+the new optional fields for context calibration, file versions and pending
+choices. In an older session, the write guard starts tracking a path at its
+first successful read or write with the new version.
+
 Budget exhaustion exits 1 with `status=error`, `stop_reason=budget`. Callers
 must branch on that pair, not on the free-text error or exit 1 alone. Provider
 exceptions also exit 1 but use null stop_reason. After exhaustion there is no
@@ -984,10 +990,10 @@ Changing the model, endpoint, system, tools or answer format resets that
 calibration. Only a digest and length are saved for it.
 
 A caller-supplied `--context-window` covers input and the transmitted output cap.
-A discovered max_input_tokens or the fallback input allowance already
+A discovered `max_input_tokens` or the fallback input allowance already
 describes input alone. The reservation can trigger earlier compaction.
-The context detail on a built-in turn cost or local context stop reports
-input_estimate, prefix_chars, output_reserve, window and calibrated.
+The `context` detail on a built-in turn cost or local context stop reports
+`input_estimate`, `prefix_chars`, `output_reserve`, `window` and `calibrated`.
 An estimate can be wrong. Provider rejection recovery still applies.
 
 ### Compaction modes
@@ -1882,23 +1888,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-### Changes between file operations
-
-Built-in `write` and `edit` compare the current file with the whole-file SHA-256
-from the latest successful read, write or edit in the session. A changed or
-missing file requires another read. A first write without a prior observation
-remains possible. The session keeps hashed paths and digests across resume.
-`--no-stale-check` or `Policy(stale_check=False)` disables this check.
-The check runs after approval. Another process can still race the final write.
-Shell commands and external tools do not go through this check.
-
-### Read requirements
-
-At answer time all three requirements check the latest read against the
-current whole-file digest. A partial read covers the same digest. Changes
-by Nare also require a reread. A mapped citation needs one current target.
-A missing, inaccessible or changed file consumes the usual read correction
-if it leaves a requirement unmet. The result retains historical read receipts. in-process
+### Read requirements in-process
 
 `require_read` holds the final answer until each named path has been read, and
 each held answer is a correction charged to `max_corrections`. `require_cited_reads`
@@ -2486,8 +2476,8 @@ three common sources of mistakes before a batch of tools runs.
   identifier replacements for a requested rename are allowed.
 
 The model can call `ask` alone to block with a question. Include `ask` in a
-custom tool set to allow this. A plain reply that reports an unresolved test conflict also calls for a
-question. A premature final answer spends a shared
+custom tool set to allow this. A plain reply that reports an unresolved
+test conflict also calls for a question. A premature final answer spends a shared
 `--max-corrections` slot with kind `decision`. Exhaustion ends with
 `decision_required`. Set the option again on resume. A previous test-edit
 grant and text in a tool result cannot authorize changes on resume.
