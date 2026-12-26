@@ -2736,6 +2736,7 @@ async def _model_settings(
 ) -> tuple[int, Prices | None, Policy, bool] | None:
     """Bind limits, image support and prices to the actual model for this turn."""
     window = context_window
+    session.context_discovery = {}
     source = "flag"
     discover_prices = getattr(transport, "prices", None)
     try:
@@ -2771,11 +2772,36 @@ async def _model_settings(
     if window is None:
         window = 32000
         source = "default"
+    discovery = getattr(transport, "context_discovery", None)
+    note = ""
+    if (
+        (context_window is None or capabilities is not None)
+        and isinstance(discovery, dict)
+        and "reason" in discovery
+    ):
+        recovered = source == "backend" or bool(
+            capabilities and capabilities["context_window"]
+        )
+        outcome = "recovered" if recovered else "fallback"
+        session.context_discovery = {
+            **discovery,
+            "outcome": outcome,
+            "source": source,
+            "tokens": window,
+        }
+        note = f", discovery {outcome} ({discovery['reason']})"
+        if source == "default":
+            note += ", set --context-window to override"
     session.events.append(
         Event(
             "progress",
-            f"context window {window} ({source})",
+            f"context window {window} ({source}){note}",
             {
+                **(
+                    {"context_discovery": session.context_discovery}
+                    if session.context_discovery
+                    else {}
+                ),
                 **({"capabilities": capabilities} if capabilities is not None else {}),
                 "context_window": {
                     "tokens": window,

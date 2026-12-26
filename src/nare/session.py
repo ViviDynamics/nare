@@ -282,6 +282,10 @@ class Session:
     events: list[Event] = field(default_factory=list, compare=False)
     # Only new_session and reopen supply the instruction for this invocation.
     request: str | None = field(default=None, init=False, repr=False, compare=False)
+    # Metadata belongs to the current invocation and transport.
+    context_discovery: dict[str, Any] = field(
+        default_factory=dict, init=False, compare=False
+    )
     # Selection is opt-in per invocation, never inherited on resume.
     routing: list[dict[str, Any]] = field(
         default_factory=list, init=False, compare=False
@@ -561,6 +565,7 @@ def dumps(s: Session) -> str:
     raw.pop("request")
     raw.pop("verification")
     raw.pop("routing")
+    raw.pop("context_discovery")
     raw.pop("separate_corrections")
     if raw["test_changes"] is None:
         raw.pop("test_changes")
@@ -782,6 +787,7 @@ def reopen(s: Session, text: str | None = None) -> None:
     s.request = text
     s.verification = {}
     s.routing = []
+    s.context_discovery = {}
     calls = unanswered(s.messages)
     if calls:
         # Whether the call ran is unknown: the model is told so, and checks.

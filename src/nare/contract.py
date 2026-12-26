@@ -819,6 +819,12 @@ def describe() -> dict[str, Any]:
         # puts on the final usage chunk instead (only from a response carrying
         # x-litellm-* headers). A reported cost is never estimated; with none,
         # prices estimate it, and with no prices it is null.
+        "context_discovery": {
+            "outcomes": ["recovered", "fallback"],
+            "max_attempts": 2,
+            "fallback_tokens": 32000,
+            "cache_failures": False,
+        },
         "partial_usage": {
             "missing_counters": "usage.incomplete",
             "known_subtotal": "usage.known_cost",

@@ -442,6 +442,10 @@ class OpenAITransport:
         and learns from refusals."""
         return None
 
+    @property
+    def context_discovery(self) -> dict[str, Any]:
+        return self._metadata.discovery
+
     async def context_window(self) -> int | None:
         return await self._metadata.context_window()
 

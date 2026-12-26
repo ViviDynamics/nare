@@ -7,6 +7,7 @@ normalization. Everything above it is the loop, the tools, approval, and events.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import os
@@ -707,10 +708,62 @@ def _dollars(raw: str | float) -> float | None:
     return cost if math.isfinite(cost) and cost >= 0 else None
 
 
-# Discovered model info per (gateway, model), for the whole process. A failed
-# lookup is stored as {} too, so a gateway that is down costs one timeout per
-# process, not one per transport.
+# Share successful discovery across transports. A miss belongs to one lookup.
 _DISCOVERED: dict[tuple[str, str], dict[str, Any]] = {}
+
+
+def model_window(value: Any) -> int | None:
+    return value if type(value) is int and value > 0 else None
+
+
+async def discover_model(
+    client: httpx2.AsyncClient,
+    url: str,
+    headers: dict[str, str],
+    *,
+    vanik: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Retry a transient metadata GET once. Never include URLs, bodies or
+    exception text in diagnostics. A long Retry-After means fall back now."""
+    report: dict[str, Any] = {}
+    for attempt in (1, 2):
+        report["attempts"] = attempt
+        delay = 0.1
+        try:
+            response = await client.get(url, headers=headers, timeout=5.0)
+        except ValueError:
+            report["reason"] = "invalid"
+            break
+        except httpx2.HTTPError as exc:
+            failure = transient(exc)
+            report["reason"] = failure.reason if failure else "network"
+            if not failure:
+                break
+        else:
+            try:
+                data = response.json()
+            except ValueError:
+                data = None
+            if response.is_success:
+                if isinstance(data, dict):
+                    return data, report
+                report["reason"] = "invalid"
+                break
+            status = response.status_code
+            report["reason"] = f"HTTP {status}"
+            if status not in RETRY_STATUSES:
+                break
+            if vanik and isinstance(data, dict) and data.get("retriable") is False:
+                break
+            hint = response.headers.get("retry-after")
+            if hint is not None:
+                seconds = retry_after_seconds(hint)
+                if seconds is None or seconds > 1:
+                    break
+                delay = max(delay, seconds)
+        if attempt == 1:
+            await asyncio.sleep(delay)
+    return {}, report
 
 
 class ModelMetadata:
@@ -727,48 +780,49 @@ class ModelMetadata:
         self.base_url = base_url
         self.model = model
         self.headers = headers
-        self.info: dict[str, Any] = {}
+        self.discovery: dict[str, Any] = {}
+        self._for_prices: dict[str, Any] | None = None
 
-    async def load(self) -> None:
+    async def load(self) -> dict[str, Any]:
+        self.discovery = {}
         if self.base_url is None:
-            return
+            return {}
         base = self.base_url.rstrip("/").removesuffix("/v1")
         key = (base, self.model)
-        if key not in _DISCOVERED:
-            _DISCOVERED[key] = await self._fetch(base)
-        self.info = _DISCOVERED[key]
-
-    async def _fetch(self, base: str) -> dict[str, Any]:
-        try:
-            response = await self.client.get(
-                f"{base}/v1/model/info", headers=self.headers, timeout=5.0
-            )
-            response.raise_for_status()
-            for entry in response.json().get("data", []):
-                if entry.get("model_name") == self.model:
+        if key in _DISCOVERED:
+            return _DISCOVERED[key]
+        data, self.discovery = await discover_model(
+            self.client, f"{base}/v1/model/info", self.headers
+        )
+        entries = data.get("data")
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("model_name") == self.model:
                     info = entry.get("model_info")
                     if isinstance(info, dict):
+                        if model_window(info.get("max_input_tokens")) is not None:
+                            _DISCOVERED[key] = info
                         return info
-            raise ValueError("model info missing/invalid")
-        except (httpx2.HTTPError, ValueError, TypeError, AttributeError) as exc:
-            logging.getLogger(__name__).warning(
-                "context window discovery failed: %s", exc
-            )
-            return {}
+        return {}
 
     async def context_window(self) -> int | None:
-        await self.load()
-        value = self.info.get("max_input_tokens")
-        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-            return value
-        if self.base_url is not None:
-            logging.getLogger(__name__).warning("context window missing/invalid")
-        return None
+        # The loop asks for prices immediately afterwards. Share even a miss
+        # with that call, but always allow the next window lookup to recover.
+        self._for_prices = await self.load()
+        window = model_window(self._for_prices.get("max_input_tokens"))
+        if window is None and self.base_url is not None:
+            self.discovery.setdefault("reason", "invalid")
+            logging.getLogger(__name__).warning(
+                "context window discovery failed (%s)", self.discovery["reason"]
+            )
+        return window
 
     async def prices(self) -> Prices | None:
         from nare.accounting import Prices
 
-        await self.load()
+        info, self._for_prices = self._for_prices, None
+        if info is None:
+            info = await self.load()
         values: dict[str, float] = {}
         for category, key in (
             ("input", "input_cost_per_token"),
@@ -776,7 +830,7 @@ class ModelMetadata:
             ("cache_read", "cache_read_input_token_cost"),
             ("cache_write", "cache_creation_input_token_cost"),
         ):
-            value = self.info.get(key)
+            value = info.get(key)
             if value is None and category.startswith("cache_"):
                 continue
             if (

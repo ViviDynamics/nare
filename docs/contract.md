@@ -2540,11 +2540,21 @@ probe skips continuation. The report includes available limits without
 printing raw provider errors or credentials. Exit 1 means at least one
 model failed. Bad arguments exit 2.
 
-The Vanik providers look up the encoded model ID under `/models/` once
-per client. The `capabilities` progress detail records advertised limits,
+OpenAI-compatible and Anthropic gateways share successful context
+lookups by gateway and model. The Vanik providers look up the encoded
+model ID under `/models/` and cache successful limits per client. The `capabilities` progress detail records advertised limits,
 requested settings and sent settings. Missing model metadata leaves
 caller limits in effect. A discovered combined context window reserves
 the requested output allowance after clamping it to the published limit.
+
+A transient model metadata failure can trigger one more GET after 100 ms.
+A longer numeric Retry-After up to one second sets the delay. Longer or
+unrecognized hints and explicit Vanik refusals skip this retry. These
+lookups never count as model turns or paid retries. A failed lookup can
+use the caller's limit or 32,000 tokens and is retried on the next run.
+When a lookup recovers or falls back, progress and the JSON result carry
+`context_discovery` with the outcome, reason, attempt count, effective source
+and tokens. No provider response bodies are included.
 
 ## Decision checks
 
@@ -3005,9 +3015,9 @@ The anthropic and bedrock rails name the SDK's errors by the same walk of the
 cause chain, so a status there is the one the SDK raised with, and an
 `overloaded_error` sent mid-stream is `overloaded` with `status` null. A
 failure of the context window or price discovery at startup is reported the
-same way, with `constrained` false and `attempts` 1 (discovery is never
-resent, so `transient` there only names the kind); one that nothing names has
-no record, since discovery also parses what came back.
+same way if a transport raises, with `constrained` false and `attempts` 1.
+Built-in best-effort metadata GETs report their own attempts under
+[model discovery](#model-discovery).
 
 The record holds an enum, a status code, two booleans and a count: never a
 response body, a header, the error text or a credential. `failure` is null on

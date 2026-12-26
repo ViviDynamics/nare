@@ -37,6 +37,8 @@ from nare.transport import (
     ProviderStatusError,
     Reply,
     Transient,
+    discover_model,
+    model_window,
     transient,
 )
 from nare.transport.openai import OpenAITransport
@@ -168,22 +170,22 @@ class VanikTransport(OpenAITransport):
 
     async def _model_info(self) -> dict[str, Any]:
         # Keep discovery local to this client, including its deployment and key.
-        if self._limits is None:
-            try:
-                response = await self._client.get(
-                    f"{self._base_url}/models/{quote(self.model, safe='')}",
-                    headers={"authorization": f"Bearer {self._key}"},
-                    timeout=5.0,
-                )
-                response.raise_for_status()
-                data = response.json()
-                if isinstance(data, dict) and data.get("id", self.model) == self.model:
-                    self._limits = data
-            except (httpx2.HTTPError, ValueError):
-                pass
-            if self._limits is None:
-                self._limits = {}
-        return self._limits
+        if self._limits is not None:
+            self._metadata.discovery = {}
+            return self._limits
+        data, self._metadata.discovery = await discover_model(
+            self._client,
+            f"{self._base_url}/models/{quote(self.model, safe='')}",
+            {"authorization": f"Bearer {self._key}"},
+            vanik=True,
+        )
+        if data.get("id", self.model) != self.model:
+            data = {}
+        if model_window(data.get("context_window")) is not None:
+            self._limits = data
+        else:
+            self._metadata.discovery.setdefault("reason", "invalid")
+        return data
 
     async def generation_settings(self, window: int | None) -> dict[str, Any]:
         data = await self._model_info()
@@ -211,7 +213,7 @@ class VanikTransport(OpenAITransport):
             and "max" in efforts
         ):
             self.effort = "max"
-        context = await self.context_window()
+        context = model_window(data.get("context_window"))
         return {
             "source": "models" if data else None,
             "context_window": context,
@@ -226,8 +228,7 @@ class VanikTransport(OpenAITransport):
         }
 
     async def context_window(self) -> int | None:
-        value = (await self._model_info()).get("context_window")
-        return value if type(value) is int and value > 0 else None
+        return model_window((await self._model_info()).get("context_window"))
 
     async def prices(self) -> Prices | None:
         return None

@@ -546,6 +546,10 @@ class AnthropicTransport:
                 "words or whole answers. Use --provider openai for this model."
             )
 
+    @property
+    def context_discovery(self) -> dict[str, Any]:
+        return self._metadata.discovery
+
     async def context_window(self) -> int | None:
         return await self._metadata.context_window()
 
