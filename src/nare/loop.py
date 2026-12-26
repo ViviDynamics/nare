@@ -476,8 +476,10 @@ def check_budget(s: Session) -> bool:
     if usd_limit is not None:
         if s.usage.cost is None:
             reasons.append(
-                "--budget-usd cannot be enforced: cost for this backend is unknown; "
-                "set NARE_PRICE_IN and NARE_PRICE_OUT"
+                "--budget-usd cannot be enforced: provider usage is incomplete"
+                if s.usage.incomplete
+                else "--budget-usd cannot be enforced: cost for this backend is "
+                "unknown; set NARE_PRICE_IN and NARE_PRICE_OUT"
             )
         elif s.usage.cost >= usd_limit:
             reasons.append(
@@ -1149,8 +1151,8 @@ async def _with_retries(
 ) -> Reply:
     """One model request, resent on a transient failure within the budget.
 
-    A failed attempt left nothing behind: the turn, usage and transcript are
-    only written once a reply arrives, and the messages resent are the same
+    Only a reply adds a turn to the transcript. After visible output a
+    failed stream has unknown usage. The messages resent are the same
     ones, so a caching backend still finds its prefix. A failure that is not
     transient, or that outlives the budget, is raised as it came.
 
@@ -1181,7 +1183,15 @@ async def _with_retries(
     while True:
         try:
             return await admitted()
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
+            if emitted is not None and emitted.any:
+                s.usage += Usage(cost=None, incomplete=True)
+                # A new paid attempt would bypass the USD guard between turns.
+                if "usd" in s.budget and isinstance(exc, Exception):
+                    _record_failure(exc, classify(exc), constrained, made + 1)
+                    raise
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             if capacity is not None:
                 refusal = capacity_refusal(
                     exc,

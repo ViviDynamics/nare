@@ -268,6 +268,8 @@ async def trial(
             duration_s=round(time.monotonic() - started, 3),
             cost=usage.cost,
             cost_estimated=usage.estimated,
+            usage_incomplete=usage.incomplete,
+            known_cost=usage.known_cost,
             retries=session.retries,
             judge_attempt_costs=[],
             error_cause=error,

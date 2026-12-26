@@ -762,9 +762,13 @@ override discovered model-info prices. With neither, cost is unknown. Token cate
 is zero. Anthropic reports uncached input, cache reads and cache creation
 separately. Completion/reasoning tokens reported in output are not counted
 again as a separate category. The cumulative total is the sum of all four token
-fields, not the last turn and not the size of the stored transcript. Missing
-provider counters normalize to zero; this is reported accounting, not proof of
-a strict cap when a provider omits usage.
+fields. Missing or invalid required counters and interrupted streams set
+`usage.incomplete` to true. Counts then include only observed tokens and
+cannot establish a strict token cap. A final reported charge still wins,
+including an explicit zero. Without that receipt, incomplete counts cannot
+be priced. The cumulative `cost` and `used_usd` stay null and a positive
+known subtotal appears separately as `usage.known_cost`. A USD budget
+prevents another paid turn when the total is unknown.
 
 Every result carries `budget`: configured `tokens` and/or `usd` limits (keys
 absent when unset), plus `used_tokens` and `used_usd` (null when cost is unknown),
@@ -2862,8 +2866,8 @@ attempt's text has already gone out as `progress`, and the `retry` event marks
 where the next attempt's text starts. When the budget is spent, already
 emitted progress and completed transcript turns remain available; incomplete
 tool arguments are never dispatched, and an incomplete assistant turn is not
-saved as a completed turn. Usage that the provider did not report cannot be recovered or
-invented; the saved accounting includes completed replies only. Callers capture
+saved as a completed turn. A stream abandoned after emitting progress marks
+usage incomplete. Under a USD budget that also prevents an automatic resend. Callers capture
 JSONL to retain live progress and can resume the completed transcript explicitly.
 Schema-valid output from previous completed replies remains available.
 

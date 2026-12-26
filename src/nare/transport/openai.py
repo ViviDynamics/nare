@@ -141,14 +141,19 @@ def usage_from(raw: dict[str, Any] | None) -> Usage:
     here. Leaving them in would inflate every cost a caller records, and
     silently: the number would simply be too big.
     """
-    if not raw:
-        return Usage()
-    cached = int((raw.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
-    prompt = int(raw.get("prompt_tokens") or 0)
+    if not isinstance(raw, dict):
+        return Usage(incomplete=True)
+    details = raw.get("prompt_tokens_details") or {}
+    cached = details.get("cached_tokens", 0) if isinstance(details, dict) else None
+    prompt, completion = raw.get("prompt_tokens"), raw.get("completion_tokens")
+    complete = all(type(n) is int and n >= 0 for n in (prompt, completion, cached))
+    prompt = prompt if type(prompt) is int and prompt >= 0 else 0
+    cached = cached if type(cached) is int and cached >= 0 else 0
     return Usage(
         input=max(prompt - cached, 0),
-        output=int(raw.get("completion_tokens") or 0),
+        output=completion if type(completion) is int and completion >= 0 else 0,
         cache_read=cached,
+        incomplete=not complete or cached > prompt,
     )
 
 
@@ -742,7 +747,14 @@ class OpenAITransport:
             reply = replace(reply, timing=clock.timing())
             if looped:
                 # The stop was ours, so the provider's finish reason says nothing.
-                reply = replace(reply, stop_reason="repetition")
+                # A rolling snapshot (even one carrying cost=0) is not the
+                # final receipt. The stream was closed before it finished.
+                reply = replace(
+                    reply,
+                    stop_reason="repetition",
+                    cost=None,
+                    usage=replace(reply.usage, incomplete=True),
+                )
         yield reply
 
     def _frame_failure(

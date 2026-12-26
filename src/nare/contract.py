@@ -819,6 +819,12 @@ def describe() -> dict[str, Any]:
         # puts on the final usage chunk instead (only from a response carrying
         # x-litellm-* headers). A reported cost is never estimated; with none,
         # prices estimate it, and with no prices it is null.
+        "partial_usage": {
+            "missing_counters": "usage.incomplete",
+            "known_subtotal": "usage.known_cost",
+            "estimate_incomplete_usage": False,
+            "unknown_total": None,
+        },
         "reported_cost": {
             "proxy": "litellm",
             "headers": ["x-litellm-response-cost", "x-litellm-response-cost-original"],

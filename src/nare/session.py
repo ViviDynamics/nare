@@ -96,6 +96,10 @@ class Usage:
     cache_write: int = 0
     cost: float | None = 0.0
     estimated: bool = False
+    # A stopped stream or an absent token receipt. Keep any observed counts
+    # but never infer a price from them. known_cost is a subtotal, not a bill.
+    incomplete: bool = False
+    known_cost: float | None = None
 
     @property
     def total_tokens(self) -> int:
@@ -115,23 +119,36 @@ class Usage:
             + math.ceil(self.cache_read * cache_read_weight)
         )
 
+    def record(self) -> dict[str, Any]:
+        """Keep the usual shape when all counts and costs are present."""
+        raw = asdict(self)
+        if not self.incomplete:
+            raw.pop("incomplete")
+        if self.known_cost is None:
+            raw.pop("known_cost")
+        return raw
+
     def wire(self) -> dict[str, Any]:
-        """The usage object of a result line or an event: the counters plus
-        `total`, the number --budget-tokens counts. The session file keeps the
-        counters alone, so its shape is unchanged.
-        """
-        return {**asdict(self), "total": self.total_tokens}
+        return {**self.record(), "total": self.total_tokens}
 
     def __add__(self, other: Usage) -> Usage:
+        total = None
+        subtotal = None
+        if self.cost is not None and other.cost is not None:
+            total = self.cost + other.cost
+        else:
+            subtotal = (self.cost or self.known_cost or 0) + (
+                other.cost or other.known_cost or 0
+            )
         return Usage(
             input=self.input + other.input,
             output=self.output + other.output,
             cache_read=self.cache_read + other.cache_read,
             cache_write=self.cache_write + other.cache_write,
             estimated=self.estimated or other.estimated,
-            cost=(self.cost + other.cost)
-            if self.cost is not None and other.cost is not None
-            else None,
+            cost=total,
+            incomplete=self.incomplete or other.incomplete,
+            known_cost=subtotal or None,
         )
 
 
@@ -539,6 +556,7 @@ def dumps(s: Session) -> str:
     edit. The live session keeps its thinking.
     """
     raw = asdict(s)
+    raw["usage"] = s.usage.record()
     raw.pop("events")
     raw.pop("request")
     raw.pop("verification")
