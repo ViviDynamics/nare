@@ -3517,7 +3517,9 @@ file in pages, in any order. Only contiguous coverage from the first byte to
 the end counts, and ranges from different digests never combine. A targeted
 `edit` may change a unique passage after a partial read. That edit does not
 grant permission to overwrite the remaining unseen text. A first write without
-a prior observation remains possible. The session keeps hashed paths and digests across resume.
+a prior observation remains possible. The session keeps hashed paths, digests
+and coverage across resume. A digest saved before coverage was tracked
+requires a fresh complete read before a whole-file replacement.
 `--no-stale-check` or `Policy(stale_check=False)` disables this check.
 The check runs after approval. Another process can still race the final write.
 Shell commands and external tools do not go through this check.

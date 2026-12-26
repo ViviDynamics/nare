@@ -287,8 +287,13 @@ class _Version:
         self.versions[self.alias] = self.key
 
     @property
-    def partial(self) -> str:
-        return "partial:" + self.key
+    def coverage(self) -> str:
+        return "coverage:" + self.key
+
+    @property
+    def complete(self) -> bool:
+        # Old session files kept the digest of even a one-line read.
+        return self.versions.get(self.coverage) == "full"
 
     def observe(self, record: Evidence) -> None:
         """A new digest invalidates every page of the previous version."""
@@ -298,9 +303,9 @@ class _Version:
             # An empty page cannot refresh a stale file or rebind an alias.
             return
         self.remember(digest)
-        if previous == digest and self.partial not in self.versions:
+        if previous == digest and self.complete:
             return  # An additional page cannot invalidate an already full read.
-        old = self.versions.get(self.partial) if previous == digest else None
+        old = self.versions.get(self.coverage) if previous == digest else None
         ranges = list(old) if isinstance(old, list) else []
         if span is not None:
             ranges.append([span["start"], span["end"]])
@@ -310,10 +315,9 @@ class _Version:
                 merged[-1][1] = max(merged[-1][1], end)
             else:
                 merged.append([start, end])
-        if size == 0 or merged == [[0, size]]:
-            self.versions.pop(self.partial, None)
-        else:
-            self.versions[self.partial] = merged
+        self.versions[self.coverage] = (
+            "full" if size == 0 or merged == [[0, size]] else merged
+        )
 
     def verify(self, *, replacing: bool = False) -> None:
         if not self.check:
@@ -327,7 +331,7 @@ class _Version:
                 "Read it again before changing it and preserve unrelated changes."
             )
 
-        if replacing and self.partial in self.versions:
+        if replacing and previous is not None and not self.complete:
             raise ValueError(
                 f"Only part of {self.given} was read. Read the entire current "
                 "file before replacing it, or use edit for a targeted change."
@@ -344,12 +348,11 @@ def _save(
     if version:
         # Do not credit a concurrent writer's bytes to this tool.
         version.remember(hashlib.sha256(data).hexdigest())
-        if replacing:
-            version.versions.pop(version.partial, None)
-        elif version.partial in version.versions:
-            # An exact edit may shift every byte after it. It did not reveal
-            # the rest of this file to the model.
-            version.versions[version.partial] = []
+        # A targeted edit may shift all existing ranges. Only a previously
+        # complete view, or writing the entire file, establishes full coverage.
+        version.versions[version.coverage] = (
+            "full" if replacing or version.complete else []
+        )
 
 
 def write_file(path: str, content: str, *, version: _Version | None = None) -> str:

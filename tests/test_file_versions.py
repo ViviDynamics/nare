@@ -299,3 +299,33 @@ async def test_empty_file_still_counts_and_can_be_replaced(tmp_path: Path) -> No
         policy,
     )
     assert (tmp_path / "app").read_text() == "new"
+
+
+async def test_resume_without_coverage_requires_read_before_replacement(
+    tmp_path: Path,
+) -> None:
+    f = tmp_path / "app"
+    f.write_text("owner=B\nflag=0\n")
+    policy = Policy(root=tmp_path)
+    s = new_session("change")
+    read = tool_reply("read", {"path": "app", "offset": 1})
+    await drive(s, FakeProvider([read, text_reply("ok")]), policy)
+    raw = json.loads(dumps(s))
+    # Legacy records saved only the target digest and alias binding.
+    raw["file_versions"] = {
+        k: v
+        for k, v in raw["file_versions"].items()
+        if ":" not in k or k.startswith("alias:")
+    }
+    s = loads(json.dumps(raw))
+    reopen(s, "apply")
+    write = tool_reply("write", {"path": "app", "content": "new"})
+    await drive(s, FakeProvider([read, write, text_reply("ok")]), policy)
+    assert f.read_text() == "owner=B\nflag=0\n"
+    reopen(s, "read all")
+    await drive(
+        s,
+        FakeProvider([tool_reply("read", {"path": "app"}), write, text_reply("ok")]),
+        policy,
+    )
+    assert f.read_text() == "new"
