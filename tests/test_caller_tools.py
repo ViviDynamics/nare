@@ -505,7 +505,7 @@ async def test_a_cancelled_command_tool_is_killed(tmp_path: Path) -> None:
     )
     task = asyncio.create_task(lookup_tool.call({"id": 1}))
     for _ in range(200):
-        if pid_file.exists():
+        if pid_file.exists() and pid_file.read_text():
             break
         await asyncio.sleep(0.02)
     pid = int(pid_file.read_text())
