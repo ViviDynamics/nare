@@ -798,7 +798,13 @@ older nare, has that thinking removed on load from the first message whose
 blocks sent to the model hold `[redacted]` or a compaction stub.
 
 When switching versions, keep a copy of an older session before resuming
-it. Sessions written by 2026.12.14 can be opened here. That release rejects
+it. To preserve the original, use
+[`--resume old.json --fork --session new.json`](#forking-a-saved-session).
+This build reads sessions from 2026.12.17. That release cannot reopen a
+session containing `usage.incomplete` or `usage.known_cost`. If you switch
+back to 2026.12.17, resume the original file.
+
+Sessions written by 2026.12.14 can be opened here. That release rejects
 the new optional fields for context calibration, file versions and pending
 choices. In an older session, the write guard starts tracking a path at its
 first successful read or write with the new version.
