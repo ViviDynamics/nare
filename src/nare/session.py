@@ -21,6 +21,9 @@ from nare.events import REDACTED, Event, redact_value
 
 SESSION_VERSION = 1
 
+# Target digests, alias bindings and merged byte ranges for partial reads.
+FileVersions = dict[str, str | list[list[int]]]
+
 Status = Literal["working", "blocked", "done", "error"]
 Role = Literal["user", "assistant"]
 
@@ -214,7 +217,7 @@ class Session:
     evidence: list[dict[str, Any]] = field(default_factory=list)
     # Last successful read or write, separate from evidence of actual reads.
     # Hash path keys too, so an absolute host path need not enter the session.
-    file_versions: dict[str, str] = field(default_factory=dict)
+    file_versions: FileVersions = field(default_factory=dict)
     test_changes: list[dict[str, Any]] | None = None
     # Redacted, bounded results. Handles never designate a path on disk.
     tool_outputs: dict[str, str] = field(default_factory=dict)

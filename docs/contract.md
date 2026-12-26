@@ -3497,8 +3497,13 @@ resume starts it again, as the correction round is per run.
 
 Built-in `write` and `edit` compare the current file with the whole-file SHA-256
 from the latest successful read, write or edit in the session. A changed or
-missing file requires another read. A first write without a prior observation
-remains possible. The session keeps hashed paths and digests across resume.
+missing file requires another read. Once a file has been observed, a whole-file
+replacement needs a complete view of the current version. Reads may cover the
+file in pages, in any order. Only contiguous coverage from the first byte to
+the end counts, and ranges from different digests never combine. A targeted
+`edit` may change a unique passage after a partial read. That edit does not
+grant permission to overwrite the remaining unseen text. A first write without
+a prior observation remains possible. The session keeps hashed paths and digests across resume.
 `--no-stale-check` or `Policy(stale_check=False)` disables this check.
 The check runs after approval. Another process can still race the final write.
 Shell commands and external tools do not go through this check.
@@ -3506,7 +3511,10 @@ Shell commands and external tools do not go through this check.
 ### Read requirements
 
 At answer time all three requirements check the latest read against the
-current whole-file digest. A partial read covers the same digest. Changes
+current whole-file digest. A partial read with actual content covers the same
+digest. A page that returns no bytes from a nonempty file, including a read
+past the end, remains in the evidence log but earns no read credit. A genuinely
+empty file counts. Changes
 by Nare also require a reread. A mapped citation needs one current target.
 A missing, inaccessible or changed file consumes the usual read correction
 if it leaves a requirement unmet. The result retains historical read receipts.

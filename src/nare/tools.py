@@ -37,6 +37,7 @@ from nare.events import redact
 from nare.mcp import ExternalTool
 from nare.roots import RootPins
 from nare.schema import validate
+from nare.session import FileVersions
 from nare.shell_words import _commands
 from nare.tool_outcomes import ToolOutcome
 from nare.transport import CREDENTIAL_ENV, ToolCall
@@ -268,7 +269,7 @@ def read_file(path: str, offset: int = 0, limit: int = 2000) -> str:
 
 @dataclass(frozen=True)
 class _Version:
-    versions: dict[str, str]
+    versions: FileVersions
     target: Path
     given: Path
     check: bool
@@ -285,7 +286,36 @@ class _Version:
         self.versions[self.key] = digest
         self.versions[self.alias] = self.key
 
-    def verify(self) -> None:
+    @property
+    def partial(self) -> str:
+        return "partial:" + self.key
+
+    def observe(self, record: Evidence) -> None:
+        """A new digest invalidates every page of the previous version."""
+        digest, size, span = record["sha256"], record["size"], record["bytes"]
+        previous = self.versions.get(self.key)
+        if size and span is None and previous is not None:
+            # An empty page cannot refresh a stale file or rebind an alias.
+            return
+        self.remember(digest)
+        if previous == digest and self.partial not in self.versions:
+            return  # An additional page cannot invalidate an already full read.
+        old = self.versions.get(self.partial) if previous == digest else None
+        ranges = list(old) if isinstance(old, list) else []
+        if span is not None:
+            ranges.append([span["start"], span["end"]])
+        merged: list[list[int]] = []
+        for start, end in sorted(ranges):
+            if merged and start <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        if size == 0 or merged == [[0, size]]:
+            self.versions.pop(self.partial, None)
+        else:
+            self.versions[self.partial] = merged
+
+    def verify(self, *, replacing: bool = False) -> None:
         if not self.check:
             return
         previous = self.versions.get(self.key)
@@ -297,15 +327,29 @@ class _Version:
                 "Read it again before changing it and preserve unrelated changes."
             )
 
+        if replacing and self.partial in self.versions:
+            raise ValueError(
+                f"Only part of {self.given} was read. Read the entire current "
+                "file before replacing it, or use edit for a targeted change."
+            )
 
-def _save(target: Path, content: str, version: _Version | None) -> None:
+
+def _save(
+    target: Path, content: str, version: _Version | None, *, replacing: bool
+) -> None:
     data = content.replace("\n", os.linesep).encode("utf-8")
     if version:
-        version.verify()
+        version.verify(replacing=replacing)
     target.write_bytes(data)
     if version:
         # Do not credit a concurrent writer's bytes to this tool.
         version.remember(hashlib.sha256(data).hexdigest())
+        if replacing:
+            version.versions.pop(version.partial, None)
+        elif version.partial in version.versions:
+            # An exact edit may shift every byte after it. It did not reveal
+            # the rest of this file to the model.
+            version.versions[version.partial] = []
 
 
 def write_file(path: str, content: str, *, version: _Version | None = None) -> str:
@@ -314,7 +358,7 @@ def write_file(path: str, content: str, *, version: _Version | None = None) -> s
         if version:
             version.verify()
         target.parent.mkdir(parents=True, exist_ok=True)
-    _save(target, content, version)
+    _save(target, content, version, replacing=True)
     return f"wrote {len(content)} characters to {path}"
 
 
@@ -341,7 +385,7 @@ def edit_file(path: str, old: str, new: str, *, version: _Version | None = None)
             f"{_listed(_occurrences(text, old))}; include enough "
             "surrounding context to make it unique"
         )
-    _save(target, text.replace(old, new), version)
+    _save(target, text.replace(old, new), version, replacing=False)
     return f"edited {path}"
 
 
@@ -2080,7 +2124,7 @@ async def dispatch(
     *,
     left_running: Callable[[int, str], None] | None = None,
     evidence: Callable[[Evidence], None] | None = None,
-    file_versions: dict[str, str] | None = None,
+    file_versions: FileVersions | None = None,
     check_target: Callable[[Path, Path | None, str, str], None] | None = None,
     rule_match: Callable[[dict[str, Any]], None] | None = None,
     on_outcome: Callable[[ToolOutcome], None] | None = None,
@@ -2270,7 +2314,7 @@ async def dispatch(
             args["image_model"] = policy.image_model
             output, record = await asyncio.to_thread(_read_with_image, **args)
             if version and record is not None:
-                version.remember(record["sha256"])
+                version.observe(record)
         elif call.name in NAVIGATION_TOOLS:
             page: Callable[..., tuple[str, Evidence]] = (
                 _list_page if call.name == "list" else _search_page
