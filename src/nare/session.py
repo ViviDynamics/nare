@@ -671,6 +671,7 @@ def loads(text: str) -> Session:
     # A raw dataclass snapshot may contain a verdict from another workspace.
     raw.pop("verification", None)
     raw.pop("routing", None)
+    raw.pop("context_discovery", None)
     # Popped like version: once loaded, a session holds only valid thinking.
     vetted = raw.pop("stale_thinking_dropped", False) is True
     try:

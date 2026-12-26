@@ -13,6 +13,7 @@ import math
 import os
 import time
 from collections.abc import AsyncGenerator, Callable, Mapping
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
@@ -124,6 +125,9 @@ def _seconds(value: float | None) -> float | None:
     return None if value is None else round(value, 3)
 
 
+GENERATED_ATTR = "_nare_generated"
+
+
 class RequestClock:
     """Times one request attempt. Made just before the request is sent; each
     mark keeps its first reading, so a rail calls it on every chunk."""
@@ -141,6 +145,19 @@ class RequestClock:
     def token(self) -> None:
         if self._first is None:
             self._first = clock() - self._sent
+
+    @asynccontextmanager
+    async def track_stream(self) -> AsyncGenerator[None, None]:
+        """A tool argument can be the first generated token. It never becomes
+        a public delta, but a dropped stream still has unreported usage.
+        Preserve the original exception so the retry classifier sees it."""
+        try:
+            yield
+        except (Exception, asyncio.CancelledError) as exc:
+            if self._first is not None:
+                with suppress(AttributeError):
+                    setattr(exc, GENERATED_ATTR, True)
+            raise
 
     def done(self) -> None:
         """The last byte arrived (or the rail stopped reading)."""

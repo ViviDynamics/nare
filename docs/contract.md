@@ -2876,8 +2876,8 @@ attempt's text has already gone out as `progress`, and the `retry` event marks
 where the next attempt's text starts. When the budget is spent, already
 emitted progress and completed transcript turns remain available; incomplete
 tool arguments are never dispatched, and an incomplete assistant turn is not
-saved as a completed turn. A stream abandoned after emitting progress marks
-usage incomplete. Under a USD budget that also prevents an automatic resend. Callers capture
+saved as a completed turn. A stream abandoned after generation starts
+marks usage incomplete, including partial tool arguments with no visible text. Under a USD budget that also prevents an automatic resend. Callers capture
 JSONL to retain live progress and can resume the completed transcript explicitly.
 Schema-valid output from previous completed replies remains available.
 

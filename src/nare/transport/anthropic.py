@@ -719,17 +719,20 @@ class AnthropicTransport:
             messages, tools if response_schema is None else []
         )
         clock = RequestClock()
-        async with self._client.messages.stream(
-            model=self.model,
-            max_tokens=self.max_tokens,
-            messages=wire_messages,
-            tools=wire_tools,
-            tool_choice=_tool_choice(tool_choice, wire_tools),
-            system=self.system if self.system is not None else omit,
-            thinking=cast(Any, self.thinking) if self.thinking else omit,
-            output_config=self._output_config(response_schema),
-            extra_body=self._extra_body,
-        ) as stream:
+        async with (
+            clock.track_stream(),
+            self._client.messages.stream(
+                model=self.model,
+                max_tokens=self.max_tokens,
+                messages=wire_messages,
+                tools=wire_tools,
+                tool_choice=_tool_choice(tool_choice, wire_tools),
+                system=self.system if self.system is not None else omit,
+                thinking=cast(Any, self.thinking) if self.thinking else omit,
+                output_config=self._output_config(response_schema),
+                extra_body=self._extra_body,
+            ) as stream,
+        ):
             clock.headers()
             finished = False
             complete_usage = False

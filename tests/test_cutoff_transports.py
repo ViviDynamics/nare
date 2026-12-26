@@ -577,13 +577,18 @@ async def test_explicit_free_and_reported_prices_are_preserved(
 
 
 @pytest.mark.parametrize("limited", [True, False])
-async def test_visible_interrupted_stream_has_no_final_receipt(limited: bool) -> None:
+@pytest.mark.parametrize("tool_only", [True, False])
+async def test_interrupted_stream_has_no_final_receipt(
+    limited: bool, tool_only: bool
+) -> None:
     from nare.accounting import Prices
     from nare.loop import RetryPolicy
     from test_retry import Sleeps
 
     replies = [
-        Counted([openai_delta("part")]),
+        Counted(
+            [tool_delta(0, "read", '{"path":"') if tool_only else openai_delta("part")]
+        ),
         Counted([openai_delta("answer", finish="stop"), OPENAI_USAGE, OPENAI_DONE]),
     ]
 
@@ -593,7 +598,7 @@ async def test_visible_interrupted_stream_has_no_final_receipt(limited: bool) ->
         )
 
     session = new_session("go")
-    _ = [
+    events = [
         event
         async for event in run(
             session,
@@ -603,9 +608,35 @@ async def test_visible_interrupted_stream_has_no_final_receipt(limited: bool) ->
             budget_usd=1 if limited else None,
         )
     ]
+    assert not any(e.type == "tool_use" for e in events)
     assert session.usage.cost is None and session.usage.incomplete
     if limited:
         assert session.status == "error" and session.retries == 0 and len(replies) == 1
     else:
         assert session.status == "done" and session.retries == 1 and not replies
         assert session.usage.known_cost == pytest.approx(0.000028)
+
+
+async def test_dropped_anthropic_tool_call_counts_as_unpriced_generation() -> None:
+    from nare.loop import RetryPolicy
+    from test_retry import Sleeps
+
+    start = {
+        "type": "content_block_start",
+        "index": 0,
+        "content_block": {"type": "tool_use", "name": "read", "id": "c1", "input": {}},
+    }
+    body = Counted(anthropic_events(ANTHROPIC_START, start))
+    session = new_session("go")
+    events = [
+        e
+        async for e in run(
+            session,
+            transport=anthropic_transport(stream_handler(body), streaming=True),
+            budget_usd=1,
+            retry=RetryPolicy(retries=1, sleep=Sleeps()),
+        )
+    ]
+    assert body.closed and session.status == "error" and session.retries == 0
+    assert not any(e.type == "tool_use" for e in events)
+    assert session.usage.incomplete and session.usage.cost is None

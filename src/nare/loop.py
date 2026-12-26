@@ -89,6 +89,7 @@ from nare.tools import (
 from nare.totals import SUM_NOTICE, ToolSums
 from nare.transport import (
     CAPACITY_STATUS,
+    GENERATED_ATTR,
     Delta,
     Reply,
     StopReason,
@@ -342,9 +343,8 @@ async def _admitted(
 
 @dataclass
 class _Emitted:
-    """Whether an attempt has handed anything to the caller. A stream item that
-    reached on_delta means a response has started, and a refusal after that is
-    not queued. Sticky across the attempts of one request."""
+    """Whether generation started, including streamed tool arguments.
+    A later refusal is not queued. Sticky across attempts of one request."""
 
     any: bool = False
 
@@ -1151,7 +1151,7 @@ async def _with_retries(
 ) -> Reply:
     """One model request, resent on a transient failure within the budget.
 
-    Only a reply adds a turn to the transcript. After visible output a
+    Only a reply adds a turn to the transcript. After any generated output a
     failed stream has unknown usage. The messages resent are the same
     ones, so a caching backend still finds its prefix. A failure that is not
     transient, or that outlives the budget, is raised as it came.
@@ -1184,7 +1184,10 @@ async def _with_retries(
         try:
             return await admitted()
         except (Exception, asyncio.CancelledError) as exc:
-            if emitted is not None and emitted.any:
+            generated = getattr(exc, GENERATED_ATTR, False) is True
+            if generated or (emitted is not None and emitted.any):
+                if emitted is not None:
+                    emitted.any = True
                 s.usage += Usage(cost=None, incomplete=True)
                 # A new paid attempt would bypass the USD guard between turns.
                 if "usd" in s.budget and isinstance(exc, Exception):

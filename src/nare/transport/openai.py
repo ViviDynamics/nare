@@ -609,13 +609,16 @@ class OpenAITransport:
             "stream_options": {"include_usage": True},
         }
         clock = RequestClock()
-        async with self._client.stream(
-            "POST",
-            f"{self._base_url}/chat/completions",
-            headers={"authorization": f"Bearer {self._key}"},
-            json=payload,
-            timeout=self.timeout,
-        ) as response:
+        async with (
+            clock.track_stream(),
+            self._client.stream(
+                "POST",
+                f"{self._base_url}/chat/completions",
+                headers={"authorization": f"Bearer {self._key}"},
+                json=payload,
+                timeout=self.timeout,
+            ) as response,
+        ):
             clock.headers()
             if response.status_code >= 400:
                 await response.aread()
