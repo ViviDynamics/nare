@@ -464,6 +464,8 @@ async def test_a_cited_path_read_before_the_answer_is_not_held(root: Path) -> No
 
 
 async def test_a_partial_read_of_a_cited_file_counts(root: Path) -> None:
+    # The requested second line must exist for this to exercise a partial read.
+    (root / "b.txt").write_text("first\nbravo\n", encoding="utf-8")
     provider = FakeProvider(
         [
             tool_reply("read", {"path": "b.txt", "offset": 1, "limit": 1}),
@@ -482,6 +484,7 @@ async def test_a_partial_read_of_a_cited_file_counts(root: Path) -> None:
 
     assert session.status == "done", session.error
     assert session.schema_correction_log == []
+    assert session.evidence[0]["lines"] == {"first": 2, "last": 2}
 
 
 async def test_the_wildcard_names_only_the_unread_paths(root: Path) -> None:

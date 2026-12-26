@@ -645,3 +645,22 @@ async def test_discovery_preserves_advertised_max_effort() -> None:
     assert settings["sent"]["effort"] == "max"
     await t.turn(HELLO, [])
     assert json.loads(server.seen[-1].content)["reasoning_effort"] == "max"
+
+
+@pytest.mark.parametrize("retry", [False, True])
+async def test_vanik_discovery_obeys_retry_hint_and_recovers_on_reuse(
+    retry: bool,
+) -> None:
+    server = Server(
+        httpx2.Response(503, json={"code": "busy", "retriable": retry}),
+        httpx2.Response(200, json={"context_window": 78000, "max_output_tokens": 128}),
+    )
+    t = vanik(server, max_tokens=2000)
+    settings = await t.generation_settings(None)
+    if not retry:
+        assert settings["context_window"] is None and len(server.seen) == 1
+        settings = await t.generation_settings(None)
+    assert settings["context_window"] == 78000
+    assert settings["sent"]["max_tokens"] == 128
+    assert len(server.seen) == 2
+    assert await t.context_window() == 78000 and len(server.seen) == 2

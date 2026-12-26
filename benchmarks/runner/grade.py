@@ -35,6 +35,8 @@ class ResultLine:
     retries: int | None = None
     routing: list[dict[str, Any]] = field(default_factory=list)
     corrections: int = 0
+    usage_incomplete: bool = False
+    known_cost: float | None = None
 
 
 def _usage_from(raw: Any) -> dict[str, int]:
@@ -42,10 +44,10 @@ def _usage_from(raw: Any) -> dict[str, int]:
     return {field: int(source.get(field, 0)) for field in USAGE_FIELDS}
 
 
-def _cost_from(raw: Any) -> tuple[float | None, bool]:
+def _cost_from(raw: Any, key: str = "cost") -> tuple[float | None, bool]:
     if not isinstance(raw, dict):
         return None, False
-    cost = raw.get("cost")
+    cost = raw.get(key)
     # `bool` is an `int` in Python, and a cost of `True` dollars is not a cost.
     if (
         isinstance(cost, bool)
@@ -80,7 +82,8 @@ def parse_stdout(text: str) -> ResultLine | None:
             continue
         if not isinstance(payload, dict) or payload.get("type") != "result":
             continue
-        cost, estimated = _cost_from(payload.get("usage"))
+        usage = payload.get("usage")
+        cost, estimated = _cost_from(usage)
         retries = payload.get("retries")
         routing = payload.get("routing")
         corrections = payload.get("corrections")
@@ -98,6 +101,9 @@ def parse_stdout(text: str) -> ResultLine | None:
             questions=_questions_from(payload.get("questions")),
             cost=cost,
             cost_estimated=estimated,
+            usage_incomplete=isinstance(usage, dict)
+            and usage.get("incomplete") is True,
+            known_cost=_cost_from(usage, "known_cost")[0],
         )
     return found
 

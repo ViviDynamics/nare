@@ -408,6 +408,7 @@ async def test_an_anthropic_stream_that_loops_is_stopped_early_as_repetition() -
     ]
     assert reply.content[0]["text"].startswith('{"findings":[')
     assert reply.usage.input == 7
+    assert reply.usage.incomplete
     assert reply.tool_calls == []
     assert body.pulled < 1000
     assert body.closed
@@ -454,3 +455,188 @@ async def test_an_anthropic_max_tokens_cut_is_max_tokens() -> None:
 
     assert reply.stop_reason == "max_tokens"
     assert reply.content == []
+
+
+@pytest.mark.parametrize("budgeted", [False, True])
+async def test_loop_snapshot_is_not_a_zero_cost_receipt(budgeted: bool) -> None:
+    from nare.accounting import Prices
+    from nare.session import dumps, loads
+
+    provisional = sse(
+        {
+            "choices": [],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1, "cost": 0},
+        }
+    )
+    replies = [
+        Counted([provisional, openai_delta("ab" * 1500)]),
+        Counted([openai_delta("answer", finish="stop"), OPENAI_USAGE, OPENAI_DONE]),
+    ]
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream", "x-litellm-id": "test"},
+            stream=replies.pop(0),
+        )
+
+    session = new_session("go")
+    events = [
+        e
+        async for e in run(
+            session,
+            transport=openai_transport(handler, streaming=True),
+            max_cutoffs=1,
+            prices=Prices(1, 2),
+            budget_usd=1.0 if budgeted else None,
+        )
+    ]
+    costs = [e.detail for e in events if e.type == "cost"]
+    assert costs[0]["cost"] is None and costs[0]["incomplete"]
+    assert costs[0]["input"] == 2
+    assert session.usage.cost is None and session.usage.incomplete
+    assert loads(dumps(session)).usage == session.usage
+    if budgeted:
+        assert session.stop_reason == "budget" and len(replies) == 1
+    else:
+        assert session.status == "done" and not replies
+        assert session.usage.known_cost == costs[1]["cost"] == pytest.approx(0.000028)
+        assert session.usage.total_tokens == 22
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        None,
+        {},
+        {"prompt_tokens": 3},
+        {"prompt_tokens": True, "completion_tokens": 4},
+        {"prompt_tokens": 5, "completion_tokens": -1},
+    ],
+)
+async def test_nonstream_missing_counters_never_become_a_free_turn(raw: Any) -> None:
+    from nare.accounting import Prices
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"content": "answer"}, "finish_reason": "stop"}
+                ],
+                "usage": raw,
+            },
+        )
+
+    session = new_session("go")
+    _ = [
+        e
+        async for e in run(
+            session,
+            transport=openai_transport(handler, streaming=False),
+            prices=Prices(1, 3),
+        )
+    ]
+    assert session.status == "done"
+    assert session.usage.cost is None and session.usage.incomplete
+    assert session.usage.total_tokens >= 0
+
+
+@pytest.mark.parametrize(
+    "raw,reported,expected",
+    [(None, "0.2", 0.2), ({"prompt_tokens": 0, "completion_tokens": 0}, None, 0.0)],
+)
+async def test_explicit_free_and_reported_prices_are_preserved(
+    raw: Any, reported: str | None, expected: float
+) -> None:
+    from nare.accounting import Prices
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"content": "answer"}, "finish_reason": "stop"}
+                ],
+                "usage": raw,
+            },
+            headers={"x-litellm-response-cost": reported} if reported else {},
+        )
+
+    session = new_session("go")
+    _ = [
+        e
+        async for e in run(
+            session,
+            transport=openai_transport(handler, streaming=False),
+            prices=Prices(1, 3),
+        )
+    ]
+    assert session.usage.cost == expected
+    assert session.usage.incomplete == (raw is None)
+
+
+@pytest.mark.parametrize("limited", [True, False])
+@pytest.mark.parametrize("tool_only", [True, False])
+async def test_interrupted_stream_has_no_final_receipt(
+    limited: bool, tool_only: bool
+) -> None:
+    from nare.accounting import Prices
+    from nare.loop import RetryPolicy
+    from test_retry import Sleeps
+
+    replies = [
+        Counted(
+            [tool_delta(0, "read", '{"path":"') if tool_only else openai_delta("part")]
+        ),
+        Counted([openai_delta("answer", finish="stop"), OPENAI_USAGE, OPENAI_DONE]),
+    ]
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=replies.pop(0)
+        )
+
+    session = new_session("go")
+    events = [
+        event
+        async for event in run(
+            session,
+            transport=openai_transport(handler, streaming=True),
+            prices=Prices(1, 2),
+            retry=RetryPolicy(retries=1, sleep=Sleeps()),
+            budget_usd=1 if limited else None,
+        )
+    ]
+    assert not any(e.type == "tool_use" for e in events)
+    assert session.usage.cost is None and session.usage.incomplete
+    if limited:
+        assert session.status == "error" and session.retries == 0 and len(replies) == 1
+    else:
+        assert session.status == "done" and session.retries == 1 and not replies
+        assert session.usage.known_cost == pytest.approx(0.000028)
+
+
+async def test_dropped_anthropic_tool_call_counts_as_unpriced_generation() -> None:
+    from nare.loop import RetryPolicy
+    from test_retry import Sleeps
+
+    start = {
+        "type": "content_block_start",
+        "index": 0,
+        "content_block": {"type": "tool_use", "name": "read", "id": "c1", "input": {}},
+    }
+    body = Counted(anthropic_events(ANTHROPIC_START, start))
+    session = new_session("go")
+    events = [
+        e
+        async for e in run(
+            session,
+            transport=anthropic_transport(stream_handler(body), streaming=True),
+            budget_usd=1,
+            retry=RetryPolicy(retries=1, sleep=Sleeps()),
+        )
+    ]
+    assert body.closed and session.status == "error" and session.retries == 0
+    assert not any(e.type == "tool_use" for e in events)
+    assert session.usage.incomplete and session.usage.cost is None

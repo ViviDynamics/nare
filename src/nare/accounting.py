@@ -53,7 +53,7 @@ def prices_from_env() -> Prices | None:
 
 def turn_usage(reply: Reply, prices: Prices | None) -> Usage:
     cost = reply.cost
-    if cost is None and prices is not None:
+    if cost is None and prices is not None and not reply.usage.incomplete:
         u = reply.usage
         cost = (
             u.input * prices.input

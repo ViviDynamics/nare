@@ -357,23 +357,121 @@ async def test_discovery_is_cached_per_process_across_transports() -> None:
     assert requests == ["/v1/model/info"]
 
 
-async def test_failed_discovery_is_cached_per_process() -> None:
+@pytest.mark.parametrize("reuse", [True, False])
+async def test_failed_discovery_expires_after_one_lookup(reuse: bool) -> None:
     requests: list[str] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request.url.path)
-        raise httpx2.ReadTimeout("offline timeout", request=request)
+        if len(requests) <= 2:
+            raise httpx2.ReadTimeout("private reason", request=request)
+        return httpx2.Response(
+            200,
+            json={
+                "data": [{"model_name": "m", "model_info": {"max_input_tokens": 77000}}]
+            },
+        )
 
     client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    for _ in range(2):
-        transport = OpenAITransport(
+
+    def create() -> OpenAITransport:
+        return OpenAITransport(
             model="m",
             api_key="offline",
             base_url="https://offline.test/v1",
             http_client=client,
         )
-        assert await transport.context_window() is None
-    assert requests == ["/v1/model/info"]
+
+    transport = create()
+    assert await transport.context_window() is None
+    assert await transport.prices() is None
+    assert len(requests) == 2  # one recovery attempt, none for prices
+    assert await (transport if reuse else create()).context_window() == 77000
+    assert len(requests) == 3
+
+
+@pytest.mark.parametrize("failure", ["503", "429", "403", "invalid", "timeout"])
+async def test_context_outcome_is_visible_and_safe(
+    failure: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    from nare.cli import result_record
+    from nare.loop import run
+    from nare.session import new_session
+    from nare.tools import Policy
+
+    calls: list[str] = []
+    recover = failure in ("503", "timeout")
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        calls.append(request.method)
+        if request.method == "POST":
+            return httpx2.Response(
+                200,
+                json={
+                    "choices": [
+                        {"message": {"content": "ok"}, "finish_reason": "stop"}
+                    ],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+                },
+            )
+        if len(calls) == 1:
+            if failure == "timeout":
+                raise httpx2.ReadTimeout("private reason", request=request)
+            if failure == "invalid":
+                return httpx2.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "model_name": "m",
+                                "model_info": {"max_input_tokens": True},
+                            }
+                        ]
+                    },
+                )
+            return httpx2.Response(
+                int(failure),
+                text="private reason",
+                headers={"retry-after": "30"} if failure == "429" else {},
+            )
+        return httpx2.Response(
+            200,
+            json={
+                "data": [{"model_name": "m", "model_info": {"max_input_tokens": 90000}}]
+            },
+        )
+
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    transport = OpenAITransport(
+        model="m",
+        api_key="offline",
+        base_url="https://offline.test/v1",
+        http_client=client,
+    )
+    session = new_session("hi" + (" abcde" * 26000 if recover else ""))
+    events = [
+        e
+        async for e in run(
+            session, transport=transport, policy=Policy(tools=frozenset())
+        )
+    ]
+    assert session.status == "done"
+    assert calls == (["GET", "GET", "POST"] if recover else ["GET", "POST"])
+    assert session.retries == 0
+    detail = next(e.detail for e in events if e.detail and "context_window" in e.detail)
+    assert detail["context_window"] == (
+        {"source": "backend", "tokens": 90000}
+        if recover
+        else {"source": "default", "tokens": 32000}
+    )
+    report = result_record(session)["context_discovery"]
+    assert report == detail["context_discovery"]
+    assert report["attempts"] == (2 if recover else 1)
+    assert report["outcome"] == ("recovered" if recover else "fallback")
+    assert "private reason" not in (str(report) + caplog.text)
+    if not recover:
+        assert "context window" in caplog.text
+    assert await transport.context_window() == 90000
 
 
 async def test_discovery_cache_is_keyed_by_model() -> None:

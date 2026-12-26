@@ -21,6 +21,9 @@ from nare.events import REDACTED, Event, redact_value
 
 SESSION_VERSION = 1
 
+# Target digests, alias bindings and merged byte ranges for partial reads.
+FileVersions = dict[str, str | list[list[int]]]
+
 Status = Literal["working", "blocked", "done", "error"]
 Role = Literal["user", "assistant"]
 
@@ -93,6 +96,10 @@ class Usage:
     cache_write: int = 0
     cost: float | None = 0.0
     estimated: bool = False
+    # A stopped stream or an absent token receipt. Keep any observed counts
+    # but never infer a price from them. known_cost is a subtotal, not a bill.
+    incomplete: bool = False
+    known_cost: float | None = None
 
     @property
     def total_tokens(self) -> int:
@@ -112,23 +119,36 @@ class Usage:
             + math.ceil(self.cache_read * cache_read_weight)
         )
 
+    def record(self) -> dict[str, Any]:
+        """Keep the usual shape when all counts and costs are present."""
+        raw = asdict(self)
+        if not self.incomplete:
+            raw.pop("incomplete")
+        if self.known_cost is None:
+            raw.pop("known_cost")
+        return raw
+
     def wire(self) -> dict[str, Any]:
-        """The usage object of a result line or an event: the counters plus
-        `total`, the number --budget-tokens counts. The session file keeps the
-        counters alone, so its shape is unchanged.
-        """
-        return {**asdict(self), "total": self.total_tokens}
+        return {**self.record(), "total": self.total_tokens}
 
     def __add__(self, other: Usage) -> Usage:
+        total = None
+        subtotal = None
+        if self.cost is not None and other.cost is not None:
+            total = self.cost + other.cost
+        else:
+            subtotal = (self.cost or self.known_cost or 0) + (
+                other.cost or other.known_cost or 0
+            )
         return Usage(
             input=self.input + other.input,
             output=self.output + other.output,
             cache_read=self.cache_read + other.cache_read,
             cache_write=self.cache_write + other.cache_write,
             estimated=self.estimated or other.estimated,
-            cost=(self.cost + other.cost)
-            if self.cost is not None and other.cost is not None
-            else None,
+            cost=total,
+            incomplete=self.incomplete or other.incomplete,
+            known_cost=subtotal or None,
         )
 
 
@@ -214,7 +234,7 @@ class Session:
     evidence: list[dict[str, Any]] = field(default_factory=list)
     # Last successful read or write, separate from evidence of actual reads.
     # Hash path keys too, so an absolute host path need not enter the session.
-    file_versions: dict[str, str] = field(default_factory=dict)
+    file_versions: FileVersions = field(default_factory=dict)
     test_changes: list[dict[str, Any]] | None = None
     # Redacted, bounded results. Handles never designate a path on disk.
     tool_outputs: dict[str, str] = field(default_factory=dict)
@@ -262,6 +282,10 @@ class Session:
     events: list[Event] = field(default_factory=list, compare=False)
     # Only new_session and reopen supply the instruction for this invocation.
     request: str | None = field(default=None, init=False, repr=False, compare=False)
+    # Metadata belongs to the current invocation and transport.
+    context_discovery: dict[str, Any] = field(
+        default_factory=dict, init=False, compare=False
+    )
     # Selection is opt-in per invocation, never inherited on resume.
     routing: list[dict[str, Any]] = field(
         default_factory=list, init=False, compare=False
@@ -536,10 +560,12 @@ def dumps(s: Session) -> str:
     edit. The live session keeps its thinking.
     """
     raw = asdict(s)
+    raw["usage"] = s.usage.record()
     raw.pop("events")
     raw.pop("request")
     raw.pop("verification")
     raw.pop("routing")
+    raw.pop("context_discovery")
     raw.pop("separate_corrections")
     if raw["test_changes"] is None:
         raw.pop("test_changes")
@@ -645,6 +671,7 @@ def loads(text: str) -> Session:
     # A raw dataclass snapshot may contain a verdict from another workspace.
     raw.pop("verification", None)
     raw.pop("routing", None)
+    raw.pop("context_discovery", None)
     # Popped like version: once loaded, a session holds only valid thinking.
     vetted = raw.pop("stale_thinking_dropped", False) is True
     try:
@@ -761,6 +788,7 @@ def reopen(s: Session, text: str | None = None) -> None:
     s.request = text
     s.verification = {}
     s.routing = []
+    s.context_discovery = {}
     calls = unanswered(s.messages)
     if calls:
         # Whether the call ran is unknown: the model is told so, and checks.

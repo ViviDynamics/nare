@@ -180,12 +180,18 @@ def usage_from(raw: Any) -> Usage:
     """input EXCLUDES cache reads, which is Anthropic's own convention and the
     one nare normalizes to.
     """
-    return Usage(
-        input=raw.input_tokens,
-        output=raw.output_tokens,
-        cache_read=_cache_tokens(raw, "cache_read_input_tokens"),
-        cache_write=_cache_tokens(raw, "cache_creation_input_tokens"),
-    )
+    counts = [
+        getattr(raw, "input_tokens", None),
+        getattr(raw, "output_tokens", None),
+        _cache_tokens(raw, "cache_read_input_tokens"),
+        _cache_tokens(raw, "cache_creation_input_tokens"),
+    ]
+    valid = [type(n) is int and n >= 0 for n in counts]
+    uncached, output, read, write = [
+        int(n) if ok and n is not None else 0
+        for n, ok in zip(counts, valid, strict=True)
+    ]
+    return Usage(uncached, output, read, write, incomplete=not all(valid))
 
 
 def messages_from(
@@ -540,6 +546,10 @@ class AnthropicTransport:
                 "words or whole answers. Use --provider openai for this model."
             )
 
+    @property
+    def context_discovery(self) -> dict[str, Any]:
+        return self._metadata.discovery
+
     async def context_window(self) -> int | None:
         return await self._metadata.context_window()
 
@@ -688,7 +698,7 @@ class AnthropicTransport:
         reply = Reply(
             content=content,
             tool_calls=calls,
-            usage=usage_from(response.usage),
+            usage=usage_from(getattr(response, "usage", None)),
             stop_reason=reason,
             cost=reported_cost(headers),
             timing=clock.timing(),
@@ -709,17 +719,20 @@ class AnthropicTransport:
             messages, tools if response_schema is None else []
         )
         clock = RequestClock()
-        async with self._client.messages.stream(
-            model=self.model,
-            max_tokens=self.max_tokens,
-            messages=wire_messages,
-            tools=wire_tools,
-            tool_choice=_tool_choice(tool_choice, wire_tools),
-            system=self.system if self.system is not None else omit,
-            thinking=cast(Any, self.thinking) if self.thinking else omit,
-            output_config=self._output_config(response_schema),
-            extra_body=self._extra_body,
-        ) as stream:
+        async with (
+            clock.track_stream(),
+            self._client.messages.stream(
+                model=self.model,
+                max_tokens=self.max_tokens,
+                messages=wire_messages,
+                tools=wire_tools,
+                tool_choice=_tool_choice(tool_choice, wire_tools),
+                system=self.system if self.system is not None else omit,
+                thinking=cast(Any, self.thinking) if self.thinking else omit,
+                output_config=self._output_config(response_schema),
+                extra_body=self._extra_body,
+            ) as stream,
+        ):
             clock.headers()
             finished = False
             complete_usage = False
@@ -785,9 +798,9 @@ class AnthropicTransport:
                     if answer
                     else [],
                     tool_calls=[],
-                    usage=usage_from(snapshot.usage)
-                    if snapshot is not None
-                    else Usage(),
+                    usage=replace(
+                        usage_from(getattr(snapshot, "usage", None)), incomplete=True
+                    ),
                     stop_reason="repetition",
                     cost=None,
                     timing=clock.timing(),

@@ -762,9 +762,13 @@ override discovered model-info prices. With neither, cost is unknown. Token cate
 is zero. Anthropic reports uncached input, cache reads and cache creation
 separately. Completion/reasoning tokens reported in output are not counted
 again as a separate category. The cumulative total is the sum of all four token
-fields, not the last turn and not the size of the stored transcript. Missing
-provider counters normalize to zero; this is reported accounting, not proof of
-a strict cap when a provider omits usage.
+fields. Missing or invalid required counters and interrupted streams set
+`usage.incomplete` to true. Counts then include only observed tokens and
+cannot establish a strict token cap. A final reported charge still wins,
+including an explicit zero. Without that receipt, incomplete counts cannot
+be priced. The cumulative `cost` and `used_usd` stay null and a positive
+known subtotal appears separately as `usage.known_cost`. A USD budget
+prevents another paid turn when the total is unknown.
 
 Every result carries `budget`: configured `tokens` and/or `usd` limits (keys
 absent when unset), plus `used_tokens` and `used_usd` (null when cost is unknown),
@@ -794,7 +798,13 @@ older nare, has that thinking removed on load from the first message whose
 blocks sent to the model hold `[redacted]` or a compaction stub.
 
 When switching versions, keep a copy of an older session before resuming
-it. Sessions written by 2026.12.14 can be opened here. That release rejects
+it. To preserve the original, use
+[`--resume old.json --fork --session new.json`](#forking-a-saved-session).
+This build reads sessions from 2026.12.17. That release cannot reopen a
+session containing `usage.incomplete` or `usage.known_cost`. If you switch
+back to 2026.12.17, resume the original file.
+
+Sessions written by 2026.12.14 can be opened here. That release rejects
 the new optional fields for context calibration, file versions and pending
 choices. In an older session, the write guard starts tracking a path at its
 first successful read or write with the new version.
@@ -2536,11 +2546,21 @@ probe skips continuation. The report includes available limits without
 printing raw provider errors or credentials. Exit 1 means at least one
 model failed. Bad arguments exit 2.
 
-The Vanik providers look up the encoded model ID under `/models/` once
-per client. The `capabilities` progress detail records advertised limits,
+OpenAI-compatible and Anthropic gateways share successful context
+lookups by gateway and model. The Vanik providers look up the encoded
+model ID under `/models/` and cache successful limits per client. The `capabilities` progress detail records advertised limits,
 requested settings and sent settings. Missing model metadata leaves
 caller limits in effect. A discovered combined context window reserves
 the requested output allowance after clamping it to the published limit.
+
+A transient model metadata failure can trigger one more GET after 100 ms.
+A longer numeric Retry-After up to one second sets the delay. Longer or
+unrecognized hints and explicit Vanik refusals skip this retry. These
+lookups never count as model turns or paid retries. A failed lookup can
+use the caller's limit or 32,000 tokens and is retried on the next run.
+When a lookup recovers or falls back, progress and the JSON result carry
+`context_discovery` with the outcome, reason, attempt count, effective source
+and tokens. No provider response bodies are included.
 
 ## Decision checks
 
@@ -2862,8 +2882,8 @@ attempt's text has already gone out as `progress`, and the `retry` event marks
 where the next attempt's text starts. When the budget is spent, already
 emitted progress and completed transcript turns remain available; incomplete
 tool arguments are never dispatched, and an incomplete assistant turn is not
-saved as a completed turn. Usage that the provider did not report cannot be recovered or
-invented; the saved accounting includes completed replies only. Callers capture
+saved as a completed turn. A stream abandoned after generation starts
+marks usage incomplete, including partial tool arguments with no visible text. Under a USD budget that also prevents an automatic resend. Callers capture
 JSONL to retain live progress and can resume the completed transcript explicitly.
 Schema-valid output from previous completed replies remains available.
 
@@ -3001,9 +3021,9 @@ The anthropic and bedrock rails name the SDK's errors by the same walk of the
 cause chain, so a status there is the one the SDK raised with, and an
 `overloaded_error` sent mid-stream is `overloaded` with `status` null. A
 failure of the context window or price discovery at startup is reported the
-same way, with `constrained` false and `attempts` 1 (discovery is never
-resent, so `transient` there only names the kind); one that nothing names has
-no record, since discovery also parses what came back.
+same way if a transport raises, with `constrained` false and `attempts` 1.
+Built-in best-effort metadata GETs report their own attempts under
+[model discovery](#model-discovery).
 
 The record holds an enum, a status code, two booleans and a count: never a
 response body, a header, the error text or a credential. `failure` is null on
@@ -3497,8 +3517,15 @@ resume starts it again, as the correction round is per run.
 
 Built-in `write` and `edit` compare the current file with the whole-file SHA-256
 from the latest successful read, write or edit in the session. A changed or
-missing file requires another read. A first write without a prior observation
-remains possible. The session keeps hashed paths and digests across resume.
+missing file requires another read. Once a file has been observed, a whole-file
+replacement needs a complete view of the current version. Reads may cover the
+file in pages, in any order. Only contiguous coverage from the first byte to
+the end counts, and ranges from different digests never combine. A targeted
+`edit` may change a unique passage after a partial read. That edit does not
+grant permission to overwrite the remaining unseen text. A first write without
+a prior observation remains possible. The session keeps hashed paths, digests
+and coverage across resume. A digest saved before coverage was tracked
+requires a fresh complete read before a whole-file replacement.
 `--no-stale-check` or `Policy(stale_check=False)` disables this check.
 The check runs after approval. Another process can still race the final write.
 Shell commands and external tools do not go through this check.
@@ -3506,7 +3533,10 @@ Shell commands and external tools do not go through this check.
 ### Read requirements
 
 At answer time all three requirements check the latest read against the
-current whole-file digest. A partial read covers the same digest. Changes
+current whole-file digest. A partial read with actual content covers the same
+digest. A page that returns no bytes from a nonempty file, including a read
+past the end, remains in the evidence log but earns no read credit. A genuinely
+empty file counts. Changes
 by Nare also require a reread. A mapped citation needs one current target.
 A missing, inaccessible or changed file consumes the usual read correction
 if it leaves a requirement unmet. The result retains historical read receipts.

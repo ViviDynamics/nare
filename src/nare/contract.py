@@ -423,13 +423,14 @@ def describe() -> dict[str, Any]:
             "tools": ["write", "edit"],
             "opt_out_flag": "--no-stale-check",
             "policy": "stale_check",
+            "replacement": "complete coverage of an observed file at one digest",
             "default": True,
         },
         "read_requirements": {
             "freshness": "latest read digest must match current file content",
             "flags": ["--require-reads", "--require-read"],
             "requires": "read",
-            "counts": "successful reads inside the root, distinct files",
+            "counts": "distinct files, with a returned range or an empty file",
             "correction": {"kind": "reads", "budget": "shared with schema corrections"},
             "stop_reason": "reads_required",
             "result": "reads",
@@ -818,6 +819,18 @@ def describe() -> dict[str, Any]:
         # puts on the final usage chunk instead (only from a response carrying
         # x-litellm-* headers). A reported cost is never estimated; with none,
         # prices estimate it, and with no prices it is null.
+        "context_discovery": {
+            "outcomes": ["recovered", "fallback"],
+            "max_attempts": 2,
+            "fallback_tokens": 32000,
+            "cache_failures": False,
+        },
+        "partial_usage": {
+            "missing_counters": "usage.incomplete",
+            "known_subtotal": "usage.known_cost",
+            "estimate_incomplete_usage": False,
+            "unknown_total": None,
+        },
         "reported_cost": {
             "proxy": "litellm",
             "headers": ["x-litellm-response-cost", "x-litellm-response-cost-original"],

@@ -1898,6 +1898,11 @@ def result_record(
         "type": "result",
         **({"routing": session.routing} if session.routing else {}),
         **(
+            {"context_discovery": session.context_discovery}
+            if session.context_discovery
+            else {}
+        ),
+        **(
             {"test_changes": redact_value(session.test_changes)}
             if session.test_changes is not None
             else {}

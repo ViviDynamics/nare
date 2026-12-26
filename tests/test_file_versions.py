@@ -163,3 +163,169 @@ async def test_replaced_citation_exhausts_budget_and_never_reads_outside(
     )
     assert s.stop_reason == "reads_required" and s.output is None
     assert "do not disclose" not in dumps(s)
+
+
+@pytest.mark.parametrize("provider", [FakeProvider, StreamingProvider])
+@pytest.mark.parametrize("page", [{"limit": 0}, {"offset": 99}, {"offset": 1}])
+async def test_partial_reread_cannot_clear_a_concurrent_change(
+    tmp_path: Path, page: dict[str, int], provider: type[FakeProvider]
+) -> None:
+    f = tmp_path / "app"
+    f.write_text("owner=A\nflag=0\n")
+    (tmp_path / "alias").symlink_to(f)
+    s = new_session("enable flag")
+    policy = Policy(root=tmp_path)
+    read = tool_reply("read", {"path": "app"})
+    await drive(s, provider([read, text_reply("ok")]), policy)
+    f.write_text("owner=B\nflag=0\n")
+    reopen(s, "continue")
+    await drive(
+        s,
+        provider([tool_reply("read", {"path": "alias", **page}), text_reply("ok")]),
+        policy,
+    )
+    s = loads(dumps(s))
+    reopen(s, "apply")
+    write = tool_reply("write", {"path": "app", "content": "owner=A\nflag=1\n"})
+    await drive(s, provider([write, text_reply("ok")]), policy)
+    assert f.read_text() == "owner=B\nflag=0\n"
+    assert "read" in s.messages[-2].content[0]["content"].lower()
+    assert s.messages[-2].content[0]["is_error"]
+
+
+async def test_disjoint_pages_cover_one_digest_only(tmp_path: Path) -> None:
+    f = tmp_path / "app"
+    f.write_bytes("é\r\ntwo\nthree".encode())
+    s = new_session("rewrite")
+    policy = Policy(root=tmp_path)
+
+    def page(n: int) -> Any:
+        return tool_reply("read", {"path": "app", "offset": n, "limit": 1})
+
+    write = tool_reply("write", {"path": "app", "content": "result"})
+    await drive(s, FakeProvider([page(1), page(2), text_reply("ok")]), policy)
+    f.write_bytes("é\r\nnew\nthree".encode())
+    reopen(s, "go")
+    await drive(
+        s, FakeProvider([page(0), page(2), page(2), write, text_reply("ok")]), policy
+    )
+    assert f.read_bytes() == "é\r\nnew\nthree".encode()
+    s = loads(dumps(s))
+    reopen(s, "go")
+    await drive(s, FakeProvider([page(1), write, text_reply("ok")]), policy)
+    assert f.read_text() == "result"
+
+
+async def test_edit_preserves_unseen_content_and_does_not_grant_replacement(
+    tmp_path: Path,
+) -> None:
+    f = tmp_path / "app"
+    f.write_text("first\nsecond")
+    s = new_session("change")
+    policy = Policy(root=tmp_path)
+    write = tool_reply("write", {"path": "app", "content": "first"})
+    read = tool_reply("read", {"path": "app", "limit": 1})
+    await drive(
+        s,
+        FakeProvider(
+            [
+                read,
+                tool_reply("edit", {"path": "app", "old": "first", "new": "new"}),
+                write,
+                text_reply("ok"),
+            ]
+        ),
+        policy,
+    )
+    assert f.read_text() == "new\nsecond"
+    reopen(s, "go")
+    await drive(
+        s,
+        FakeProvider(
+            [tool_reply("read", {"path": "app"}), read, write, text_reply("ok")]
+        ),
+        policy,
+    )
+    assert f.read_text() == "first"
+
+
+@pytest.mark.parametrize("args", [{"limit": 0}, {"offset": 8}])
+@pytest.mark.parametrize("kind", ["count", "named", "cited", "mapped"])
+async def test_empty_page_is_not_read_credit(
+    tmp_path: Path, args: dict[str, int], kind: str
+) -> None:
+    (tmp_path / "app").write_text("hello")
+    s = new_session("cite")
+    options: dict[str, Any] = {"schema": {"type": "object"}}
+    if kind == "named":
+        options["require_read"] = ["app"]
+    elif kind == "count":
+        options["require_reads"] = 1
+    else:
+        options["require_cited_reads"] = ["/source"]
+        if kind == "mapped":
+            options["cited_read_map"] = {"app": "app"}
+    answer = text_reply('{"source":"app"}')
+    p = FakeProvider(
+        [
+            tool_reply("read", {"path": "app", **args}),
+            answer,
+            tool_reply("read", {"path": "app"}),
+            answer,
+        ]
+    )
+    await drive(s, p, Policy(root=tmp_path), **options)
+    assert s.status == "done" and len(p.calls) == 4
+    assert s.schema_correction_log[0]["kind"] == "reads"
+
+
+async def test_empty_file_still_counts_and_can_be_replaced(tmp_path: Path) -> None:
+    (tmp_path / "app").touch()
+    s = new_session("empty")
+    policy = Policy(root=tmp_path)
+    await drive(
+        s,
+        FakeProvider([tool_reply("read", {"path": "app"}), text_reply("ok")]),
+        policy,
+        require_read=["app"],
+    )
+    assert s.status == "done"
+    reopen(s, "replace")
+    await drive(
+        s,
+        FakeProvider(
+            [tool_reply("write", {"path": "app", "content": "new"}), text_reply("ok")]
+        ),
+        policy,
+    )
+    assert (tmp_path / "app").read_text() == "new"
+
+
+async def test_resume_without_coverage_requires_read_before_replacement(
+    tmp_path: Path,
+) -> None:
+    f = tmp_path / "app"
+    f.write_text("owner=B\nflag=0\n")
+    policy = Policy(root=tmp_path)
+    s = new_session("change")
+    read = tool_reply("read", {"path": "app", "offset": 1})
+    await drive(s, FakeProvider([read, text_reply("ok")]), policy)
+    raw = json.loads(dumps(s))
+    # Legacy records saved only the target digest and alias binding.
+    raw["file_versions"] = {
+        k: v
+        for k, v in raw["file_versions"].items()
+        if ":" not in k or k.startswith("alias:")
+    }
+    s = loads(json.dumps(raw))
+    reopen(s, "apply")
+    write = tool_reply("write", {"path": "app", "content": "new"})
+    await drive(s, FakeProvider([read, write, text_reply("ok")]), policy)
+    assert f.read_text() == "owner=B\nflag=0\n"
+    reopen(s, "read all")
+    await drive(
+        s,
+        FakeProvider([tool_reply("read", {"path": "app"}), write, text_reply("ok")]),
+        policy,
+    )
+    assert f.read_text() == "new"

@@ -89,6 +89,7 @@ from nare.tools import (
 from nare.totals import SUM_NOTICE, ToolSums
 from nare.transport import (
     CAPACITY_STATUS,
+    GENERATED_ATTR,
     Delta,
     Reply,
     StopReason,
@@ -342,9 +343,8 @@ async def _admitted(
 
 @dataclass
 class _Emitted:
-    """Whether an attempt has handed anything to the caller. A stream item that
-    reached on_delta means a response has started, and a refusal after that is
-    not queued. Sticky across the attempts of one request."""
+    """Whether generation started, including streamed tool arguments.
+    A later refusal is not queued. Sticky across attempts of one request."""
 
     any: bool = False
 
@@ -476,8 +476,10 @@ def check_budget(s: Session) -> bool:
     if usd_limit is not None:
         if s.usage.cost is None:
             reasons.append(
-                "--budget-usd cannot be enforced: cost for this backend is unknown; "
-                "set NARE_PRICE_IN and NARE_PRICE_OUT"
+                "--budget-usd cannot be enforced: provider usage is incomplete"
+                if s.usage.incomplete
+                else "--budget-usd cannot be enforced: cost for this backend is "
+                "unknown; set NARE_PRICE_IN and NARE_PRICE_OUT"
             )
         elif s.usage.cost >= usd_limit:
             reasons.append(
@@ -1149,8 +1151,8 @@ async def _with_retries(
 ) -> Reply:
     """One model request, resent on a transient failure within the budget.
 
-    A failed attempt left nothing behind: the turn, usage and transcript are
-    only written once a reply arrives, and the messages resent are the same
+    Only a reply adds a turn to the transcript. After any generated output a
+    failed stream has unknown usage. The messages resent are the same
     ones, so a caching backend still finds its prefix. A failure that is not
     transient, or that outlives the budget, is raised as it came.
 
@@ -1181,7 +1183,18 @@ async def _with_retries(
     while True:
         try:
             return await admitted()
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
+            generated = getattr(exc, GENERATED_ATTR, False) is True
+            if generated or (emitted is not None and emitted.any):
+                if emitted is not None:
+                    emitted.any = True
+                s.usage += Usage(cost=None, incomplete=True)
+                # A new paid attempt would bypass the USD guard between turns.
+                if "usd" in s.budget and isinstance(exc, Exception):
+                    _record_failure(exc, classify(exc), constrained, made + 1)
+                    raise
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             if capacity is not None:
                 refusal = capacity_refusal(
                     exc,
@@ -2726,6 +2739,7 @@ async def _model_settings(
 ) -> tuple[int, Prices | None, Policy, bool] | None:
     """Bind limits, image support and prices to the actual model for this turn."""
     window = context_window
+    session.context_discovery = {}
     source = "flag"
     discover_prices = getattr(transport, "prices", None)
     try:
@@ -2761,11 +2775,36 @@ async def _model_settings(
     if window is None:
         window = 32000
         source = "default"
+    discovery = getattr(transport, "context_discovery", None)
+    note = ""
+    if (
+        (context_window is None or capabilities is not None)
+        and isinstance(discovery, dict)
+        and "reason" in discovery
+    ):
+        recovered = source == "backend" or bool(
+            capabilities and capabilities["context_window"]
+        )
+        outcome = "recovered" if recovered else "fallback"
+        session.context_discovery = {
+            **discovery,
+            "outcome": outcome,
+            "source": source,
+            "tokens": window,
+        }
+        note = f", discovery {outcome} ({discovery['reason']})"
+        if source == "default":
+            note += ", set --context-window to override"
     session.events.append(
         Event(
             "progress",
-            f"context window {window} ({source})",
+            f"context window {window} ({source}){note}",
             {
+                **(
+                    {"context_discovery": session.context_discovery}
+                    if session.context_discovery
+                    else {}
+                ),
                 **({"capabilities": capabilities} if capabilities is not None else {}),
                 "context_window": {
                     "tokens": window,

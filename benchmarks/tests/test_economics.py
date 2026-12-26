@@ -145,3 +145,29 @@ def test_unclassified_provider_error_has_an_incomplete_receipt() -> None:
     total = report.verified_cost([task(), failed])
     assert total.incomplete == 1
     assert total.known_usd == 0.1 and total.usd_per_verified is None
+
+
+def test_partial_usage_keeps_the_paid_subtotal_and_suppresses_rates() -> None:
+    line = parse_stdout(
+        json.dumps(
+            dict(
+                type="result",
+                usage=dict(
+                    input=50, output=5, cost=None, incomplete=True, known_cost=0.02
+                ),
+            )
+        )
+    )
+    assert line and line.usage_incomplete and line.known_cost == 0.02
+    partial = task(
+        cost=line.cost,
+        usage_incomplete=line.usage_incomplete,
+        known_cost=line.known_cost,
+    )
+    cost = report.verified_cost([task(), partial])
+    assert cost.incomplete == 1 and cost.known_usd == pytest.approx(0.12)
+    assert cost.usd_per_verified is None and cost.tokens_per_verified is None
+    assert (
+        report.pooled_cost([cost, report.verified_cost([task()])]).tokens_per_verified
+        is None
+    )

@@ -108,6 +108,8 @@ class RepRecord:
     corrections: int = 0
     retries: int | None = None
     judge_attempt_costs: list[float | None] | None = None
+    usage_incomplete: bool = False
+    known_cost: float | None = None
 
 
 @dataclass(frozen=True)
@@ -120,6 +122,7 @@ class VerifiedCost:
     tokens: int
     retries: int
     judge_calls: int
+    incomplete_usage: int = 0
 
     @property
     def usd_per_verified(self) -> float | None:
@@ -129,7 +132,9 @@ class VerifiedCost:
 
     @property
     def tokens_per_verified(self) -> float | None:
-        return self.tokens / self.verified if self.verified else None
+        if self.verified and not self.incomplete_usage:
+            return self.tokens / self.verified
+        return None
 
     def render(self) -> str:
         dollars = self.usd_per_verified
@@ -153,6 +158,7 @@ def pooled_cost(rows: Sequence[VerifiedCost]) -> VerifiedCost:
         tokens=sum(r.tokens for r in rows),
         retries=sum(r.retries for r in rows),
         judge_calls=sum(r.judge_calls for r in rows),
+        incomplete_usage=sum(r.incomplete_usage for r in rows),
     )
 
 
@@ -171,7 +177,11 @@ def verified_cost(records: Sequence[RepRecord]) -> VerifiedCost:
             r.judge_met is not None or r.judge_max_tokens is not None or r.judge_failed
         ):
             missing = True
-        for cost in (r.cost, *(r.judge_attempt_costs or [])):
+        # Keep paid corrections when an earlier receipt was missing.
+        if r.cost is None:
+            missing = True
+        agent = r.cost if r.cost is not None else r.known_cost
+        for cost in (agent, *(r.judge_attempt_costs or [])):
             if (
                 cost is None
                 or isinstance(cost, bool)
@@ -191,6 +201,7 @@ def verified_cost(records: Sequence[RepRecord]) -> VerifiedCost:
         tokens=sum(r.usage.get(f, 0) for r in records for f in USAGE_FIELDS),
         retries=sum(r.retries or 0 for r in records),
         judge_calls=sum(len(r.judge_attempt_costs or ()) for r in records),
+        incomplete_usage=sum(r.usage_incomplete for r in records),
     )
 
 

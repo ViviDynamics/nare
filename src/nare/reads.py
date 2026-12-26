@@ -248,6 +248,10 @@ def read_paths(s: Session) -> dict[str, dict[str, Any]]:
     latest: dict[str, dict[str, Any]] = {}
     for record in s.evidence:
         if record.get("tool") == "read":
+            # Legacy receipts predate ranges. An explicit null range on a
+            # nonempty file means the tool exposed none of its contents.
+            if record.get("size") and "bytes" in record and record["bytes"] is None:
+                continue
             latest[record["path"]] = {
                 "path": record["path"],
                 "sha256": record["sha256"],
