@@ -18,6 +18,7 @@ import json
 import operator
 import re
 import urllib.parse
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -123,6 +124,11 @@ def _check(schema: Any, path: str, root: Any, refs: dict[str, dict[str, Any]]) -
             raise UnsupportedSchema(
                 f"schema keyword {key!r}{where} must be {shape[1]}, "
                 f"got {_type_of(value)}; nare refuses a schema it cannot enforce whole"
+            )
+        if key == "required" and not all(isinstance(name, str) for name in value):
+            raise UnsupportedSchema(
+                f"schema keyword {key!r}{where} must be a list of property names, "
+                f"got {value!r}; nare refuses a schema it cannot enforce whole"
             )
         if key in _COUNTS and not _is_count(value):
             raise UnsupportedSchema(
@@ -572,6 +578,42 @@ def validate(value: Any, schema: dict[str, Any]) -> list[SchemaError]:
     is a SchemaError, which is still the string it always was."""
     check_supported(schema)
     return _validate(value, schema, (), schema)
+
+
+def accepts(value: Any, schema: dict[str, Any], root: dict[str, Any]) -> bool:
+    """Whether `value` satisfies `schema`, a part of the checked schema `root`."""
+    return not _validate(value, schema, (), root)
+
+
+def applied(
+    schema: dict[str, Any],
+    root: dict[str, Any],
+    choose: Callable[[dict[str, Any]], bool],
+) -> Iterator[dict[str, Any]]:
+    """`schema` and every schema it applies to the same value: through `$ref`,
+    `allOf`, and the `anyOf` and `oneOf` alternatives that `choose` keeps.
+    """
+    yield schema
+    parts = [_resolve(schema["$ref"], root)] if "$ref" in schema else []
+    parts += schema.get("allOf", [])
+    for keyword in ("anyOf", "oneOf"):
+        parts += filter(choose, schema.get(keyword, []))
+    for part in parts:
+        yield from applied(part, root, choose)
+
+
+def property_schema(schema: dict[str, Any], name: str) -> dict[str, Any] | None:
+    """What `schema` itself says a property holds, `{}` for any value, or None
+    when it does not describe the property. A schema that lists whole objects
+    describes everything in them.
+    """
+    properties: dict[str, dict[str, Any]] = schema.get("properties", {})
+    if name in properties:
+        return properties[name]
+    additional = schema.get("additionalProperties")
+    if isinstance(additional, dict):
+        return additional
+    return {} if additional or "enum" in schema or "const" in schema else None
 
 
 class DuplicateKeyError(ValueError):
