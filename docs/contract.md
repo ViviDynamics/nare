@@ -2137,6 +2137,37 @@ out of a run with no tools, so a tool-free request does not depend on the turn
 count. [#144](https://github.com/ViviDynamics/nare/issues/144) sends the schema
 at decode time on the anthropic rail.
 
+### On Windows
+
+The part of the library that needs no shell works on Windows. The command line,
+the terminal UI and the installer do not support it.
+
+These work, and CI runs them on Windows:
+
+- `import nare`, and `run` and `step` with `ReplayTransport` or a provider over
+  HTTP.
+- Caller tools in-process, sync and async, and cancelling a run.
+- `read`, `search` and `edit`, `require_read` and `max_tool_repeats`. `write`
+  and `edit` save every line with a Windows line ending. The check that a file
+  has not changed since it was read resolves the path and then reads the file,
+  in two steps, because Windows has no open that refuses links.
+
+These need a Unix system. Each is refused with a `ValueError` that reads
+`<feature> is not supported on Windows`, before a model call, a process or a
+lock:
+
+| Feature | Refused when |
+| --- | --- |
+| The `bash` tool and its sandbox | The `Policy` is built. `Policy()` allows `bash`, so pass `tools=` without it |
+| Command tools, check commands and verify commands | They are built from their configuration |
+| MCP sign-in (`auth` on a server) | The `Server` is built, and at `logout` |
+| The shared capacity queue (`SharedStore`) | It is built. A `LocalStore` works |
+| `require_unchanged`, `report_test_changes`, `test_patterns` and `protect_tests` | `run` starts |
+
+MCP servers without sign-in are not refused, but nothing tests them on Windows.
+File modes such as 0600 have no effect there, so a saved session has the
+permissions of its folder.
+
 ## The bash environment
 
 `bash` runs with nare's environment minus the provider credentials nare reads

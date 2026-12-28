@@ -65,6 +65,20 @@ jobs:
         env:
           NARE_REQUIRE_SANDBOX: "1"
 
+  windows:
+    # Only the library without a shell works on Windows (docs/contract.md), so
+    # this runs the tests of that part and of the refusals, not the whole suite.
+    name: library without a shell (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - run: uv sync
+      - run: uv run pytest -q tests/test_windows.py
+
   installer:
     # The release's install.sh, built, rendered and installed exactly as the
     # release job does it, so a broken installer fails a pull request rather

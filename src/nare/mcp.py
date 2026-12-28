@@ -23,6 +23,7 @@ import httpx2
 from nare import mcp_auth
 from nare.mcp_auth import Authorizer, OAuthSettings
 from nare.tool_outcomes import CallerResult
+from nare.unsupported import refuse_on_windows
 
 if TYPE_CHECKING:
     from mcp import ClientSession
@@ -57,6 +58,8 @@ class Server:
             raise ValueError("MCP server needs exactly one of command or url")
         if self.auth is not None and not isinstance(self.auth, OAuthSettings):
             raise ValueError("MCP auth must be an OAuth settings object")
+        if self.auth is not None:
+            refuse_on_windows("MCP sign-in")
         if (
             not isinstance(self.timeout, (int, float))
             or isinstance(self.timeout, bool)

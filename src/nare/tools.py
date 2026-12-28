@@ -41,6 +41,7 @@ from nare.session import FileVersions
 from nare.shell_words import _commands
 from nare.tool_outcomes import ToolOutcome
 from nare.transport import CREDENTIAL_ENV, ToolCall
+from nare.unsupported import refuse_on_windows
 from nare.verification import current_digest
 
 MAX_TOOL_OUTPUT = 30_000
@@ -769,6 +770,7 @@ async def bash_outcome(
     the call returns. It never starts unconfined: when the sandbox cannot wrap the
     shell, SandboxUnavailable is raised before anything is spawned.
     """
+    refuse_on_windows("the bash tool")
     if confine is None:
         return await _run_shell(
             command,
@@ -1759,6 +1761,10 @@ class Policy:
                 f"unknown tool {', '.join(unknown)}; "
                 f"nare has: {', '.join(sorted(TOOLS))}"
             )
+        if self.bash_sandbox:
+            refuse_on_windows("the bash sandbox")
+        if "bash" in self.tools:
+            refuse_on_windows("the bash tool, which Policy() allows by default,")
         validate_bash_rules(self.bash_allow, "allow")
         validate_bash_rules(self.bash_deny, "deny")
         if (self.bash_allow or self.bash_deny) and "bash" not in self.tools:
