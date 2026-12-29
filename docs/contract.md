@@ -675,7 +675,7 @@ has a kind, which says what a caller can do about it:
 | `reads_required` | `answer` | `error` | A final answer came before the reads `--require-reads`, `--require-read` or `--require-cited-reads` demand, and the correction budget is spent |
 | `no_answer` | `answer` | `error` | The model sent reasoning alone, or `--require-answer` exhausted corrections for missing text or a missing tool call |
 | `interrupted` | `stopped` | `error` | SIGTERM or SIGINT stopped the run (see Run deadline and stop signals) |
-| null | `failure` | `error` | No completed response: the provider call raised (a transport failure, after any retries), or nare did. `failure` says which, and how (see [Provider failures](#provider-failures)) |
+| null | `failure` | `error` | No completed response: the provider call raised (a transport failure, after any retries), or nare did, or the reply's tool calls could not be [told apart by id](#tool-call-ids). `failure` says which, and how (see [Provider failures](#provider-failures)) |
 | `mcp` | `failure` | `error` | An MCP server failed to start, list its tools, or close (see MCP tool sources) |
 | `session_write` | `failure` | `error` | The run ended but `--session` could not be written, so it cannot be resumed |
 | `root_replaced` | `failure` | `error` | `--root` or an `--add-root` was replaced during the run (removed, renamed away, or swapped for a link), so no tool call ran after it (see [Pinned roots](#pinned-roots)) |
@@ -956,7 +956,8 @@ own price. `nare contract` advertises the flag under `budget_cache_read_weight`.
 invocation runs, as `--max-turns` caps its turns: one turn can hold many calls,
 so a turn limit bounds exploration only loosely. A call counts when nare runs
 it, built-in or MCP, whatever its result; a call nare never runs (one refused
-at the cap, an `ask` beside other calls, one from a truncated turn) does not.
+at the cap, an `ask` beside other calls, one from a truncated turn, one in a
+turn a library caller's [`check_calls`](#refusing-a-whole-turn) refused) does not.
 Past the cap a call gets an `is_error` result telling the model the limit is
 reached and to answer now, and does not run; the calls before it in the same
 turn ran. The model keeps its tools for one more turn. If it answers, the run
@@ -1731,7 +1732,7 @@ asyncio.run(main())
 `step` runs one turn: one model request, and the tool calls that turn makes.
 It returns the session, and the events it produced wait in `session.events`
 for the caller to take. `step` takes `schema`, `check`, `tools`,
-`max_corrections` and `compaction`. It has no `max_turns`, `max_tool_calls`,
+`check_calls`, `max_corrections` and `compaction`. It has no `max_turns`, `max_tool_calls`,
 `max_cutoffs`, `require_reads` or `require_read`: those are `run`'s, and `run`
 builds the objects `step` takes for them. A caller that needs them uses `run`,
 which calls `step` once per turn. With `compaction="summary"`, `run` stops
@@ -1826,6 +1827,91 @@ a final answer that passes the schema, and its errors go into the
 same correction as schema errors. It needs `schema`. A check that raises ends
 the run with `status` `error` and an error event, and the exception does not
 reach the caller. See [Structured errors and checks](#structured-errors-and-checks).
+
+### Refusing a whole turn
+
+A model can propose several tool calls in one turn, and `approve` sees them one
+at a time: by the second, the first has run. `check_calls`, on `run` and `step`,
+takes a function that receives all of a turn's calls at once, as a list of
+`nare.ToolCall` in the order the model made them. It returns `None` to accept
+them, or a message to refuse them all. It may be sync or async.
+
+```python
+import asyncio
+from nare import Policy, ReplayTransport, Tool, new_session, run
+
+sent = []
+
+def one_ticket(calls):
+    if sum(call.name == "send_ticket" for call in calls) > 1:
+        return "send one ticket per turn"
+
+ticket = Tool(
+    name="send_ticket",
+    description="Send one ticket.",
+    input_schema={"type": "object", "properties": {"id": {"type": "integer"}},
+                  "required": ["id"]},
+    call=lambda args: sent.append(args["id"]) or "sent",
+)
+
+async def main() -> None:
+    transport = ReplayTransport({"replies": [
+        {"tool_calls": [{"name": "send_ticket", "args": {"id": 1}},
+                        {"name": "send_ticket", "args": {"id": 2}}]},
+        {"tool_calls": [{"name": "send_ticket", "args": {"id": 1}}]},
+        {"text": "Sent ticket 1."},
+    ]})
+    session = new_session("Send the tickets.")
+    policy = Policy(tools=frozenset({"send_ticket"}),
+                    pending=frozenset({"send_ticket"}))
+    async for _ in run(session, transport=transport, policy=policy,
+                       tools=[ticket], check_calls=one_ticket):
+        pass
+    assert session.status == "done"
+    assert sent == [1]
+    assert session.tool_calls == 1
+
+asyncio.run(main())
+```
+
+- It runs once per turn, after nare's own whole-turn checks and before any
+  approval or tool. It is not asked about a turn whose calls nare will not run
+  anyway: a cut-off or refused reply, one nare's own checks refused, the
+  turn-limit summary or a budget's final answer turn.
+- Each call has its `id`, `name` and `args`, as the model sent them: the
+  arguments have not been checked against the tool's schema yet. When they could
+  not be parsed, `args` is empty and `error` says why. With MCP deferral on, a
+  deferred tool's call is named `mcp_call` and names the tool in its arguments.
+  The list is a copy, so changing it changes nothing.
+- A refusal runs no tool and asks for no approval. Every call gets an `is_error`
+  result reading `not run: <message>`, a blank message being replaced by a plain
+  one, and the model can try again on its next turn. The turn's usage and cost
+  are recorded as usual, and its calls do not count against `max_tool_calls`.
+- Accepting is not approving: each call then goes through `approve` and the other
+  checks as it would have.
+- A check that raises, or returns anything but `None` or a str, refuses the turn
+  with a fixed message. The exception's text is not recorded, since it may hold
+  private data. A `progress` event with `detail`
+  `{"check_calls": {"raised": "<exception type>"}}` records its type alone.
+- Cancelling the run while an async check waits answers every call as
+  interrupted, so the session can be resumed.
+
+The argument is additive, belongs to the library alone, and does not change the
+contract version.
+
+#### Tool call ids
+
+A result is matched to its call by the call's `id`. When a turn has several calls
+and one has no id, or two share one, the results could not be matched, so the turn
+ends the run with `status` `error` before any check, approval or tool. This holds for
+every caller, on the command line as in the library, with `check_calls` or
+without. The reply's usage is counted, and the reply is left out of the
+transcript, so the session can be resumed. `stop_reason` is null, or the
+provider's own reason when the reply was also cut off or refused. A turn's only
+call runs even without an id, and an id may be used again in a later turn.
+
+**Behavior change:** nare used to run such calls. A backend that sends several
+calls in one turn without a distinct id for each now ends the run at that turn.
 
 ### Caller tools in-process
 

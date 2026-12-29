@@ -96,6 +96,7 @@ from nare.transport import (
     StreamingStructuredTransport,
     StreamingTransport,
     StructuredTransport,
+    ToolCall,
     ToolChoiceTransport,
     Transient,
     Transport,
@@ -633,6 +634,7 @@ _UNFINISHED: dict[StopReason, str] = {
     "refusal": "the model refused to continue",
 }
 _SCHEMA_FAILURE = "provider could not enforce the schema"
+_CALL_IDS = "the model's tool calls have missing or duplicate ids; none of them ran"
 
 # What a corrected cut-off says to the model. A turn that carried tool calls
 # is told they did not run, since its calls were never sent to the tools.
@@ -695,6 +697,8 @@ ASK_NOT_ALONE = (
     "ask was not recorded: call ask on its own, before making any change. "
     "The other calls in this turn ran."
 )
+CALLS_REFUSED = "this turn's tool calls were refused"
+CALLS_CHECK_FAILED = "not run: the check of this turn's tool calls failed"
 SUMMARY_REFUSED = (
     "Tools are disabled for the turn-limit summary: this call was not run."
 )
@@ -1033,6 +1037,37 @@ async def _check_errors(
         return [_as_error(item) for item in found]
     except Exception as exc:
         raise CheckRaised(f"check raised {type(exc).__name__}: {exc}") from exc
+
+
+# None accepts the turn's calls; a str refuses them all, and the model reads it.
+CheckCalls = Callable[[list[ToolCall]], str | None | Awaitable[str | None]]
+
+
+async def _calls_problem(
+    s: Session, check_calls: CheckCalls, calls: list[ToolCall]
+) -> str | None:
+    """Why the caller refuses this turn's calls, or None. A check that raises, or
+    returns anything else, refuses them too: only the exception's type is
+    recorded, since its text may hold the caller's own data."""
+    try:
+        found = check_calls(deepcopy(calls))
+        if inspect.isawaitable(found):
+            found = await found
+        if found is None:
+            return None
+        if not isinstance(found, str):
+            raise TypeError("check_calls returns None or a message")
+        return f"not run: {found.strip() or CALLS_REFUSED}"
+    except Exception as exc:
+        kind = type(exc).__name__
+        s.events.append(
+            Event(
+                "progress",
+                f"tool call check raised {kind}; no call ran",
+                {"check_calls": {"raised": kind}},
+            )
+        )
+        return CALLS_CHECK_FAILED
 
 
 def check_structured_output(
@@ -1859,6 +1894,7 @@ async def step(
     require_answer: bool = False,
     shared_window: bool = True,
     decision: DecisionCheck | None = None,
+    check_calls: CheckCalls | None = None,
 ) -> Session:
     # As run() does: a caller that drives step() itself with a typo is told,
     # rather than getting elide.
@@ -2143,6 +2179,18 @@ async def step(
             max_corrections,
             comparable=False,
         )
+    ids = [call.id for call in reply.tool_calls]
+    if len(ids) > 1 and (not all(ids) or len(set(ids)) < len(ids)):
+        # Not kept either: no result could answer these calls on a resume.
+        s.events.append(cost)
+        s.cutoffs += reply.stop_reason in CUTOFF_REASONS
+        s.stop_reason = reply.stop_reason if reply.stop_reason in _UNFINISHED else None
+        if stop_for_replaced_root(s, policy):
+            return s
+        s.status = "error"
+        s.error = _CALL_IDS
+        s.events.append(Event("error", s.error))
+        return s
     # Account for the turn, but never save an unusable assistant message or
     # let text from a missing tool call become validated partial output.
     if (
@@ -2389,6 +2437,8 @@ async def step(
             problem = commands.problem(reply.tool_calls) if commands else None
             if not problem and decision and not (summary or wrapup):
                 problem = decision.problem(reply.tool_calls, policy)
+            if not problem and check_calls and not (summary or wrapup):
+                problem = await _calls_problem(s, check_calls, reply.tool_calls)
             # A refused ask (the policy excludes it) still goes to dispatch, so
             # the model learns it cannot ask at all rather than being told to
             # retry it alone.
@@ -2616,6 +2666,7 @@ async def _live_step(
     sums: ToolSums | None = None,
     require_answer: bool = False,
     shared_window: bool = True,
+    check_calls: CheckCalls | None = None,
 ) -> AsyncGenerator[Event, None]:
     queue: asyncio.Queue[Event] = asyncio.Queue()
     buffers: dict[Literal["progress", "thinking"], LiveText] = {
@@ -2673,6 +2724,7 @@ async def _live_step(
             compaction_target=compaction_target,
             summary_tier=summary_tier,
             capacity=capacity,
+            check_calls=check_calls,
         )
     )
     waiter: asyncio.Task[Event] | None = None
@@ -2870,6 +2922,7 @@ async def _run(
     diagnose: Check | None = None,
     budget_wrapup: float | None = None,
     cache_read_weight: float | None = None,
+    check_calls: CheckCalls | None = None,
 ) -> AsyncGenerator[Event, None]:
     """Advance the session to a terminal status, yielding events as they occur.
 
@@ -3100,6 +3153,7 @@ async def _run(
                             compaction_target=compaction_target,
                             summary_tier=summary_tier,
                             capacity=capacity,
+                            check_calls=check_calls,
                         )
                     ) as stream:
                         async for event in stream:
@@ -3135,6 +3189,7 @@ async def _run(
                         compaction_target=compaction_target,
                         summary_tier=summary_tier,
                         capacity=capacity,
+                        check_calls=check_calls,
                     )
                 if wrapup_limit is not None:
                     wrapup_limit.observe(
@@ -3253,6 +3308,7 @@ async def run(
     diagnose: Check | None = None,
     budget_wrapup: float | None = None,
     cache_read_weight: float | None = None,
+    check_calls: CheckCalls | None = None,
 ) -> AsyncGenerator[Event, None]:
     session.routing = []
     routing.validate_routes(
@@ -3417,6 +3473,7 @@ async def run(
                     compaction_target=compaction_target,
                     budget_wrapup=budget_wrapup,
                     cache_read_weight=cache_read_weight,
+                    check_calls=check_calls,
                 )
             ) as stream:
                 async for event in stream:
