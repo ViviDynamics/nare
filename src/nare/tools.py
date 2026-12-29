@@ -36,7 +36,7 @@ from nare.bash_rules import validate as validate_bash_rules
 from nare.events import redact
 from nare.mcp import ExternalTool
 from nare.roots import RootPins
-from nare.schema import validate
+from nare.schema import accepts, applied, property_schema, validate
 from nare.session import FileVersions
 from nare.shell_words import _commands
 from nare.tool_outcomes import ToolOutcome
@@ -1986,28 +1986,49 @@ def check_arguments(
     *,
     own_type_check: bool = False,
 ) -> tuple[dict[str, Any], list[str]]:
-    """A tool call's arguments checked against its input schema: the arguments
-    to run with, and every problem, in the tool's terms.
+    """A tool call's arguments checked against its whole input schema: the
+    arguments to run with, and every problem, in the tool's terms.
 
-    A null optional parameter is read as absent: some models send every
-    parameter, null when unused. Unknown parameters are refused, which also
-    keeps the model away from the keywords nare sets itself (`base`, `cwd`,
-    `credentials`). `own_type_check` leaves the types to the tool, as `ask` does.
+    A null optional parameter is read as absent, unless its schema accepts null:
+    some models send every parameter, null when unused. A parameter that no part
+    of the schema matching the call describes is refused, which also keeps the
+    model away from the keywords nare sets itself (`base`, `cwd`, `credentials`).
+    `own_type_check` leaves the types to the tool, as `ask` does.
     """
-    properties: dict[str, Any] = schema.get("properties", {})
-    required: list[str] = schema.get("required", [])
-    args = {k: v for k, v in args.items() if v is not None or k in required}
-    errors = [f"missing required parameter {p}" for p in required if p not in args]
-    takes = ", ".join(properties) or "no parameters"
-    errors += [
-        f"unknown parameter {p}; {name} takes {takes}"
-        for p in args
-        if p not in properties
-    ]
-    if not own_type_check:
-        known = {p: v for p, v in args.items() if p in properties}
-        errors += validate(known, {"type": "object", "properties": properties})
-    return args, errors
+    always = list(applied(schema, schema, lambda _: False))
+    possible = list(applied(schema, schema, lambda _: True))
+    required = dict.fromkeys(p for part in always for p in part.get("required", []))
+
+    def takes_null(name: str) -> bool:
+        fixed = _described(always, name)
+        if fixed:
+            return all(accepts(None, sub, schema) for sub in fixed)
+        return any(accepts(None, sub, schema) for sub in _described(possible, name))
+
+    args = {
+        k: v for k, v in args.items() if v is not None or k in required or takes_null(k)
+    }
+    broken = [] if own_type_check else validate(args, schema)
+    # Once the call is valid, only the alternatives it matches describe it.
+    matching = (
+        possible
+        if broken
+        else list(applied(schema, schema, lambda part: accepts(args, part, schema)))
+    )
+    missing = [p for p in required if p not in args]
+    unknown = [p for p in args if not _described(matching, p)]
+    names = dict.fromkeys(p for part in matching for p in part.get("properties", {}))
+    takes = ", ".join(names) or "no parameters"
+    errors = [f"missing required parameter {p}" for p in missing]
+    errors += [f"unknown parameter {p}; {name} takes {takes}" for p in unknown]
+    said = {f"missing required property: {p}" for p in missing}
+    said |= {f"unexpected property: {p}" for p in unknown}
+    return args, errors + [e for e in broken if e not in said]
+
+
+def _described(parts: list[dict[str, Any]], name: str) -> list[dict[str, Any]]:
+    found = (property_schema(part, name) for part in parts)
+    return [sub for sub in found if sub is not None]
 
 
 def _arguments(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
