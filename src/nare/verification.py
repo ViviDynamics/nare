@@ -5,12 +5,15 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+import sys
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from io import BufferedReader
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from nare.unsupported import refuse_on_windows
 
 if TYPE_CHECKING:
     from nare.loop import Check
@@ -54,6 +57,14 @@ def _fingerprint(root: Path, name: str) -> tuple[int, bytes]:
 
 def current_digest(path: Path) -> str | None:
     """Hash a resolved absolute file. Missing files, links and pipes fail closed."""
+    if sys.platform == "win32":
+        # No O_NOFOLLOW there: a path that resolves elsewhere holds a link.
+        try:
+            if path.resolve() != path or not path.is_file():
+                return None
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+        except (ValueError, OSError, RuntimeError):
+            return None
     try:
         return _fingerprint(Path(path.anchor), str(path.relative_to(path.anchor)))[
             1
@@ -83,6 +94,8 @@ class WorkCheck:
     def start(cls, root: Path, names: Sequence[str], verify: Check | None) -> WorkCheck:
         if verify is not None and not callable(verify):
             raise ValueError("verify must be a callable")
+        if names:
+            refuse_on_windows("require_unchanged")
         identity = root.lstat()
         before = {}
         for name in names:

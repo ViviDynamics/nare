@@ -74,6 +74,10 @@ or `gh release view --repo ViviDynamics/nare --json tagName --jq .tagName`.
 `nare`, and so does the session file. A caller records the version that
 produced a result rather than whatever main was that day.
 
+On Windows, only the part of the Python library that needs no shell works. The
+command line and the installer do not support it. See
+[on Windows](docs/contract.md#on-windows).
+
 ### Other ways to install
 
 Every release also publishes a wheel and a container image, which is how

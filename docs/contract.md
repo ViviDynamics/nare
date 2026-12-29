@@ -1623,15 +1623,39 @@ result that names the status and carries stderr. A command still running after
 reads `timed out after N seconds`. An unknown field, a missing or empty
 `command`, or a non-positive `timeout` exits 2 before the run starts. A run
 cancelled while a command is running kills it, with its process group, too.
-An `input_schema` that nare cannot enforce is refused at registration.
 
 Names are 1 to 64 letters, digits, underscores or hyphens. A name may not be a
 built-in name, and may not contain `__`, the separator MCP uses for `alias__tool`,
 so the two sources cannot collide. A name registered twice is refused.
 
-Arguments are checked before approval, as built-in arguments are. A call with
-an unknown or missing parameter, or a value of the wrong type, is an error
-result, and nobody is asked to approve it. A call that passes goes through the
+Arguments are checked before approval, as built-in arguments are, against the
+whole `input_schema`. The keywords are the ones listed in
+[Answer schemas](#answer-schemas), enforced at every depth: `anyOf`, `oneOf`,
+`allOf`, `enum` and `const` on the arguments as a whole, local `$ref` into
+`$defs`, bounds, and nested objects. A schema using anything else, or a
+reference that does not resolve, is refused at registration (exit 2 on the
+command line), so it never fails inside a run.
+
+- The top-level schema must say `"type": "object"`.
+- An unknown parameter is refused, even when the schema has no
+  `additionalProperties`. To take extra parameters, set `additionalProperties`
+  to `true` or to a schema their values must satisfy. This default is for the
+  tool's own parameters: a nested object is closed only by
+  `"additionalProperties": false`.
+- A parameter is known when `properties` names it at the top level, in a
+  schema reached by `$ref` or `allOf`, or in an `anyOf` or `oneOf` alternative
+  the call matches. One that only another alternative names is refused as
+  unknown, since nothing checked its value. An `enum` or `const` of whole
+  objects makes the parameters in them known.
+- An optional parameter sent as `null` is read as absent, unless its schema
+  accepts `null`, in which case the tool receives the `null`. This applies to
+  the tool's own parameters only: a `null` inside a nested object is checked as
+  sent. A parameter that only an alternative requires counts as optional here,
+  so `null` for the unused one of two targets is read as absent.
+- Arguments that repeat a key are refused, as for [every tool](#tool-arguments).
+
+A call that breaks the schema is an error result naming every problem, and
+nobody is asked to approve it. A call that passes goes through the
 approval seam: `--yes` on the command line, or the `approve` callable in the
 library. A denial is an error result, as for built-ins.
 
@@ -2222,6 +2246,37 @@ the MCP client only when a run configures MCP servers, which shortens startup.
 out of a run with no tools, so a tool-free request does not depend on the turn
 count. [#144](https://github.com/ViviDynamics/nare/issues/144) sends the schema
 at decode time on the anthropic rail.
+
+### On Windows
+
+The part of the library that needs no shell works on Windows. The command line,
+the terminal UI and the installer do not support it.
+
+These work, and CI runs them on Windows:
+
+- `import nare`, and `run` and `step` with `ReplayTransport` or a provider over
+  HTTP.
+- Caller tools in-process, sync and async, and cancelling a run.
+- `read`, `search` and `edit`, `require_read` and `max_tool_repeats`. `write`
+  and `edit` save every line with a Windows line ending. The check that a file
+  has not changed since it was read resolves the path and then reads the file,
+  in two steps, because Windows has no open that refuses links.
+
+These need a Unix system. Each is refused with a `ValueError` that reads
+`<feature> is not supported on Windows`, before a model call, a process or a
+lock:
+
+| Feature | Refused when |
+| --- | --- |
+| The `bash` tool and its sandbox | The `Policy` is built. `Policy()` allows `bash`, so pass `tools=` without it |
+| Command tools, check commands and verify commands | They are built from their configuration |
+| MCP sign-in (`auth` on a server) | The `Server` is built, and at `logout` |
+| The shared capacity queue (`SharedStore`) | It is built. A `LocalStore` works |
+| `require_unchanged`, `report_test_changes`, `test_patterns` and `protect_tests` | `run` starts |
+
+MCP servers without sign-in are not refused, but nothing tests them on Windows.
+File modes such as 0600 have no effect there, so a saved session has the
+permissions of its folder.
 
 ## The bash environment
 
@@ -3550,7 +3605,7 @@ validates without edits.
 
 | Kind | Keywords |
 | --- | --- |
-| Types and shape | `type` (a single type name), `properties`, `required`, `items` (one schema), `additionalProperties` (`true`, `false`, or a schema every unnamed property's value must satisfy), `enum`, `const` |
+| Types and shape | `type` (a single type name), `properties`, `required` (a list of names), `items` (one schema), `additionalProperties` (`true`, `false`, or a schema every unnamed property's value must satisfy), `enum`, `const` |
 | Strings | `minLength`, `maxLength` (counted in characters), `pattern` |
 | Arrays | `minItems`, `maxItems`, `uniqueItems` |
 | Numbers | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` (numbers, not the draft 4 booleans) |

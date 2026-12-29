@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from nare.events import Event
+from nare.unsupported import refuse_on_windows
 from nare.verification import current_digest
 
 if TYPE_CHECKING:
@@ -56,6 +57,7 @@ class TestMonitor:
     def __init__(
         self, policy: Policy, protect: bool, patterns: tuple[str, ...]
     ) -> None:
+        refuse_on_windows("test file monitoring")
         self.roots = (policy.real_root or Path.cwd(), *policy.real_extra_roots)
         self.protect = protect
         self.patterns = patterns

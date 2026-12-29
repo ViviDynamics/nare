@@ -31,6 +31,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, Protocol, TypeVar
 
+from nare.unsupported import refuse_on_windows
+
 if sys.platform != "win32":
     import fcntl
 
@@ -193,8 +195,7 @@ class SharedStore:
     """
 
     def __init__(self, directory: Path, ceiling: int) -> None:
-        if sys.platform == "win32":
-            raise ValueError("a shared capacity limiter needs POSIX file locks")
+        refuse_on_windows("the shared capacity queue")
         self._dir = directory
         self._ceiling = ceiling
         self._dir.mkdir(parents=True, exist_ok=True)
