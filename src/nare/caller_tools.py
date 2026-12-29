@@ -28,6 +28,7 @@ from nare.mcp import ExternalTool
 from nare.schema import UnsupportedSchema, check_supported
 from nare.tool_outcomes import CallerResult, ToolOutcome
 from nare.tools import TOOLS, _shell_env, check_arguments
+from nare.unsupported import refuse_on_windows
 
 # A command tool that does not say how long it may run is stopped after this.
 COMMAND_TIMEOUT_DEFAULT = 30.0
@@ -370,6 +371,7 @@ def command_check(
     non-zero exit, a timeout or output that is not a list raises
     CheckCommandFailed; a cancellation kills the group and passes through.
     """
+    refuse_on_windows("a check command")
     argv = list(command)
 
     async def check(answer: Any, reads: list[dict[str, Any]]) -> list[Any]:
@@ -402,6 +404,7 @@ def command_verifier(
     command: Sequence[str], *, timeout: float, root: Path, extra_roots: Sequence[Path]
 ) -> Callable[[Any, list[dict[str, Any]]], Awaitable[list[str]]]:
     """Exit zero passes. A normal nonzero exit requests a repair."""
+    refuse_on_windows("a verify command")
     argv = list(command)
     if any("\x00" in arg for arg in argv):
         raise ValueError("--verify-command arguments cannot contain NUL")
@@ -449,6 +452,7 @@ def command_tools(
     optional `timeout` in seconds. Raises ValueError for anything malformed,
     before any run starts.
     """
+    refuse_on_windows("command tools")
     if not isinstance(value, dict):
         raise ValueError("command tools must be an object keyed by tool name")
     tools: list[Tool] = []

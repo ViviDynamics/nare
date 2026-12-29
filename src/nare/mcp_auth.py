@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import fcntl
 import json
 import logging
 import math
@@ -37,6 +36,7 @@ import os
 import re
 import secrets
 import stat
+import sys
 import tempfile
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
@@ -46,6 +46,10 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
 
 from nare.events import redact
+from nare.unsupported import refuse_on_windows
+
+if sys.platform != "win32":
+    import fcntl
 
 if TYPE_CHECKING:
     import httpx2
@@ -608,6 +612,7 @@ def build_provider(
 ) -> Any:
     """The httpx auth for one remote server. Without an authorizer the flow is
     not interactive: stored tokens may be refreshed, and anything else fails."""
+    refuse_on_windows("MCP sign-in")
     from mcp.client.auth import OAuthClientProvider
     from mcp.shared.auth import OAuthClientMetadata
 
@@ -903,6 +908,7 @@ async def logout(alias: str, server: Server | None = None) -> str:
     The token lock is held throughout, so a refresh in another process cannot
     store a token after this logout.
     """
+    refuse_on_windows("MCP sign-in")
     path = _token_path(alias)
     async with _TokenLock(path.parent, alias):
         record = _read_record(path)
