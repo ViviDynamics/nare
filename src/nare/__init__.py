@@ -16,7 +16,16 @@ from nare.caller_tools import CallContext, Tool, ToolError
 from nare.contract import NARE_VERSION
 from nare.events import Event
 from nare.loop import run, step
-from nare.session import Message, Session, Usage, dumps, fork, loads, new_session
+from nare.session import (
+    Message,
+    Session,
+    Usage,
+    append_user_image,
+    dumps,
+    fork,
+    loads,
+    new_session,
+)
 from nare.tools import Policy, approve_all
 from nare.transport import Reply, Timing, ToolCall, Transport, make_transport
 from nare.transport.replay import ReplayTransport
@@ -37,6 +46,7 @@ __all__ = [
     "ToolError",
     "Transport",
     "Usage",
+    "append_user_image",
     "approve_all",
     "dumps",
     "fork",

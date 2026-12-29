@@ -189,6 +189,7 @@ def describe() -> dict[str, Any]:
     from nare.caller_tools import COMMAND_TIMEOUT_DEFAULT
     from nare.capacity import CEILING_DEFAULT, FLOOR_DEFAULT, QUIET_SECONDS_DEFAULT
     from nare.compact import COMPACTION_DEFAULT, COMPACTION_MODES, TARGET, TRIGGER
+    from nare.images import MAX_IMAGE_BYTES, MAX_IMAGE_EDGE, MAX_IMAGE_PIXELS
     from nare.loop import (
         BUDGET_WRAPUP_DEFAULT,
         CAPACITY_REFUSALS_DEFAULT,
@@ -203,9 +204,6 @@ def describe() -> dict[str, Any]:
         EVIDENCE_TOOLS,
         LIST_LIMIT,
         MATCH_WIDTH,
-        MAX_IMAGE_BYTES,
-        MAX_IMAGE_EDGE,
-        MAX_IMAGE_PIXELS,
         MAX_PAGE,
         MAX_SAVED_CHARS,
         MAX_TOOL_OUTPUT,

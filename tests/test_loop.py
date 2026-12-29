@@ -408,6 +408,7 @@ def test_the_public_api_is_the_documented_surface() -> None:
         "ToolError",
         "Transport",
         "Usage",
+        "append_user_image",
         "approve_all",
         "dumps",
         "fork",
