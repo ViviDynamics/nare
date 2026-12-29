@@ -12,7 +12,7 @@ async def main() -> None:
 asyncio.run(main())
 """
 
-from nare.caller_tools import Tool, ToolError
+from nare.caller_tools import CallContext, Tool, ToolError
 from nare.contract import NARE_VERSION
 from nare.events import Event
 from nare.loop import run, step
@@ -24,6 +24,7 @@ from nare.transport.replay import ReplayTransport
 __version__ = NARE_VERSION
 
 __all__ = [
+    "CallContext",
     "Event",
     "Message",
     "Policy",

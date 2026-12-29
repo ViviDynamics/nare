@@ -144,7 +144,10 @@ class ExternalTool:
     arguments: Callable[[dict[str, Any]], tuple[dict[str, Any], list[str]]] | None = (
         None
     )
-    classified_call: Callable[[dict[str, Any]], Awaitable[CallerResult]] | None = None
+    # Takes the checked arguments and the call's id.
+    classified_call: Callable[..., Awaitable[CallerResult]] | None = None
+    # The caller tool asked for a context, so a cancel while it runs is recorded.
+    context: bool = False
 
 
 async def _bounded[Result](

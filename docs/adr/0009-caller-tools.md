@@ -49,3 +49,12 @@ connection or state should use MCP instead.
 The contract gains a `caller_tools` section and a `caller` key in the tool
 result and output maps. Both are additive, so the contract version does not
 change.
+
+## Note (2026-12-28)
+
+An in-process tool can opt in to a call context with `Tool(..., context=True)`:
+the session's and the call's ids, a deadline from the tool's own `timeout`, and
+a signal that nare stopped waiting. The opt-in is a field, not a reading of the
+function's signature, so no existing tool changes. nare still cannot stop a
+function. It stops waiting for one, drops what arrives later, and reports the
+call as timed out or cancelled with an unknown effect.

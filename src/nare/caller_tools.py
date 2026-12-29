@@ -17,21 +17,25 @@ import re
 import shutil
 import signal
 import subprocess
+import threading
+import time
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from nare.events import redact
 from nare.mcp import ExternalTool
 from nare.schema import UnsupportedSchema, check_supported
-from nare.tool_outcomes import CallerResult, ToolOutcome
+from nare.tool_outcomes import UNKNOWN_EFFECT, CallerResult, ToolOutcome
 from nare.tools import TOOLS, _shell_env, check_arguments
 from nare.unsupported import refuse_on_windows
 
 # A command tool that does not say how long it may run is stopped after this.
 COMMAND_TIMEOUT_DEFAULT = 30.0
+# How long a stopped coroutine has to clean up before nare moves on without it.
+CLEANUP_WAIT = 1.0
 
 _NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 _COMMAND_KEYS = frozenset({"description", "input_schema", "command", "timeout"})
@@ -53,6 +57,30 @@ class ToolError(Exception):
         self.code = code
 
 
+@dataclass(frozen=True, repr=False)
+class CallContext:
+    """What one call may know about itself, for a `Tool` with `context=True`.
+
+    `call_id` is None when the model sent the turn's only call without an id.
+    `deadline` is a `time.monotonic()` time, or None without a time limit.
+    """
+
+    session_id: str
+    call_id: str | None
+    deadline: float | None = None
+    _stop: threading.Event = field(
+        default_factory=threading.Event, init=False, compare=False
+    )
+
+    @property
+    def cancelled(self) -> bool:
+        """True once the run was cancelled or the deadline passed. Nothing the
+        function returns after that is used, so it should stop."""
+        return self._stop.is_set() or (
+            self.deadline is not None and time.monotonic() >= self.deadline
+        )
+
+
 @dataclass(frozen=True)
 class Tool:
     """A tool the caller implements, offered to the model beside the built-ins.
@@ -62,12 +90,18 @@ class Tool:
     be a plain function or a coroutine function. A sync call runs in a worker
     thread, so it does not block the event loop; nare cannot stop either kind,
     so a caller bounds its own function.
+
+    With `context=True`, `call` also receives a `CallContext`, and `timeout` may
+    limit how many seconds nare waits for the call. The function has to stop
+    itself: a stopped call may still have had an effect.
     """
 
     name: str
     description: str
     input_schema: dict[str, Any]
-    call: Callable[[dict[str, Any]], Any]
+    call: Callable[..., Any]
+    context: bool = False
+    timeout: float | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -89,6 +123,20 @@ class Tool:
             raise ValueError(f"tool {self.name} needs an object input_schema")
         if not callable(self.call):
             raise ValueError(f"tool {self.name} needs a callable call")
+        if not isinstance(self.context, bool):
+            raise ValueError(f"tool {self.name} context must be True or False")
+        if self.timeout is not None:
+            if not self.context:
+                raise ValueError(f"tool {self.name} timeout needs context=True")
+            if (
+                not isinstance(self.timeout, (int, float))
+                or isinstance(self.timeout, bool)
+                or not math.isfinite(self.timeout)
+                or self.timeout <= 0
+            ):
+                raise ValueError(
+                    f"tool {self.name} timeout must be a positive finite number"
+                )
         # Refused now, not at the first call: a schema nare cannot enforce would
         # otherwise fail inside the run.
         try:
@@ -101,19 +149,76 @@ def _as_text(value: Any) -> str:
     return value if isinstance(value, str) else json.dumps(value, default=str)
 
 
-def as_external(tool: Tool) -> ExternalTool:
+async def _invoke(function: Callable[..., Any], *args: Any) -> Any:
+    if inspect.iscoroutinefunction(function):
+        value = await function(*args)
+    else:
+        value = await asyncio.to_thread(function, *args)
+    if inspect.isawaitable(value):
+        value = await value
+    return value
+
+
+# The event loop holds tasks weakly, so a call nare stopped waiting for is kept here.
+_calls: set[asyncio.Task[Any]] = set()
+
+
+def _ended(task: asyncio.Task[Any]) -> None:
+    _calls.discard(task)
+    if not task.cancelled():
+        # Retrieved, or asyncio would log a late failure's text.
+        task.exception()
+
+
+async def _finished(
+    tool: Tool, args: dict[str, Any], context: CallContext
+) -> asyncio.Task[Any] | None:
+    """The call's task once it ended in time, or None when its deadline passed.
+    A call that did not end is told to stop, at its deadline or when the run is
+    cancelled, and its result is never read.
+    """
+    task = asyncio.create_task(_invoke(tool.call, args, context))
+    _calls.add(task)
+    task.add_done_callback(_ended)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=tool.timeout)
+        return task if done and not context.cancelled else None
+    finally:
+        if not task.done():
+            context._stop.set()
+            task.cancel()
+            await asyncio.wait({task}, timeout=CLEANUP_WAIT)
+
+
+def as_external(tool: Tool, session_id: str = "") -> ExternalTool:
     """The policy's form of a caller tool: its schema, its call, and its
     argument check, which dispatch runs before approval.
     """
 
-    async def classified_call(args: dict[str, Any]) -> CallerResult:
+    async def classified_call(
+        args: dict[str, Any], call_id: str | None = None
+    ) -> CallerResult:
         try:
-            if inspect.iscoroutinefunction(tool.call):
-                value = await tool.call(args)
+            if tool.context:
+                deadline = (
+                    None if tool.timeout is None else time.monotonic() + tool.timeout
+                )
+                context = CallContext(session_id, call_id or None, deadline)
+                task = await _finished(tool, args, context)
+                if task is None:
+                    return CallerResult(
+                        f"timed out after {tool.timeout:g} seconds; {UNKNOWN_EFFECT}",
+                        True,
+                        ToolOutcome("timed_out"),
+                    )
+                if task.cancelled():
+                    # The function cancelled itself; the run was not cancelled.
+                    return CallerResult(
+                        "CancelledError: ", True, ToolOutcome("unexpected_error")
+                    )
+                value = task.result()
             else:
-                value = await asyncio.to_thread(tool.call, args)
-            if inspect.isawaitable(value):
-                value = await value
+                value = await _invoke(tool.call, args)
         except ToolError as exc:
             return CallerResult(str(exc), True, ToolOutcome("caller_error", exc.code))
         except Exception as exc:
@@ -139,10 +244,11 @@ def as_external(tool: Tool) -> ExternalTool:
         source="caller",
         arguments=arguments,
         classified_call=classified_call,
+        context=tool.context,
     )
 
 
-def external_tools(tools: Iterable[Tool]) -> dict[str, ExternalTool]:
+def external_tools(tools: Iterable[Tool], session_id: str) -> dict[str, ExternalTool]:
     """Every caller tool in the policy's form. A name registered twice is
     refused, because the model could not tell the two apart.
     """
@@ -152,7 +258,7 @@ def external_tools(tools: Iterable[Tool]) -> dict[str, ExternalTool]:
             raise TypeError("tools must be nare.Tool values")
         if tool.name in external:
             raise ValueError(f"tool {tool.name} is registered twice")
-        external[tool.name] = as_external(tool)
+        external[tool.name] = as_external(tool, session_id)
     return external
 
 
