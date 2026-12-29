@@ -61,6 +61,7 @@ from nare.corrections import (
 )
 from nare.decision import GUIDE, DecisionCheck
 from nare.events import Event, LiveText, redact, redact_value
+from nare.images import attachment_refusal, is_attached, scrub_exception
 from nare.mcp import Server, connect
 from nare.reads import NO_READS, ReadRequirement, read_record, unmet
 from nare.reads import build as build_reads
@@ -1105,6 +1106,22 @@ def _without_images(messages: list[Message], model: str) -> list[Message]:
     return copied
 
 
+def _refuse_images(s: Session, policy: Policy) -> bool:
+    """End the run when an attached image cannot be sent, rather than let the
+    model answer about a picture it never saw."""
+    for block in (b for m in s.messages for b in m.content if is_attached(b)):
+        refusal = attachment_refusal(
+            block, image_input=policy.image_input, image_model=policy.image_model
+        )
+        if refusal is not None:
+            s.status = "error"
+            s.stop_reason = None
+            s.error = refusal
+            s.events.append(Event("error", refusal))
+            return True
+    return False
+
+
 def result_event(
     name: str,
     result: dict[str, Any],
@@ -1184,6 +1201,7 @@ async def _with_retries(
         try:
             return await admitted()
         except (Exception, asyncio.CancelledError) as exc:
+            scrub_exception(exc, (b for m in s.messages for b in m.content))
             generated = getattr(exc, GENERATED_ATTR, False) is True
             if generated or (emitted is not None and emitted.any):
                 if emitted is not None:
@@ -1708,6 +1726,8 @@ def _compaction_text(report: CompactionReport) -> str:
         )
     return (
         f"compacted: {done}"
+        + (f", dropped {report.images} older attached image" if report.images else "")
+        + ("s" if report.images > 1 else "")
         + (f", dropped {report.thinking} thinking blocks" if report.thinking else "")
         + f", ~{report.before:.0f} -> ~{report.after:.0f} tokens"
     )
@@ -1872,6 +1892,8 @@ async def step(
             policy,
             external={**policy.external, **external_tools(tools)},
         )
+    if _refuse_images(s, policy):
+        return s
     offered = policy.schemas()
     # A summary keeps this turn's tools on the wire, so the request's prefix
     # matches the turn before it: signed thinking binds to the tools array, and

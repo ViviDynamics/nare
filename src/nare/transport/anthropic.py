@@ -25,6 +25,7 @@ from anthropic.types import Message as AnthropicMessage
 from anthropic.types import MessageParam, ToolParam
 
 from nare.accounting import Prices
+from nare.images import attached_source, is_attached
 from nare.repetition import RepetitionWatch, degenerate, looping
 from nare.schema import DuplicateKeyError, loads_unique
 from nare.session import Message, Usage, sent_back
@@ -213,7 +214,13 @@ def messages_from(
         else:
             output.append(raw)
     for message in output:
-        for block in message["content"]:
+        for index, block in enumerate(message["content"]):
+            if is_attached(block):
+                source = attached_source(
+                    block, image_input=image_input, image_model=image_model
+                )
+                message["content"][index] = {"type": "image", "source": source}
+                continue
             image = (
                 block.pop("image", None) if block.get("type") == "tool_result" else None
             )

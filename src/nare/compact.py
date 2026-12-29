@@ -14,6 +14,7 @@ from typing import Any, Literal
 
 from nare import mcp_defer
 from nare.events import redact
+from nare.images import carried_image, described, is_attached
 from nare.session import (
     Message,
     Session,
@@ -133,9 +134,9 @@ def context_chars(messages: list[Message], *, image_input: bool = True) -> int:
         # thinking in, so its prefix delta comes out negative by that much.
         message["content"] = [b for b in message["content"] if sent_back(b)]
         for block in message["content"]:
-            image = block.get("image") if block.get("type") == "tool_result" else None
-            if isinstance(image, dict):
-                if not image_input:
+            image = carried_image(block)
+            if image is not None:
+                if not image_input and not is_attached(block):
                     block.pop("image")
                     continue
                 image.get("source", {}).pop("data", None)
@@ -170,7 +171,9 @@ class RequestContext:
     def chars(self, messages: list[Message], image_input: bool) -> int:
         # Images are billed by dimensions, never by the base64 string. Keep
         # the existing tile estimate for turns that carry one.
-        if self.parts is None or any("image" in b for m in messages for b in m.content):
+        if self.parts is None or any(
+            carried_image(b) for m in messages for b in m.content
+        ):
             return self.prefix_chars + context_chars(messages, image_input=image_input)
         _, _, history = self.parts(messages)
         return self.prefix_chars + len(json.dumps(history, ensure_ascii=False))
@@ -241,6 +244,7 @@ class CompactionReport:
     thinking: int = 0
     mode: CompactionMode = "elide"
     summarized: int = 0
+    images: int = 0
 
 
 def _drop_thinking(s: Session, start: int) -> int:
@@ -258,6 +262,17 @@ def _drop_thinking(s: Session, start: int) -> int:
             dropped += len(message.content) - len(kept)
             message.content = kept
     return dropped
+
+
+def _current_image(messages: list[Message]) -> dict[str, Any] | None:
+    """The newest attached image, which compaction never drops."""
+    attached = [b for m in messages for b in m.content if is_attached(b)]
+    return attached[-1] if attached else None
+
+
+def _image_stub(block: dict[str, Any]) -> dict[str, Any]:
+    text = f"{PREFIX} an older image ({described(block)}) is no longer shown.]"
+    return {"type": "text", "text": text}
 
 
 def _external_excerpt(content: str) -> str:
@@ -409,6 +424,19 @@ def compact(
         s, window, protected_from, image_input=image_input, point=point, sizing=sizing
     )
     thinking += dropped
+    images = 0
+    keep = _current_image(s.messages)
+    for i, message in enumerate(s.messages[:protected_from]):
+        for j, block in enumerate(message.content):
+            if (
+                is_attached(block)
+                and block is not keep
+                and estimate(s, image_input=image_input, request=sizing)
+                > sizing.target(window, point)
+            ):
+                message.content[j] = _image_stub(block)
+                images += 1
+                thinking += _drop_thinking(s, i)
     # Two protected turns alone can exceed the target. Allow at most half of
     # the headroom left in the window after ordinary elision. Count JSON
     # escaping as the estimator does, across the whole sequence.
@@ -462,8 +490,9 @@ def compact(
             window,
             inputs,
             thinking,
+            images=images,
         )
-        if elided or inputs
+        if elided or inputs or images
         else None
     )
 
@@ -591,8 +620,8 @@ def _archived(message: Message) -> dict[str, Any]:
     transcript on disk does, so the archive does not grow by a screenshot."""
     record = asdict(message)
     for block in record["content"]:
-        image = block.get("image") if block.get("type") == "tool_result" else None
-        if isinstance(image, dict) and isinstance(image.get("source"), dict):
+        image = carried_image(block)
+        if image is not None and isinstance(image.get("source"), dict):
             image["source"].pop("data", None)
     return record
 
@@ -624,11 +653,24 @@ def apply_summary(
     carried, as the summary has read it. Without one, every user text block is
     carried, since dropping what a person said is the worse mistake. The replaced
     messages go to `s.summaries`, the thinking sent back goes, and the
-    estimate's saved boundaries move onto the shorter transcript. A summary
+    estimate's saved boundaries move onto the shorter transcript. The current
+    attached image is carried too, and an older one leaves a stub. A summary
     that would not lower the estimate is refused with `s` untouched. Pure: the
     model call is loop.step()'s.
     """
     before = estimate(s, image_input=image_input, request=sizing)
+    keep = _current_image(s.messages)
+    carried: list[dict[str, Any]] = []
+    images = 0
+    for message in s.messages[1 : plan.cut]:
+        if message.role != "user":
+            continue
+        for block in message.content:
+            if block is keep or _carried(block, notice):
+                carried.append(deepcopy(block))
+            elif is_attached(block):
+                carried.append(_image_stub(block))
+                images += 1
     first = Message(
         "user",
         [
@@ -640,13 +682,7 @@ def apply_summary(
                     and str(b.get("text", "")).startswith(SUMMARY_PREFIX)
                 )
             ),
-            *(
-                deepcopy(b)
-                for m in s.messages[1 : plan.cut]
-                if m.role == "user"
-                for b in m.content
-                if _carried(b, notice)
-            ),
+            *carried,
             summary_block(plan.turns, text),
         ],
     )
@@ -695,6 +731,7 @@ def apply_summary(
         thinking,
         mode="summary",
         summarized=plan.turns,
+        images=images,
     )
 
 

@@ -1163,8 +1163,9 @@ one budget error; a resume with a larger budget continues from the summary.
 | `text` | The summary, redacted, or null when there was no text |
 
 The `compaction` event is emitted, as before, only when the transcript
-changed, and gains `mode` (`elide` or `summary`, the invocation's mode) and
-`summarized` (the turns a summary replaced, 0 for an elision). A summary and
+changed, and gains `mode` (`elide` or `summary`, the invocation's mode),
+`summarized` (the turns a summary replaced, 0 for an elision) and `images` (the
+older [attached images](#attach-an-image-to-a-user-turn) dropped). A summary and
 an elision never share one `compaction` event. Within a step the order is the
 request's retry events, its `cost` event (none when it `failed`),
 `compaction_summary`, `compaction`, then a `budget` error if the request
@@ -1756,6 +1757,84 @@ With no `root`, the read tools reach any path the process can read. A caller
 that gives the model a tree passes `Policy(root=...)`, and one that gives it
 more than one passes `Policy(root=..., extra_roots=(...))`
 ([Added roots](#added-roots)).
+
+### Attach an image to a user turn
+
+`append_user_image(session, data, media_type)` adds one PNG or JPEG image, as
+bytes, to the user turn the session ends on. That is the first turn after
+`new_session`, or a later one after its tool results. The transport must accept
+image input and have it on (`image_input=True`).
+
+```python
+import asyncio
+from io import BytesIO
+from PIL import Image
+from nare import Policy, append_user_image, new_session, run
+from nare.session import Usage
+from nare.transport import Reply
+
+def chart(color):
+    out = BytesIO()
+    Image.new("RGB", (32, 32), color).save(out, format="PNG")
+    return out.getvalue()
+
+class Scripted:
+    """Stands in for make_transport("anthropic", model=..., image_input=True)."""
+    model = "scripted"
+    supports_image_input = True
+    image_input = True
+
+    async def context_window(self):
+        return None
+
+    async def turn(self, messages, tools):
+        return Reply([{"type": "text", "text": "A blue square."}], [], Usage(), "end_turn")
+
+async def main() -> None:
+    session = new_session("What does the chart show?")
+    append_user_image(session, chart("red"), "image/png", current=True)
+    append_user_image(session, chart("blue"), "image/png", current=True)
+    async for _ in run(session, transport=Scripted(), policy=Policy(tools=frozenset())):
+        pass
+    assert session.status == "done"
+    images = [block for message in session.messages
+              for block in message.content if block["type"] == "image"]
+    assert len(images) == 1  # the second chart took the first one's place
+
+asyncio.run(main())
+```
+
+- **Limits.** They are those of `read` ([Read-only image
+  input](#read-only-image-input)). A wrong type, an oversized or unreadable
+  image, or a media type that does not match the bytes is a `ValueError`, and
+  the session is unchanged.
+- **Between turns.** A caller that drives `step` attaches after a step returns.
+  Under `run`, attach inside the `inbox` callable, which `run` calls before each
+  turn once the last tool results are in. An image cannot go between a tool call
+  and its result.
+- **Kept or replaced.** Images are kept by default. `current=True` marks one as
+  the current image, and the next image attached takes its place where it stands.
+  The text around it, the tool calls and their results stay. Everything after
+  the new picture leaves the prompt cache, and signed thinking made after the old
+  one is removed. Attaching the same bytes changes neither.
+- **Never withheld.** With image input off, or on a transport without it, the
+  turn ends with status `error` and a null `stop_reason` before any model request
+  or tool call. The same holds for an escalation transport.
+- **Compaction.** The newest attached image is never dropped. An older one,
+  outside the last two turns, can be, after old tool results and inputs. A stub
+  in its place tells the model it is no longer shown, and
+  `detail.compaction.images` counts the images dropped. A summary request shows
+  the images of the turns it replaces. If the request still does not fit, the
+  run ends with `context`. A resend sends the same image.
+- **What is recorded.** The `image` block of the session file has `width`,
+  `height`, `size`, `sha256`, `current` when set, and a `source` without `data`.
+  Attaching adds a `progress` event whose `detail.attached_image` has
+  `media_type`, `width`, `height`, `size` and `replaced`. Image data that a
+  provider repeats in an error reads `[image data]`.
+- **Resume.** A loaded session that needs an image ends with status `error`
+  until the same bytes are attached again, which restores the image in its
+  place. For the current image, a newer picture will do. `fork` keeps the data,
+  since it copies the session in memory.
 
 ### Choosing a transport
 
@@ -3393,6 +3472,9 @@ an older session loads) and the `evidence` key of `nare contract` are additive
 and keep the contract version.
 
 ## Read-only image input
+
+This section is about images the `read` tool returns. A library caller can also
+[attach an image to a user turn](#attach-an-image-to-a-user-turn).
 
     nare run --yes --jsonl --contract 4 --provider openai --model VISION_MODEL \
       --image-input --tools read --root "$PWD/images" --session image.json \

@@ -27,6 +27,7 @@ from typing import Any, Self
 import httpx2
 
 from nare.accounting import Prices
+from nare.images import attached_source, is_attached
 from nare.repetition import RepetitionWatch, degenerate, looping
 from nare.schema import DuplicateKeyError, loads_unique
 from nare.session import Message, Usage
@@ -186,22 +187,31 @@ def messages_from(
       - thinking is not sent back. Reasoning is server-side state that no
         provider accepts as input here, and inventing a text block out of it
         would put the model's private reasoning into its own transcript.
+    A turn with an attached image keeps its text and images as parts, in order.
     """
     out: list[dict[str, Any]] = []
     for message in messages:
         texts: list[str] = []
         calls: list[dict[str, Any]] = []
         images: list[dict[str, Any]] = []
+        parts: list[dict[str, Any]] = []
+        attached = any(is_attached(block) for block in message.content)
         for block in message.content:
             kind = block.get("type")
             if kind == "text":
                 texts.append(block.get("text", ""))
+                if texts[-1]:
+                    parts.append({"type": "text", "text": texts[-1]})
+            elif is_attached(block):
+                source = attached_source(
+                    block, image_input=image_input, image_model=image_model
+                )
+                parts.append(_image_part(source))
             elif kind == "tool_result":
                 text = str(block.get("content", ""))
                 image = block.get("image")
                 if image is not None:
                     if image_input:
-                        source = image["source"]
                         images += [
                             {
                                 "type": "text",
@@ -210,15 +220,7 @@ def messages_from(
                                     f"{block.get('tool_use_id')}: {text}"
                                 ),
                             },
-                            {
-                                "type": "image_url",
-                                "image_url": {
-                                    "url": (
-                                        f"data:{source['media_type']};base64,"
-                                        f"{source['data']}"
-                                    ),
-                                },
-                            },
+                            _image_part(image["source"]),
                         ]
                     else:
                         text += (
@@ -251,11 +253,20 @@ def messages_from(
                     "tool_calls": calls,
                 }
             )
+        elif attached:
+            out.append({"role": message.role, "content": parts})
         elif texts:
             out.append({"role": message.role, "content": "\n".join(texts)})
         if images:
             out.append({"role": "user", "content": images})
     return out
+
+
+def _image_part(source: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "image_url",
+        "image_url": {"url": f"data:{source['media_type']};base64,{source['data']}"},
+    }
 
 
 CACHE_CONTROL = {"type": "ephemeral"}
