@@ -675,7 +675,7 @@ has a kind, which says what a caller can do about it:
 | `reads_required` | `answer` | `error` | A final answer came before the reads `--require-reads`, `--require-read` or `--require-cited-reads` demand, and the correction budget is spent |
 | `no_answer` | `answer` | `error` | The model sent reasoning alone, or `--require-answer` exhausted corrections for missing text or a missing tool call |
 | `interrupted` | `stopped` | `error` | SIGTERM or SIGINT stopped the run (see Run deadline and stop signals) |
-| null | `failure` | `error` | No completed response: the provider call raised (a transport failure, after any retries), or nare did. `failure` says which, and how (see [Provider failures](#provider-failures)) |
+| null | `failure` | `error` | No completed response: the provider call raised (a transport failure, after any retries), or nare did, or the reply's tool calls could not be [told apart by id](#tool-call-ids). `failure` says which, and how (see [Provider failures](#provider-failures)) |
 | `mcp` | `failure` | `error` | An MCP server failed to start, list its tools, or close (see MCP tool sources) |
 | `session_write` | `failure` | `error` | The run ended but `--session` could not be written, so it cannot be resumed |
 | `root_replaced` | `failure` | `error` | `--root` or an `--add-root` was replaced during the run (removed, renamed away, or swapped for a link), so no tool call ran after it (see [Pinned roots](#pinned-roots)) |
@@ -956,7 +956,8 @@ own price. `nare contract` advertises the flag under `budget_cache_read_weight`.
 invocation runs, as `--max-turns` caps its turns: one turn can hold many calls,
 so a turn limit bounds exploration only loosely. A call counts when nare runs
 it, built-in or MCP, whatever its result; a call nare never runs (one refused
-at the cap, an `ask` beside other calls, one from a truncated turn) does not.
+at the cap, an `ask` beside other calls, one from a truncated turn, one in a
+turn a library caller's [`check_calls`](#refusing-a-whole-turn) refused) does not.
 Past the cap a call gets an `is_error` result telling the model the limit is
 reached and to answer now, and does not run; the calls before it in the same
 turn ran. The model keeps its tools for one more turn. If it answers, the run
@@ -1623,15 +1624,39 @@ result that names the status and carries stderr. A command still running after
 reads `timed out after N seconds`. An unknown field, a missing or empty
 `command`, or a non-positive `timeout` exits 2 before the run starts. A run
 cancelled while a command is running kills it, with its process group, too.
-An `input_schema` that nare cannot enforce is refused at registration.
 
 Names are 1 to 64 letters, digits, underscores or hyphens. A name may not be a
 built-in name, and may not contain `__`, the separator MCP uses for `alias__tool`,
 so the two sources cannot collide. A name registered twice is refused.
 
-Arguments are checked before approval, as built-in arguments are. A call with
-an unknown or missing parameter, or a value of the wrong type, is an error
-result, and nobody is asked to approve it. A call that passes goes through the
+Arguments are checked before approval, as built-in arguments are, against the
+whole `input_schema`. The keywords are the ones listed in
+[Answer schemas](#answer-schemas), enforced at every depth: `anyOf`, `oneOf`,
+`allOf`, `enum` and `const` on the arguments as a whole, local `$ref` into
+`$defs`, bounds, and nested objects. A schema using anything else, or a
+reference that does not resolve, is refused at registration (exit 2 on the
+command line), so it never fails inside a run.
+
+- The top-level schema must say `"type": "object"`.
+- An unknown parameter is refused, even when the schema has no
+  `additionalProperties`. To take extra parameters, set `additionalProperties`
+  to `true` or to a schema their values must satisfy. This default is for the
+  tool's own parameters: a nested object is closed only by
+  `"additionalProperties": false`.
+- A parameter is known when `properties` names it at the top level, in a
+  schema reached by `$ref` or `allOf`, or in an `anyOf` or `oneOf` alternative
+  the call matches. One that only another alternative names is refused as
+  unknown, since nothing checked its value. An `enum` or `const` of whole
+  objects makes the parameters in them known.
+- An optional parameter sent as `null` is read as absent, unless its schema
+  accepts `null`, in which case the tool receives the `null`. This applies to
+  the tool's own parameters only: a `null` inside a nested object is checked as
+  sent. A parameter that only an alternative requires counts as optional here,
+  so `null` for the unused one of two targets is read as absent.
+- Arguments that repeat a key are refused, as for [every tool](#tool-arguments).
+
+A call that breaks the schema is an error result naming every problem, and
+nobody is asked to approve it. A call that passes goes through the
 approval seam: `--yes` on the command line, or the `approve` callable in the
 library. A denial is an error result, as for built-ins.
 
@@ -1708,7 +1733,7 @@ asyncio.run(main())
 `step` runs one turn: one model request, and the tool calls that turn makes.
 It returns the session, and the events it produced wait in `session.events`
 for the caller to take. `step` takes `schema`, `check`, `tools`,
-`max_corrections` and `compaction`. It has no `max_turns`, `max_tool_calls`,
+`check_calls`, `max_corrections` and `compaction`. It has no `max_turns`, `max_tool_calls`,
 `max_cutoffs`, `require_reads` or `require_read`: those are `run`'s, and `run`
 builds the objects `step` takes for them. A caller that needs them uses `run`,
 which calls `step` once per turn. With `compaction="summary"`, `run` stops
@@ -1881,6 +1906,91 @@ a final answer that passes the schema, and its errors go into the
 same correction as schema errors. It needs `schema`. A check that raises ends
 the run with `status` `error` and an error event, and the exception does not
 reach the caller. See [Structured errors and checks](#structured-errors-and-checks).
+
+### Refusing a whole turn
+
+A model can propose several tool calls in one turn, and `approve` sees them one
+at a time: by the second, the first has run. `check_calls`, on `run` and `step`,
+takes a function that receives all of a turn's calls at once, as a list of
+`nare.ToolCall` in the order the model made them. It returns `None` to accept
+them, or a message to refuse them all. It may be sync or async.
+
+```python
+import asyncio
+from nare import Policy, ReplayTransport, Tool, new_session, run
+
+sent = []
+
+def one_ticket(calls):
+    if sum(call.name == "send_ticket" for call in calls) > 1:
+        return "send one ticket per turn"
+
+ticket = Tool(
+    name="send_ticket",
+    description="Send one ticket.",
+    input_schema={"type": "object", "properties": {"id": {"type": "integer"}},
+                  "required": ["id"]},
+    call=lambda args: sent.append(args["id"]) or "sent",
+)
+
+async def main() -> None:
+    transport = ReplayTransport({"replies": [
+        {"tool_calls": [{"name": "send_ticket", "args": {"id": 1}},
+                        {"name": "send_ticket", "args": {"id": 2}}]},
+        {"tool_calls": [{"name": "send_ticket", "args": {"id": 1}}]},
+        {"text": "Sent ticket 1."},
+    ]})
+    session = new_session("Send the tickets.")
+    policy = Policy(tools=frozenset({"send_ticket"}),
+                    pending=frozenset({"send_ticket"}))
+    async for _ in run(session, transport=transport, policy=policy,
+                       tools=[ticket], check_calls=one_ticket):
+        pass
+    assert session.status == "done"
+    assert sent == [1]
+    assert session.tool_calls == 1
+
+asyncio.run(main())
+```
+
+- It runs once per turn, after nare's own whole-turn checks and before any
+  approval or tool. It is not asked about a turn whose calls nare will not run
+  anyway: a cut-off or refused reply, one nare's own checks refused, the
+  turn-limit summary or a budget's final answer turn.
+- Each call has its `id`, `name` and `args`, as the model sent them: the
+  arguments have not been checked against the tool's schema yet. When they could
+  not be parsed, `args` is empty and `error` says why. With MCP deferral on, a
+  deferred tool's call is named `mcp_call` and names the tool in its arguments.
+  The list is a copy, so changing it changes nothing.
+- A refusal runs no tool and asks for no approval. Every call gets an `is_error`
+  result reading `not run: <message>`, a blank message being replaced by a plain
+  one, and the model can try again on its next turn. The turn's usage and cost
+  are recorded as usual, and its calls do not count against `max_tool_calls`.
+- Accepting is not approving: each call then goes through `approve` and the other
+  checks as it would have.
+- A check that raises, or returns anything but `None` or a str, refuses the turn
+  with a fixed message. The exception's text is not recorded, since it may hold
+  private data. A `progress` event with `detail`
+  `{"check_calls": {"raised": "<exception type>"}}` records its type alone.
+- Cancelling the run while an async check waits answers every call as
+  interrupted, so the session can be resumed.
+
+The argument is additive, belongs to the library alone, and does not change the
+contract version.
+
+#### Tool call ids
+
+A result is matched to its call by the call's `id`. When a turn has several calls
+and one has no id, or two share one, the results could not be matched, so the turn
+ends the run with `status` `error` before any check, approval or tool. This holds for
+every caller, on the command line as in the library, with `check_calls` or
+without. The reply's usage is counted, and the reply is left out of the
+transcript, so the session can be resumed. `stop_reason` is null, or the
+provider's own reason when the reply was also cut off or refused. A turn's only
+call runs even without an id, and an id may be used again in a later turn.
+
+**Behavior change:** nare used to run such calls. A backend that sends several
+calls in one turn without a distinct id for each now ends the run at that turn.
 
 ### Caller tools in-process
 
@@ -2215,6 +2325,37 @@ the MCP client only when a run configures MCP servers, which shortens startup.
 out of a run with no tools, so a tool-free request does not depend on the turn
 count. [#144](https://github.com/ViviDynamics/nare/issues/144) sends the schema
 at decode time on the anthropic rail.
+
+### On Windows
+
+The part of the library that needs no shell works on Windows. The command line,
+the terminal UI and the installer do not support it.
+
+These work, and CI runs them on Windows:
+
+- `import nare`, and `run` and `step` with `ReplayTransport` or a provider over
+  HTTP.
+- Caller tools in-process, sync and async, and cancelling a run.
+- `read`, `search` and `edit`, `require_read` and `max_tool_repeats`. `write`
+  and `edit` save every line with a Windows line ending. The check that a file
+  has not changed since it was read resolves the path and then reads the file,
+  in two steps, because Windows has no open that refuses links.
+
+These need a Unix system. Each is refused with a `ValueError` that reads
+`<feature> is not supported on Windows`, before a model call, a process or a
+lock:
+
+| Feature | Refused when |
+| --- | --- |
+| The `bash` tool and its sandbox | The `Policy` is built. `Policy()` allows `bash`, so pass `tools=` without it |
+| Command tools, check commands and verify commands | They are built from their configuration |
+| MCP sign-in (`auth` on a server) | The `Server` is built, and at `logout` |
+| The shared capacity queue (`SharedStore`) | It is built. A `LocalStore` works |
+| `require_unchanged`, `report_test_changes`, `test_patterns` and `protect_tests` | `run` starts |
+
+MCP servers without sign-in are not refused, but nothing tests them on Windows.
+File modes such as 0600 have no effect there, so a saved session has the
+permissions of its folder.
 
 ## The bash environment
 
@@ -3546,7 +3687,7 @@ validates without edits.
 
 | Kind | Keywords |
 | --- | --- |
-| Types and shape | `type` (a single type name), `properties`, `required`, `items` (one schema), `additionalProperties` (`true`, `false`, or a schema every unnamed property's value must satisfy), `enum`, `const` |
+| Types and shape | `type` (a single type name), `properties`, `required` (a list of names), `items` (one schema), `additionalProperties` (`true`, `false`, or a schema every unnamed property's value must satisfy), `enum`, `const` |
 | Strings | `minLength`, `maxLength` (counted in characters), `pattern` |
 | Arrays | `minItems`, `maxItems`, `uniqueItems` |
 | Numbers | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` (numbers, not the draft 4 booleans) |

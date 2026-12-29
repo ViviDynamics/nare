@@ -33,3 +33,11 @@ one, and a str means denied: `dispatch()` sends the model
 `<tool> was not approved: <reason>`, or the plain denial when the reason is
 blank. A reason is truthy, so the str is tested for before anything runs.
 `approve_all`, `--yes`, and every approver that returns `bool` are unchanged.
+
+## Note (2026-12-28)
+
+`approve` sees one call at a time, so it cannot refuse calls that conflict only
+together. A library caller can pass `check_calls`, which sees all of a turn's
+calls once, after nare's own whole-turn checks and before the first approval,
+and refuses all of them or none. It does not approve anything: every call it
+accepts still goes through `approve`, which is unchanged.
