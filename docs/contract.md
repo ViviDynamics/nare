@@ -1594,7 +1594,8 @@ a plain function or a coroutine function; a plain function runs in a worker
 thread. Raising `ToolError` ends that call with its message as an error result.
 Any other exception ends it with `Type: message` as an error result. Neither
 ends the run. nare cannot stop a function that runs too long, so a caller bounds
-its own. A runnable example is in [Calling nare from Python](#calling-nare-from-python).
+its own, or asks for a [call context](#a-tools-call-context). A runnable example
+is in [Calling nare from Python](#calling-nare-from-python).
 
 From the command line, `--command-tools` names a JSON file, an object keyed by
 tool name:
@@ -1681,7 +1682,8 @@ the same `tool_use_id`, as built-in calls do. The progress text is
 
 Caller result events also carry `tool_result.outcome`. Its `kind` is `ok`,
 `invalid_arguments` (including rejection before the callback), `caller_error`
-for `ToolError`, or `unexpected_error` for another callback exception.
+for `ToolError`, or `unexpected_error` for another callback exception. A tool with
+a [call context](#a-tools-call-context) can also end as `timed_out` or `cancelled`.
 Other dispatch refusals use `tool_error`; that category does not assert that
 the callback ran. `ToolError(message, code="outside_catalog")` adds an optional
 `code` to a `caller_error` outcome. Codes are lowercase identifiers, starting
@@ -2038,6 +2040,102 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
+
+### A tool's call context
+
+`Tool(..., context=True)` makes nare call the function with a second argument, a
+read-only `nare.CallContext`. It works in `run` and `step`, for a plain function
+and a coroutine function. A tool that does not ask is called with its arguments
+alone, as before, and the model is offered the same schema either way.
+
+| Field | Meaning |
+| --- | --- |
+| `session_id` | The session's `id` |
+| `call_id` | The call's `tool_use_id`, as in its `tool_use` and `tool_result` events, or `None` |
+| `deadline` | When nare stops waiting, as a `time.monotonic()` time, or `None` with no limit |
+| `cancelled` | True once the run was cancelled or the deadline passed |
+
+`Tool(..., context=True, timeout=SECONDS)` sets the limit for each call. It
+must be a positive finite number, needs `context=True`, and is counted from when
+the function is called, so the time a person takes to approve is not part of it.
+
+```python
+import asyncio
+import time
+from nare import Policy, ReplayTransport, Tool, new_session, run
+
+served = []
+
+def export(args, context):
+    for page in range(args["pages"]):
+        if context.cancelled:
+            return "stopped"  # nare no longer reads this
+        time.sleep(0.01)
+    served.append(context.call_id)
+    return "exported"
+
+tool = Tool(
+    name="export",
+    description="Export some pages.",
+    input_schema={"type": "object", "properties": {"pages": {"type": "integer"}},
+                  "required": ["pages"]},
+    call=export,
+    context=True,
+    timeout=0.5,
+)
+
+async def main() -> None:
+    transport = ReplayTransport({"replies": [
+        {"tool_calls": [{"id": "c1", "name": "export", "args": {"pages": 100000}}]},
+        {"tool_calls": [{"id": "c2", "name": "export", "args": {"pages": 1}}]},
+        {"text": "Exported one page."},
+    ]})
+    session = new_session("Export the report.")
+    policy = Policy(tools=frozenset({"export"}), pending=frozenset({"export"}))
+    async for _ in run(session, transport=transport, policy=policy, tools=[tool]):
+        pass
+    assert session.status == "done"
+    assert served == ["c2"]
+    results = [block for message in session.messages
+               for block in message.content if block.get("type") == "tool_result"]
+    assert results[0]["content"].startswith("timed out after 0.5 seconds")
+    assert results[1]["content"] == "exported"
+
+asyncio.run(main())
+```
+
+**Stopping is cooperative.** nare cannot stop a function that ignores the signal,
+and a stopped call may still have had an effect. A function in a worker thread
+checks `cancelled` between steps. A coroutine can check it too, and is also
+cancelled at its next `await`, with up to one second to clean up before nare
+moves on without it. A thread that ignores the signal keeps running, and
+`asyncio.run` waits for it when the program ends.
+
+| What happened | Result the model reads | `outcome.kind` | The run |
+| --- | --- | --- | --- |
+| The deadline passed | `timed out after N seconds; it may still be running and may have had an effect` | `timed_out` | Goes on |
+| The run was cancelled during the call, or after it but before its result was kept | `cancelled while it was running; it may still be running and may have had an effect` | `cancelled` | Stops |
+| The run was cancelled during approval, or before this call's turn came | `interrupted by the user` | `tool_error` | Stops; the function was not called |
+
+- nare reports a stopped call the same way whether or not the function noticed:
+  it does not claim that a call was stopped safely. Both results are `is_error`.
+- A result or an exception that arrives after the stop is dropped. The call has
+  one result, and neither the transcript nor an event changes later.
+- A coroutine that blocks the event loop also blocks nare's timer. When it
+  returns after its deadline it has still timed out.
+- `run` and `step` have no time limit of their own that could shorten `deadline`.
+  A caller's `asyncio.timeout` around them reaches the function as a
+  cancellation, not as a deadline. The command line's `--timeout` bounds
+  `--command-tools`, which are processes and take no context.
+- `call_id` is `None` when the model sent a turn's only call
+  [without an id](#tool-call-ids). An id may also be used again in a later turn.
+  So `session_id` and `call_id` match a call to its events, but they are not a
+  unique key: a function that must act once needs a key from its own arguments.
+- nare writes no part of the context to an event, the session file or an error.
+  The two ids are there already, as they are without a context.
+
+The two fields, the type and the two outcome kinds are additive and do not change
+the contract version.
 
 ### Budgets, and where the library and the command line differ
 

@@ -5,11 +5,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+# What the model is told of a call nare stopped waiting for.
+UNKNOWN_EFFECT = "it may still be running and may have had an effect"
+
 
 @dataclass(frozen=True)
 class ToolOutcome:
     kind: Literal[
-        "ok", "invalid_arguments", "caller_error", "unexpected_error", "tool_error"
+        "ok",
+        "invalid_arguments",
+        "caller_error",
+        "unexpected_error",
+        "tool_error",
+        "timed_out",
+        "cancelled",
     ]
     code: str | None = None
 

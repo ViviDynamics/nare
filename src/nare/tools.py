@@ -2255,7 +2255,12 @@ async def dispatch(
         if call.name in policy.external:
             external = policy.external[call.name]
             if external.classified_call is not None:
-                classified = await external.classified_call(checked)
+                try:
+                    classified = await external.classified_call(checked, call.id)
+                except asyncio.CancelledError:
+                    if external.context and on_outcome is not None:
+                        on_outcome(ToolOutcome("cancelled"))
+                    raise
                 text, failed = classified.text, classified.failed
                 if on_outcome is not None:
                     on_outcome(classified.outcome)

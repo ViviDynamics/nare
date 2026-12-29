@@ -75,7 +75,7 @@ from nare.session import (
     counted_tokens,
     drop_signed_thinking,
 )
-from nare.tool_outcomes import ToolOutcome
+from nare.tool_outcomes import UNKNOWN_EFFECT, ToolOutcome
 from nare.tools import (
     READ_ONLY_TOOLS,
     Approve,
@@ -144,6 +144,7 @@ STRUCTURED_OUTPUT_MODES: tuple[str, ...] = ("json_schema", "json_object", "tool_
 # What an unanswered call says when a person stopped the turn, so the model is
 # told what happened instead of that a tool broke.
 INTERRUPTED = "interrupted by the user"
+CALL_CANCELLED = f"cancelled while it was running; {UNKNOWN_EFFECT}"
 
 # Cut-off replies, the output cap or a repetition, each get a correction within
 # a per-invocation budget. The library default is none, which is what an
@@ -1926,7 +1927,7 @@ async def step(
         # the policy allows but no tool supplies stays allowed.
         policy = replace(
             policy,
-            external={**policy.external, **external_tools(tools)},
+            external={**policy.external, **external_tools(tools, s.id)},
         )
     if _refuse_images(s, policy):
         return s
@@ -2602,6 +2603,17 @@ async def step(
                 tool_calls.refused_turns += 1
     except asyncio.CancelledError:
         unanswered = INTERRUPTED
+        for call in reply.tool_calls[len(results) :]:
+            external = policy.external.get(call.name)
+            ended = outcomes.get(call.id)
+            if (
+                external is not None
+                and external.context
+                and ended is not None
+                and ended.kind != "invalid_arguments"
+            ):
+                # It ran, but its result was not kept yet.
+                outcomes[call.id] = ToolOutcome("cancelled")
         raise
     finally:
         # Every tool_use gets an answer even if dispatch dies mid-way. A
@@ -2609,7 +2621,13 @@ async def step(
         # vendor on every future resume, so the session would be dead for
         # good — an unwritable turn is worth more than an unusable file.
         results += [
-            tool_result(call.id, unanswered, is_error=True)
+            tool_result(
+                call.id,
+                CALL_CANCELLED
+                if outcomes.get(call.id) == ToolOutcome("cancelled")
+                else unanswered,
+                is_error=True,
+            )
             for call in reply.tool_calls[len(results) :]
         ]
         failed = any(r["is_error"] for r in results)
@@ -3350,7 +3368,7 @@ async def run(
     check_structured_output(transport, schema, structured_output)
     # Refused before any call: a bad registration is the caller's error, not a
     # tool's, so it raises from the generator rather than ending the run.
-    caller = external_tools(tools)
+    caller = external_tools(tools, session.id)
     if mcp_defer or (policy is not None and policy.defer_mcp):
         # The search step owns these names while deferral is on. A caller tool
         # that took one would be routed to the step, or sent beside it under

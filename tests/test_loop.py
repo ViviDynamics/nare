@@ -395,6 +395,7 @@ async def test_a_resumed_session_runs_identically(tmp_path: Path) -> None:
 
 def test_the_public_api_is_the_documented_surface() -> None:
     assert set(nare.__all__) == {
+        "CallContext",
         "Event",
         "Message",
         "Policy",

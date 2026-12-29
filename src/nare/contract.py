@@ -544,6 +544,12 @@ def describe() -> dict[str, Any]:
             "failure": "is_error",
             "allowlist": "--tools or policy.tools",
             "event_label": "caller result",
+            "context": {
+                "type": "nare.CallContext",
+                "opt_in": "Tool.context",
+                "time_limit": "Tool.timeout",
+                "stopped_outcomes": ["timed_out", "cancelled"],
+            },
         },
         # Additive: the provider credentials bash runs without, and how a
         # caller lets a task that needs one have it.
