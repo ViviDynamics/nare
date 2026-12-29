@@ -19,9 +19,10 @@ The core is a library. Every surface is a thin adapter over it.
                       anthropic.py, openai.py and the scripted replay.py;
                       which rail is configuration
 
-`events.py` depends on nothing at all. `session.py` depends only on
-`events.py`, because a session carries the events its steps produced. `session.py` also imports
-the contract identity. Events drain to callers rather than persisting in sessions.
+`events.py` depends on nothing at all, and `images.py` on nothing else in nare.
+`session.py` depends on `events.py`, because a session carries the events its
+steps produced, and on `images.py`, for the image block a user turn can hold.
+`session.py` also imports the contract identity. Events drain to callers rather than persisting in sessions.
 Everything else sits on those two.
 
 ## The layer boundary

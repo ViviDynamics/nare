@@ -18,6 +18,7 @@ from typing import Any, Literal
 
 from nare.contract import CONTRACT_VERSION, NARE_VERSION, reads_session_contract
 from nare.events import REDACTED, Event, redact_value
+from nare.images import image_block, is_attached, lacks_data
 
 SESSION_VERSION = 1
 
@@ -525,11 +526,79 @@ def append_user_text(s: Session, text: str) -> None:
     user message carrying `ask`'s tool_result, and vendors require roles to
     alternate. Merging keeps the transcript well-formed.
     """
-    block = {"type": "text", "text": text}
+    _append_user(s, {"type": "text", "text": text})
+
+
+def _append_user(s: Session, block: dict[str, Any]) -> None:
     if s.messages and s.messages[-1].role == "user":
         s.messages[-1].content.append(block)
     else:
         s.messages.append(Message(role="user", content=[block]))
+
+
+def append_user_image(
+    s: Session, data: bytes, media_type: str, *, current: bool = False
+) -> None:
+    """Attach a PNG or JPEG image to the user turn, as append_user_text adds text.
+
+    The limits are those of `read`. An image that breaks one is a ValueError,
+    and the session is unchanged. `current` marks it as the current image: the
+    next image attached takes its place where it stands, and the text, calls
+    and results around it stay. Signed thinking made after the old picture
+    cannot be sent with the new one, so it goes.
+
+    A session file keeps no image data. After a load, attaching the same bytes
+    again restores the image in its place, with the mark it was saved with.
+    """
+    image = image_block(data, media_type)
+    replaced = False
+    attached = [
+        (message, index, block)
+        for message in s.messages
+        for index, block in enumerate(message.content)
+        if is_attached(block)
+    ]
+    lost = [
+        block
+        for _, _, block in attached
+        if lacks_data(block) and block.get("sha256") == image["sha256"]
+    ]
+    marked = next((found for found in attached if found[2].get("current")), None)
+    if lost:
+        for block in lost:
+            block["source"] = image["source"]
+    else:
+        if current:
+            image["current"] = True
+        if marked is not None:
+            message, index, old = marked
+            replaced = True
+            message.content[index] = image
+            if old.get("sha256") != image["sha256"]:
+                start = next(i for i, m in enumerate(s.messages) if m is message)
+                for later in s.messages[start:]:
+                    later.content = without_sent_thinking(later.content)
+        elif unanswered(s.messages):
+            raise ValueError("attach an image after the tool results, not before them")
+        else:
+            _append_user(s, image)
+    kind, size = image["source"]["media_type"], image["size"]
+    width, height = image["width"], image["height"]
+    s.events.append(
+        Event(
+            "progress",
+            f"attached image: {width}x{height} {kind}, {size} bytes",
+            {
+                "attached_image": {
+                    "media_type": kind,
+                    "width": width,
+                    "height": height,
+                    "size": size,
+                    "replaced": replaced,
+                }
+            },
+        )
+    )
 
 
 def unanswered(messages: list[Message]) -> list[dict[str, Any]]:
@@ -587,6 +656,9 @@ def dumps(s: Session) -> str:
     binary: list[tuple[int, int, str]] = []
     for mi, message in enumerate(raw["messages"]):
         for bi, block in enumerate(message["content"]):
+            if is_attached(block):
+                # Not put back below: an attached image is the caller's to resend.
+                (block.get("source") or {}).pop("data", None)
             image = block.get("image") if block.get("type") == "tool_result" else None
             source = image.get("source", {}) if isinstance(image, dict) else {}
             data = source.get("data")

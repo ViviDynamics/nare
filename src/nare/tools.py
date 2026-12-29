@@ -27,13 +27,13 @@ from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Any, TypeGuard
 
-from PIL import Image
-
 from nare import mcp_defer, sandbox
 from nare.activity import RepetitionCheck, TestMonitor
 from nare.bash_rules import decide as decide_bash
 from nare.bash_rules import validate as validate_bash_rules
 from nare.events import redact
+from nare.images import MAX_IMAGE_BYTES as MAX_IMAGE_BYTES
+from nare.images import image_source, inspect_image
 from nare.mcp import ExternalTool
 from nare.roots import RootPins
 from nare.schema import accepts, applied, property_schema, validate
@@ -47,9 +47,6 @@ from nare.verification import current_digest
 MAX_TOOL_OUTPUT = 30_000
 MAX_SAVED_CHARS = 4_000_000
 OUTPUT_ROW = 2_000
-MAX_IMAGE_BYTES = 4 * 1024 * 1024
-MAX_IMAGE_PIXELS = 20_000_000
-MAX_IMAGE_EDGE = 8000
 # list and search: entries per page by default and at most, how much of a
 # matched line a search result shows, and how much of a file decides binary.
 LIST_LIMIT = 200
@@ -153,23 +150,7 @@ def _read_with_image(
                 )
             handle.seek(0)
             data = handle.read(MAX_IMAGE_BYTES + 1)
-            if len(data) > MAX_IMAGE_BYTES:
-                raise ValueError(f"image exceeds {MAX_IMAGE_BYTES} bytes")
-            try:
-                with Image.open(BytesIO(data)) as image:
-                    if image.format not in {"PNG", "JPEG"}:
-                        raise ValueError("only PNG/JPEG image input is supported")
-                    width, height = image.size
-                    if width * height > MAX_IMAGE_PIXELS:
-                        raise ValueError(f"image exceeds {MAX_IMAGE_PIXELS} pixels")
-                    if max(width, height) > MAX_IMAGE_EDGE:
-                        raise ValueError(f"image edge exceeds {MAX_IMAGE_EDGE} pixels")
-                    mime = "image/png" if image.format == "PNG" else "image/jpeg"
-                    image.load()
-            except ValueError:
-                raise
-            except Exception as exc:
-                raise ValueError(f"invalid image: {exc}") from exc
+            mime, width, height = inspect_image(data)
             whole = {"start": 0, "end": len(data)}
             evidence = {"path": shown, **_digest(data), "lines": None, "bytes": whole}
             return {
@@ -181,11 +162,7 @@ def _read_with_image(
                     "type": "image",
                     "width": width,
                     "height": height,
-                    "source": {
-                        "type": "base64",
-                        "media_type": mime,
-                        "data": base64.b64encode(data).decode("ascii"),
-                    },
+                    "source": image_source(data, mime),
                 },
             }, {**evidence, "truncated": False}
         handle.seek(0)
