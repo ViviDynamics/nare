@@ -1622,15 +1622,39 @@ result that names the status and carries stderr. A command still running after
 reads `timed out after N seconds`. An unknown field, a missing or empty
 `command`, or a non-positive `timeout` exits 2 before the run starts. A run
 cancelled while a command is running kills it, with its process group, too.
-An `input_schema` that nare cannot enforce is refused at registration.
 
 Names are 1 to 64 letters, digits, underscores or hyphens. A name may not be a
 built-in name, and may not contain `__`, the separator MCP uses for `alias__tool`,
 so the two sources cannot collide. A name registered twice is refused.
 
-Arguments are checked before approval, as built-in arguments are. A call with
-an unknown or missing parameter, or a value of the wrong type, is an error
-result, and nobody is asked to approve it. A call that passes goes through the
+Arguments are checked before approval, as built-in arguments are, against the
+whole `input_schema`. The keywords are the ones listed in
+[Answer schemas](#answer-schemas), enforced at every depth: `anyOf`, `oneOf`,
+`allOf`, `enum` and `const` on the arguments as a whole, local `$ref` into
+`$defs`, bounds, and nested objects. A schema using anything else, or a
+reference that does not resolve, is refused at registration (exit 2 on the
+command line), so it never fails inside a run.
+
+- The top-level schema must say `"type": "object"`.
+- An unknown parameter is refused, even when the schema has no
+  `additionalProperties`. To take extra parameters, set `additionalProperties`
+  to `true` or to a schema their values must satisfy. This default is for the
+  tool's own parameters: a nested object is closed only by
+  `"additionalProperties": false`.
+- A parameter is known when `properties` names it at the top level, in a
+  schema reached by `$ref` or `allOf`, or in an `anyOf` or `oneOf` alternative
+  the call matches. One that only another alternative names is refused as
+  unknown, since nothing checked its value. An `enum` or `const` of whole
+  objects makes the parameters in them known.
+- An optional parameter sent as `null` is read as absent, unless its schema
+  accepts `null`, in which case the tool receives the `null`. This applies to
+  the tool's own parameters only: a `null` inside a nested object is checked as
+  sent. A parameter that only an alternative requires counts as optional here,
+  so `null` for the unused one of two targets is read as absent.
+- Arguments that repeat a key are refused, as for [every tool](#tool-arguments).
+
+A call that breaks the schema is an error result naming every problem, and
+nobody is asked to approve it. A call that passes goes through the
 approval seam: `--yes` on the command line, or the `approve` callable in the
 library. A denial is an error result, as for built-ins.
 
@@ -3464,7 +3488,7 @@ validates without edits.
 
 | Kind | Keywords |
 | --- | --- |
-| Types and shape | `type` (a single type name), `properties`, `required`, `items` (one schema), `additionalProperties` (`true`, `false`, or a schema every unnamed property's value must satisfy), `enum`, `const` |
+| Types and shape | `type` (a single type name), `properties`, `required` (a list of names), `items` (one schema), `additionalProperties` (`true`, `false`, or a schema every unnamed property's value must satisfy), `enum`, `const` |
 | Strings | `minLength`, `maxLength` (counted in characters), `pattern` |
 | Arrays | `minItems`, `maxItems`, `uniqueItems` |
 | Numbers | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` (numbers, not the draft 4 booleans) |
