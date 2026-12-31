@@ -1247,10 +1247,11 @@ restores the old outcome. The library default is still no budget.
 
 When a schema was supplied, nare retains the latest complete JSON document that
 passes that schema in `result.output` and session `output`, including a document
-emitted alongside tool calls. This represents available validated data, not a
-complete review when status is error. Invalid later text does not discard an
-earlier valid document. There is no invented empty findings list, automatic
-merging of separate documents, or promotion of incomplete JSON. Without a
+emitted alongside tool calls. A tool turn or cut-off reply must supply its
+own closing brackets. Only a [finished answer](#finding-the-document-in-an-answer)
+can have its final closers settled. An error status means any retained data
+may cover only part of the task. Invalid later text leaves an earlier valid
+document intact. nare never invents findings or merges documents. Without a
 schema, output remains unset unless retained from a previously validated run;
 callers can recover raw assistant text from the transcript/progress events and
 validate it themselves. Pass the schema again on continuation; a different one
@@ -4040,33 +4041,47 @@ could rewrite now gets it.
 
 ### Finding the document in an answer
 
-The answer is the final turn's text. nare takes the JSON value from it, then
-validates that value:
+nare tries the whole reply, then a fenced block with or without a language
+tag, then an object or array surrounded by prose. It requires one document.
+A placeholder such as `{path}` or `[note]` in introductory prose can be
+skipped when its first token fails to decode. Once decoding has reached a
+key or value, a syntax error cannot turn a nested object into the answer.
 
-1. the whole text, if it parses as JSON;
-2. otherwise the first fenced code block, with or without a language tag,
-   that parses;
-3. otherwise the one document that starts at the first `{` or `[`, with any
-   prose before it and after it tolerated. `Here it is: {"a": 1}` and
-   `{"a": 1}` followed by `Note: fixed the env.` both yield `{"a": 1}`.
+On a **finished answer** only, nare can supply missing final `}` or `]`
+after a complete value, discard surplus repetitions of the outer closer,
+or drop a comma between final closers. Whitespace, a closing code fence or
+a closing tag can follow them. For example, `{"items":[{"id":1}]` and
+`{"items":[{"id":1}],}` both yield `{"items":[{"id":1}]}`.
+An unfinished string, a key without a value, an open container without a
+value, or a dangling comma still needs a correction. A comma in `{"id":1,}`
+does not sit between closers and stays invalid. No fields are guessed,
+strings completed or documents combined. Duplicate keys are still refused.
 
-nare never repairs or merges JSON (a trailing comma or single quotes stay
-invalid), and never picks between documents. These are refused, and the
-refusal says which it was, so the correction turn tells the model what to fix:
+Before validation, one `progress` event per recovered document carries
+`detail.json_recovery`. It includes the one-based `turn`, the transport's
+`model` (null if unavailable) and two booleans, `skipped_prose` for skipped
+markers and `settled_closers` for a changed ending. Both can be true.
+`nare contract` advertises these fields under `json_recovery`. The event
+records extraction even if the schema or the caller later rejects the value.
+The transcript keeps the model's text. Recovery itself spends no correction.
+
+The correction message explains why an answer was refused.
 
 | Answer | Message |
 | --- | --- |
 | No `{` or `[` at all | `no JSON document found in the answer` |
-| The first `{` or `[` starts invalid JSON | `no JSON document found in the answer: the text at character N is not valid JSON (...)` |
+| The document contains a syntax error | `no JSON document found in the answer: the text at character N is not valid JSON (...)` |
 | The answer ends inside the document, and the reply was cut off (`max_tokens`, `repetition`) | `the JSON document starting at character N is incomplete: ...` |
-| The answer ends inside the document, and the reply finished | `the answer is complete but its JSON document, starting at character N, leaves an object open, so this is not truncation: the object at findings[0].scope, opened at line 3, column 14, never closes. Fix the brackets and resend the whole answer`. It names the innermost open object or array by its path (`the top-level object` at the root) and where it opened, or the string the answer ends inside |
+| The reply finished but closers alone cannot complete the document | `the answer is complete but its JSON document, starting at character N, leaves an object open, so this is not truncation: the object at findings[0].scope, opened at line 3, column 14, never closes. Fix the brackets and resend the whole answer`. It names the innermost open object or array by its path (`the top-level object` at the root) and where it opened, or the string the answer ends inside |
 | A second document after the first | `the answer has two JSON documents, at characters N and M; send exactly one` |
 | Text after the document that starts a document the answer ends inside | `the answer has text after the JSON document that starts an incomplete JSON document at character N` |
 | A document with an object that repeats a key, at any depth, on any of the routes above | `findings[0].scope: duplicate key: file`, one clause per repeat, naming the key and the path to its object (`duplicate key: a` at the root). The answer is not read with the last value of the repeated key |
 
 If the opening characters of a reply go missing, a nested value can look like
 a complete answer. For example, `labels": ["fruit", "other"]}` contains a valid
-array, but the unmatched `}` signals a damaged document. When extracting JSON
+array, but the unmatched `}` signals a damaged document. A preceding member
+name or a closer of a different kind rules out dropping a surplus closer.
+When extracting JSON
 from prose, nare checks for a stray `}` or `]` after the value, including
 after intervening scalar members. It stops at prose and ignores brackets
 inside strings. An unmatched closing bracket produces `invalid_json` with its

@@ -34,6 +34,14 @@ def test_the_contract_names_the_redaction_rule_set() -> None:
     assert described["redaction"]["rules"] == list(REDACTION_RULES)
 
 
+def test_the_contract_describes_json_recovery() -> None:
+    assert describe()["json_recovery"] == {
+        "event": "progress",
+        "event_detail": "json_recovery",
+        "fields": ["turn", "model", "skipped_prose", "settled_closers"],
+    }
+
+
 def test_the_redaction_identity_is_defined_once() -> None:
     """Same rule as CONTRACT_VERSION: two constants that must agree are a
     version skew waiting for the release where somebody bumps only one of

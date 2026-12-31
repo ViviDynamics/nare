@@ -281,6 +281,21 @@ def test_a_non_positive_budget_never_starts(
     assert capsys.readouterr().out == ""
 
 
+def test_the_cli_reports_recovery_separately_from_a_schema_correction(
+    tmp_path: Path, capsys: Any
+) -> None:
+    code = main(
+        ["run", "go", "--yes", "--jsonl", "--schema", str(schema_file(tmp_path))],
+        transport=FakeProvider([text_reply(VALID[:-1])]),
+    )
+    assert code == 0
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    [marker] = [r for r in rows if "json_recovery" in r.get("detail", {})]
+    assert marker["detail"]["json_recovery"]["settled_closers"] is True
+    assert rows[-1]["output"] == json.loads(VALID)
+    assert rows[-1]["budget"]["used_schema_corrections"] == 0
+
+
 def test_max_corrections_without_a_schema_never_starts(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

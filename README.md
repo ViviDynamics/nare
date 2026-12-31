@@ -476,11 +476,13 @@ than run unconfined. See [the bash sandbox](docs/contract.md#bash-sandbox).
 `--bash-credentials` passes them through for a task that needs one, and the
 session's policy records it. See [the bash environment](docs/contract.md#the-bash-environment).
 
-`--schema FILE` makes the answer data rather than prose. The final answer must
-satisfy the JSON Schema in that file. One JSON document is taken from the
-answer (the whole reply, a fenced block, or one document with prose around it;
-never a repaired or merged one); a violation is reported back to the model
-once, and a second violation ends the run with `stop_reason=schema_violation`
+`--schema FILE` requires the final answer to satisfy the JSON Schema in that file.
+nare reads one document from the reply, including a fenced answer or one after
+prose containing placeholders like `{path}`. For a finished answer it can
+[settle the final closing brackets](docs/contract.md#finding-the-document-in-an-answer)
+after a complete value. It preserves the original text and reports recovery
+in a progress event. A violation is reported back to the model once, and a
+second violation ends the run with `stop_reason=schema_violation`
 without promoting the invalid object. Any earlier schema-valid output remains
 available. A validating answer is parsed onto the session, carried
 in the `output` event's detail, and included in the final `result` line.
