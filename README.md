@@ -5,7 +5,7 @@ against a project's tools and report what happened as typed events, a session
 file and an exit code.
 
     curl -fsSL https://github.com/ViviDynamics/nare/releases/latest/download/install.sh | sh
-    export ANTHROPIC_API_KEY=...
+    nare auth login                     # VanikAI, model glm-5.3-flash
     nare "fix the failing test"         # the terminal UI, with that first task
     nare -p "what does this repo do?"   # one-shot: the answer on stdout
 
@@ -85,13 +85,13 @@ releases older than the installer are installed. nare is not on PyPI, so
 `pip install nare` does not work and this file will not pretend it does.
 
     # wheel, from the release (add the tui extra for the terminal UI)
-    V=2026.11.9
+    V=2026.12.24
     uv tool install --python 3.12 "https://github.com/ViviDynamics/nare/releases/download/$V/nare-$V-py3-none-any.whl"
     uv tool install --python 3.12 "nare[tui] @ https://github.com/ViviDynamics/nare/releases/download/$V/nare-$V-py3-none-any.whl"
 
     # container, same argv as the CLI
-    docker run --rm -e ANTHROPIC_API_KEY -v "$PWD:/work" \
-      ghcr.io/vividynamics/nare:$V run --yes --jsonl "..."
+    docker run --rm -e VANIK_API_KEY -v "$PWD:/work" \
+      ghcr.io/vividynamics/nare:$V run --yes --jsonl --provider vanik --model glm-5.3-flash "..."
 
     # from source, at a tag
     pip install "git+https://github.com/ViviDynamics/nare@$V"
@@ -135,8 +135,18 @@ caller that needs one adds its packages with their own hashes.
 
 ## Providers
 
-Two model rails, with named providers on top of them. `--provider anthropic`
-(the default) speaks Anthropic's API and reads `ANTHROPIC_API_KEY`. `--provider
+Nare defaults to **VanikAI** with **glm-5.3-flash**. For staging, run
+`export NARE_PROVIDER=vanik-staging` before `nare auth login`. Production
+and staging have separate keys. If one is missing, Nare stops and names it.
+
+If you previously relied on the Anthropic default, set
+`NARE_PROVIDER=anthropic` to keep using that account and `claude-sonnet-5`.
+A custom `--base-url` or `NARE_BASE_URL` without an explicit provider
+keeps its Anthropic protocol and key. The two standard VanikAI endpoints
+select their corresponding deployment. A provider flag takes precedence
+over the environment.
+
+`--provider anthropic` speaks Anthropic's API and reads `ANTHROPIC_API_KEY`. `--provider
 openai` speaks Chat Completions, which is also what a LiteLLM proxy, vLLM,
 llama.cpp and Ollama speak, and reads `OPENAI_API_KEY`; point it anywhere with
 `--base-url`. `--provider bedrock` is the Anthropic rail reached through AWS,
@@ -154,12 +164,12 @@ To keep a key without exporting it in every shell, store it once:
 `~/.nare/credentials.json` (under `NARE_HOME`), mode 0600, and never through
 argv. The environment variable, when set, wins over a stored key, for every
 command including `nare run`. `nare auth status` exits 0 when the default
-provider (`NARE_PROVIDER`, else anthropic) has a key and 1 when not; for
+provider (`NARE_PROVIDER`, normally `vanik`) has a key and 1 when not; for
 bedrock it reports whether the AWS credential chain resolves, and `fake` needs
-none. Under `NARE_PROVIDER=fake`, `nare auth login` stores an anthropic key;
+none. Under `NARE_PROVIDER=fake`, `nare auth login` stores a VanikAI key;
 `nare auth logout` under fake or bedrock removes nothing unless `--provider`
 names a key; and a `NARE_PROVIDER` nare does not know is an exit 2 for all
-three, never taken for anthropic. Nothing prompts without a terminal:
+three, never taken for VanikAI. Nothing prompts without a terminal:
 `nare auth login` there needs `--with-api-key`. `nare`, `nare "<task>"` and
 `nare -p` with no key say so in one line, naming `nare auth login`.
 

@@ -1214,11 +1214,27 @@ def test_models_without_a_base_url_exits_two_with_one_line(
 ) -> None:
     calls = endpoint(tmp_path, monkeypatch, "gpt-5-nano")
     monkeypatch.delenv("NARE_BASE_URL")
-    assert main(["models"]) == 2
+    assert main(["models", "--provider", "openai"]) == 2
     err = capsys.readouterr().err
     assert len(err.strip().splitlines()) == 1
     assert "no base URL" in err
     assert calls == []
+
+
+def test_models_uses_the_right_vanik_deployment_without_a_proxy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = endpoint(tmp_path, monkeypatch, "glm-5.3-flash")
+    monkeypatch.delenv("NARE_BASE_URL")
+    monkeypatch.delenv("NARE_PROVIDER", raising=False)
+    monkeypatch.setenv("VANIK_API_KEY", "prod")
+    monkeypatch.setenv("VANIK_STAGING_API_KEY", "stage")
+    assert main(["models"]) == 0
+    assert main(["models", "--provider", "vanik-staging"]) == 0
+    assert calls == [
+        ("https://api.vanikai.com/v1", "prod"),
+        ("https://api.vanikai.dev/v1", "stage"),
+    ]
 
 
 def test_models_reports_a_listing_that_failed(
@@ -1471,6 +1487,19 @@ def test_an_empty_matrix_exits_two(
 GLM = BaselineMeta("t", "abc1234", "openai", "glm-5.3-flash", SONNET)
 
 
+def test_a_native_glm_baseline_does_not_need_a_proxy_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    native = BaselineMeta("t", "abc1234", "vanik-staging", "glm-5.3-flash", SONNET)
+    ran = matrix(tmp_path, monkeypatch, native, served=(native.model, SONNET))
+    monkeypatch.delenv("NARE_BENCH_GLM_MODEL", raising=False)
+    monkeypatch.setenv("VANIK_STAGING_API_KEY", "stage")
+    assert main(["run", "--matrix", "--case", "edit-docstring"]) == 0
+    assert [(c.provider, c.gateway_model) for c in ran[1:]] == [
+        ("vanik-staging", "glm-5.3-flash")
+    ]
+
+
 def test_an_unset_alias_skips_its_model_with_a_note_and_does_not_fail(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1699,7 +1728,7 @@ def test_a_run_with_judged_cases_refuses_to_start_without_a_judge(
     # judge named stops before the image, the key or any rep.
     results_dir(tmp_path, monkeypatch)
     monkeypatch.delenv("NARE_BENCH_JUDGE_MODEL")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    monkeypatch.setenv("VANIK_API_KEY", "k")
     import benchmarks.runner.__main__ as bench
 
     built: list[str] = []

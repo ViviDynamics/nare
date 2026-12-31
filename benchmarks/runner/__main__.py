@@ -59,6 +59,7 @@ from benchmarks.runner.compare import (
 from benchmarks.runner.config import (
     KEY_VARS,
     MODEL_ALIASES,
+    VANIK_ENDPOINTS,
     Config,
     ConfigError,
     baseline_config,
@@ -149,6 +150,7 @@ from benchmarks.runner.toolhealth import (
 from benchmarks.runner.triage import triage_transport
 from nare import __version__ as NARE_VERSION
 from nare.contract import NEVER_STARTED
+from nare.defaults import default_provider
 from nare.transport import Transport
 
 CheckRunner = Callable[[Case, str, int], tuple[int, str]]
@@ -2043,14 +2045,23 @@ def run_matrix(args: argparse.Namespace, root: Path, cases: Sequence[Case]) -> i
         return 2
     # A model whose gateway name is withheld runs only when its variable is set;
     # otherwise it is skipped with a note, and the rest of the matrix still runs.
-    unset = set(unset_aliases([b.meta.model for _, b in matrix], os.environ))
+    # Native deployments serve GLM by its public id. Only proxy baselines
+    # need a private gateway alias.
+    proxy_models = [
+        b.meta.model for _, b in matrix if b.meta.provider not in VANIK_ENDPOINTS
+    ]
+    unset = set(unset_aliases(proxy_models, os.environ))
     for model in sorted(unset):
         print(
             f"bench: skipped {model}: set {MODEL_ALIASES[model]} to its gateway "
             "name to run it",
             file=sys.stderr,
         )
-    matrix = [(path, b) for path, b in matrix if b.meta.model not in unset]
+    matrix = [
+        (path, b)
+        for path, b in matrix
+        if b.meta.provider in VANIK_ENDPOINTS or b.meta.model not in unset
+    ]
     if not matrix:
         print("bench: no matrix model left to run", file=sys.stderr)
         return 0
@@ -2281,6 +2292,8 @@ def show_models(args: argparse.Namespace, root: Path) -> int:
     """`bin/bench models`: free, it lists and calls no model."""
     env = os.environ
     base_url = args.base_url or env.get("NARE_BASE_URL")
+    provider = args.provider or env.get("NARE_PROVIDER") or default_provider(base_url)
+    base_url = base_url or VANIK_ENDPOINTS.get(provider)
     if not base_url:
         print(
             "bench: no base URL, so there is no proxy to ask; pass --base-url or "
@@ -2288,7 +2301,6 @@ def show_models(args: argparse.Namespace, root: Path) -> int:
             file=sys.stderr,
         )
         return 2
-    provider = args.provider or env.get("NARE_PROVIDER") or "anthropic"
     key_var = KEY_VARS.get(provider)
     if key_var is None:
         print(

@@ -110,7 +110,16 @@ def test_the_thinking_budget_flag_reaches_the_anthropic_rail(
 ) -> None:
     monkeypatch.setenv("ANTHROPIC_API_KEY", "offline")
     args = build_parser().parse_args(
-        ["run", "go", "--model", "claude-haiku-4-5", "--thinking-budget", "2048"]
+        [
+            "run",
+            "go",
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-haiku-4-5",
+            "--thinking-budget",
+            "2048",
+        ]
     )
     transport = transport_from_args(args)
     assert isinstance(transport, AnthropicTransport)

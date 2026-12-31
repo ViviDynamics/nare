@@ -13,7 +13,10 @@ from dataclasses import dataclass, field, replace
 from benchmarks.runner.case import Case
 from benchmarks.runner.nare_args import RunArgs
 from nare.cli import stream_from_env
+from nare.credentials import KEY_ENV
+from nare.defaults import default_provider
 from nare.transport.anthropic import nonstreaming_ceiling
+from nare.transport.vanik import PRODUCTION_BASE_URL, STAGING_BASE_URL
 
 
 class ConfigError(Exception):
@@ -22,7 +25,8 @@ class ConfigError(Exception):
 
 # Each provider reads its own key, under the name nare's transport for it
 # expects. The benchmark must require, and pass on, the one this run will use.
-KEY_VARS = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
+KEY_VARS = KEY_ENV
+VANIK_ENDPOINTS = {"vanik": PRODUCTION_BASE_URL, "vanik-staging": STAGING_BASE_URL}
 
 
 # Judging is a short answer, but a reasoning judge spends tokens before it. The
@@ -195,7 +199,10 @@ def resolve_config(
     resolved_model = model or env.get("NARE_MODEL")
     if not resolved_model:
         raise ConfigError("no model: pass --model or set NARE_MODEL")
-    resolved_provider = provider or env.get("NARE_PROVIDER") or "anthropic"
+    endpoint = base_url or env.get("NARE_BASE_URL") or None
+    resolved_provider = (
+        provider or env.get("NARE_PROVIDER") or default_provider(endpoint)
+    )
     key_var = KEY_VARS.get(resolved_provider)
     if key_var is None:
         raise ConfigError(
@@ -209,10 +216,12 @@ def resolve_config(
     resolved_judge = judge_model or env.get("NARE_BENCH_JUDGE_MODEL") or None
     return Config(
         model=resolved_model,
-        served_model=served_name(resolved_model or "", env, required=need_key),
+        served_model=resolved_model
+        if resolved_provider in VANIK_ENDPOINTS
+        else served_name(resolved_model, env, required=need_key),
         provider=resolved_provider,
         # The one routing rule, for the single-model path and the matrix alike.
-        base_url=route(base_url or env.get("NARE_BASE_URL") or None, resolved_provider),
+        base_url=route(endpoint, resolved_provider),
         judge_model=resolved_judge,
         api_key=api_key,
         api_key_var=key_var,
@@ -236,8 +245,8 @@ def route(base_url: str | None, provider: str) -> str | None:
     The openai transport posts to <base>/chat/completions, so its base ends in
     /v1. The Anthropic SDK adds /v1/messages itself, so its base does not.
     """
-    if not base_url:
-        return None
+    if not base_url or provider in VANIK_ENDPOINTS:
+        return base_url
     root = base_url.rstrip("/").removesuffix("/v1")
     return f"{root}/v1" if provider == "openai" else root
 

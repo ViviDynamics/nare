@@ -33,6 +33,7 @@ def _no_keys(monkeypatch: pytest.MonkeyPatch) -> None:
         "VANIK_API_KEY",
         "VANIK_STAGING_API_KEY",
         "NARE_PROVIDER",
+        "NARE_BASE_URL",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -65,7 +66,7 @@ def test_login_with_api_key_reads_stdin(
 ) -> None:
     piped(monkeypatch, KEY + "\n")
     assert main([*argv, "--with-api-key"]) == 0
-    assert stored(home) == {"anthropic": {"api_key": KEY}}
+    assert stored(home) == {"vanik": {"api_key": KEY}}
     assert stat.S_IMODE(home.stat().st_mode) == 0o600
     assert stat.S_IMODE(home.parent.stat().st_mode) == 0o700
     captured = capsys.readouterr()
@@ -133,7 +134,7 @@ def test_logging_in_twice_keeps_the_other_provider(
     piped(monkeypatch, OPENAI_KEY)
     assert main(["auth", "login", "--provider", "openai", "--with-api-key"]) == 0
     assert stored(home) == {
-        "anthropic": {"api_key": KEY},
+        "vanik": {"api_key": KEY},
         "openai": {"api_key": OPENAI_KEY},
     }
 
@@ -141,13 +142,13 @@ def test_logging_in_twice_keeps_the_other_provider(
 def test_status_with_nothing_exits_1(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["auth", "status"]) == 1
     out = capsys.readouterr().out
-    assert "anthropic" in out and "not set" in out
+    assert "vanik" in out and "not set" in out
 
 
 def test_status_names_the_stored_file_without_the_key(
     home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    credentials.store_key("anthropic", KEY)
+    credentials.store_key("vanik", KEY)
     assert main(["auth", "status"]) == 0
     out = capsys.readouterr().out
     assert str(home) in out
@@ -157,13 +158,13 @@ def test_status_names_the_stored_file_without_the_key(
 def test_status_prefers_the_environment(
     home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    credentials.store_key("anthropic", KEY)
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-from-env")
+    credentials.store_key("vanik", KEY)
+    monkeypatch.setenv("VANIK_API_KEY", "vanik-from-env")
     assert main(["auth", "status"]) == 0
     line = next(
-        line for line in capsys.readouterr().out.splitlines() if "anthropic" in line
+        line for line in capsys.readouterr().out.splitlines() if "vanik" in line
     )
-    assert "ANTHROPIC_API_KEY" in line
+    assert "VANIK_API_KEY" in line
     assert "from-env" not in line
 
 
@@ -179,7 +180,7 @@ def test_status_for_another_provider(
 
 
 def test_logout_removes_the_stored_key(home: Path) -> None:
-    credentials.store_key("anthropic", KEY)
+    credentials.store_key("vanik", KEY)
     credentials.store_key("openai", OPENAI_KEY)
     assert main(["auth", "logout"]) == 0
     assert stored(home) == {"openai": {"api_key": OPENAI_KEY}}
@@ -188,7 +189,7 @@ def test_logout_removes_the_stored_key(home: Path) -> None:
     assert main(["auth", "logout"]) == 0  # nothing left: still fine
 
 
-def test_login_under_the_fake_provider_stores_an_anthropic_key(
+def test_login_under_the_fake_provider_stores_a_vanik_key(
     home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # #354: argparse never checks a default against choices, so "fake" reached
@@ -197,14 +198,14 @@ def test_login_under_the_fake_provider_stores_an_anthropic_key(
     monkeypatch.setenv("NARE_PROVIDER", "fake")
     piped(monkeypatch, KEY)
     assert main(["auth", "login", "--with-api-key"]) == 0
-    assert stored(home) == {"anthropic": {"api_key": KEY}}
-    assert "stored the anthropic key" in capsys.readouterr().err
+    assert stored(home) == {"vanik": {"api_key": KEY}}
+    assert "stored the vanik key" in capsys.readouterr().err
 
     monkeypatch.setattr(credentials, "terminal", lambda: True)
     monkeypatch.setattr(credentials, "hidden_input", lambda prompt: OPENAI_KEY)
     assert main(["auth", "login", "--provider", "openai"]) == 0
     assert stored(home) == {
-        "anthropic": {"api_key": KEY},
+        "vanik": {"api_key": KEY},
         "openai": {"api_key": OPENAI_KEY},
     }
 
@@ -216,7 +217,7 @@ def test_login_under_the_fake_provider_without_a_terminal_names_the_key(
     monkeypatch.setattr(credentials, "terminal", lambda: False)
     assert main(["auth", "login"]) == 2
     err = capsys.readouterr().err
-    assert "ANTHROPIC_API_KEY" in err
+    assert "VANIK_API_KEY" in err
     assert "Traceback" not in err
 
 
@@ -277,7 +278,9 @@ def test_logout_under_a_keyless_provider_removes_nothing_unasked(
 
 def test_a_stored_key_reaches_the_transport() -> None:
     credentials.store_key("anthropic", KEY)
-    transport = transport_from_args(parse_args(["run", "--yes", "x"]))
+    transport = transport_from_args(
+        parse_args(["run", "--provider", "anthropic", "--yes", "x"])
+    )
     assert isinstance(transport, AnthropicTransport)
     assert transport._client.api_key == KEY
 
@@ -287,7 +290,9 @@ def test_the_environment_beats_the_stored_key(
 ) -> None:
     credentials.store_key("anthropic", KEY)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-env-" + "E" * 30)
-    transport = transport_from_args(parse_args(["run", "--yes", "x"]))
+    transport = transport_from_args(
+        parse_args(["run", "--provider", "anthropic", "--yes", "x"])
+    )
     assert isinstance(transport, AnthropicTransport)
     assert transport._client.api_key == "sk-ant-env-" + "E" * 30
 
@@ -326,7 +331,7 @@ def test_status_lists_the_vanik_keys(capsys: pytest.CaptureFixture[str]) -> None
     assert main(["auth", "status"]) == 1
     lines = capsys.readouterr().out.splitlines()
     assert any(
-        line.startswith("  vanik         not set: set VANIK_API_KEY") for line in lines
+        line.startswith("* vanik         not set: set VANIK_API_KEY") for line in lines
     )
     assert any(
         line.startswith("  vanik-staging not set: set VANIK_STAGING_API_KEY")
@@ -359,15 +364,14 @@ def test_a_person_without_a_vanik_key_is_offered_login(
     assert main(["-p", "--provider", "vanik", "-m", "m", "x"]) == 2
     [line] = capsys.readouterr().err.splitlines()
     assert line == (
-        "nare: no Vanik API key: run nare auth login --provider vanik to store "
-        "one, or set VANIK_API_KEY"
+        "nare: no Vanik API key: run nare auth login to store one, or set VANIK_API_KEY"
     )
 
 
 def test_run_without_a_key_says_what_it_always_said(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert main(["run", "--yes", "x"]) == 2
+    assert main(["run", "--provider", "anthropic", "--yes", "x"]) == 2
     err = capsys.readouterr().err
     assert err.startswith("nare: no Anthropic API key: set ANTHROPIC_API_KEY")
 
@@ -378,7 +382,7 @@ def test_a_person_without_a_key_is_offered_login(
     monkeypatch.chdir(tmp_path)
     assert main(["-p", "x"]) == 2
     [line] = capsys.readouterr().err.splitlines()
-    assert "nare auth login" in line and "ANTHROPIC_API_KEY" in line
+    assert "nare auth login" in line and "VANIK_API_KEY" in line
 
 
 def test_a_person_without_a_key_in_the_tui_is_offered_login(
