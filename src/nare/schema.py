@@ -735,36 +735,22 @@ def extract_document(text: str, *, cut_off: bool = False) -> JsonDocument:
         if fenced is not None:
             raise _two_documents(fenced[0].start(1), block.start(1))
         fenced = block, value
-    if fenced is not None:
-        block, value = fenced
-        # An explicit fence still disambiguates inline references such as
-        # "Pick [1]:". A separate document on either side is ambiguous.
-        before = text[: block.start()]
-        for opener in _OPENERS.finditer(before):
-            if _CITATION.match(before, opener.start()):
-                continue
-            try:
-                _DECODER.raw_decode(before, opener.start())
-            except json.JSONDecodeError:
-                continue
-            raise _two_documents(opener.start(), block.start(1))
-        _check_after(text, block.start(1), block.end())
-        return JsonDocument(_settle(value))
-    return _embedded_document(text, cut_off)
+    return _embedded_document(text, cut_off, fenced)
 
 
 _DECODER = json.JSONDecoder(object_pairs_hook=_Pairs)
 _OPENERS = re.compile(r"[{\[]")
 _NONSPACE = re.compile(r"\S")
-_CITATION = re.compile(r"(?<=\w )\[\d+\]")
-_MARKER = re.compile(r"""\{[^{}\[\]"',:]+\}|\[[^{}\[\]"',:]+\]""")
+_CITATION = re.compile(r"(?<=\w )\[\d+\](?=:)")
+_MARKER = re.compile(r"""\{[^{}\[\]"']+\}|\[[^{}\[\]"']+\]""")
+_LITERAL_BRACKET = re.compile(r"""(?<=\s)[{\[] [^{}\[\]"',:\n]+\n""")
 _CLOSING_TAG = re.compile(r"</[\w-]+>\Z")
 _CLIPPED_MEMBER = re.compile(r'(?:"\s*:|,)\s*\Z')
 
 
-def _incomplete(exc: json.JSONDecodeError, text: str) -> bool:
+def _incomplete(exc: json.JSONDecodeError, end: int) -> bool:
     """The decode ran out of answer rather than meeting a wrong character."""
-    return exc.pos >= len(text.rstrip()) or exc.msg.startswith("Unterminated string")
+    return exc.pos >= end or exc.msg.startswith("Unterminated string")
 
 
 @dataclass
@@ -922,45 +908,55 @@ def _finish_document(
     return JsonDocument(_settle(value), skipped_prose, settled_closers=True)
 
 
-def _embedded_document(text: str, cut_off: bool) -> JsonDocument:
-    first = _OPENERS.search(text)
-    if first is None:
-        raise ValueError("no JSON document found in the answer")
-    start = first.start()
-    while True:
+def _embedded_document(
+    text: str, cut_off: bool, fenced: tuple[re.Match[str], Any] | None
+) -> JsonDocument:
+    # A fence can contain a scalar too. Check its introduction just like any
+    # other prefix so a valid fence inside a broken object cannot win.
+    limit = fenced[0].start() if fenced else len(text)
+    skipped = False
+    for opener in _OPENERS.finditer(text, 0, limit):
+        start = opener.start()
+        if fenced and _CITATION.match(text, start):
+            # An explicit fence disambiguates an inline "Pick [1]:".
+            continue
         try:
             value, end = _DECODER.raw_decode(text, start)
-            break
         except json.JSONDecodeError as exc:
+            # Only skip prose rejected at its first token. Searching from
+            # exc.pos after a key or value could return a child of broken JSON.
+            token = _NONSPACE.search(text, start + 1)
+            if (
+                token
+                and exc.pos == token.start()
+                and (_MARKER.match(text, start) or _LITERAL_BRACKET.match(text, start))
+            ):
+                skipped = True
+                continue
             if not cut_off and (
-                finished := _finish_document(
-                    text, start, exc.pos, start != first.start()
-                )
+                finished := _finish_document(text, start, exc.pos, skipped)
             ):
                 return finished
-            if _incomplete(exc, text):
+            if _incomplete(exc, len(_without_wrapper(text))):
                 if not cut_off:
                     raise ValueError(_unclosed(text, start)) from None
                 raise ValueError(
                     f"the JSON document starting at character {start} is incomplete: "
                     "the answer ends before it closes"
                 ) from None
-            # Only skip a marker rejected at its first token. Searching
-            # blindly from exc.pos could return a valid child of broken JSON.
-            token = _NONSPACE.search(text, start + 1)
-            if (
-                token
-                and exc.pos == token.start()
-                and (marker := _MARKER.match(text, start))
-            ):
-                following = _OPENERS.search(text, marker.end())
-                if following:
-                    start = following.start()
-                    continue
             raise ValueError(
                 f"no JSON document found in the answer: the text at character {start} "
                 f"is not valid JSON ({exc.msg} at character {exc.pos})"
             ) from None
+        if fenced:
+            raise _two_documents(start, fenced[0].start(1))
+        break
+    else:
+        if not fenced:
+            raise ValueError("no JSON document found in the answer")
+        block, value = fenced
+        _check_after(text, block.start(1), block.end())
+        return JsonDocument(_settle(value), skipped_prose=skipped)
     # A repeated root closer can be surplus. A different kind of closer
     # or a preceding member name points to a lost opening instead.
     tail = _without_wrapper(text[end:])
@@ -970,9 +966,7 @@ def _embedded_document(text: str, cut_off: bool) -> JsonDocument:
         and not tail.strip(" \t\r\n," + text[end - 1])
         and not _CLIPPED_MEMBER.search(text, 0, start)
     ):
-        return JsonDocument(
-            _settle(value), start != first.start(), settled_closers=True
-        )
+        return JsonDocument(_settle(value), skipped, settled_closers=True)
     closer = _unmatched_closer(text, end)
     if closer is not None:
         raise ValueError(
@@ -981,7 +975,7 @@ def _embedded_document(text: str, cut_off: bool) -> JsonDocument:
             "opening brackets and resend the whole answer"
         )
     _check_after(text, start, end)
-    return JsonDocument(_settle(value), skipped_prose=start != first.start())
+    return JsonDocument(_settle(value), skipped_prose=skipped)
 
 
 def _two_documents(first: int, second: int) -> ValueError:
@@ -996,11 +990,12 @@ def _check_after(text: str, start: int, end: int) -> None:
     # decodes is a second document, and one the answer ends inside is a
     # document that was never finished; either way, taking the first would
     # be a guess.
+    limit = len(_without_wrapper(text))
     for opener in _OPENERS.finditer(text, end):
         try:
             _DECODER.raw_decode(text, opener.start())
         except json.JSONDecodeError as exc:
-            if _incomplete(exc, text) or exc.pos >= len(_without_wrapper(text)):
+            if _incomplete(exc, limit):
                 raise ValueError(
                     "the answer has text after the JSON document that starts an "
                     f"incomplete JSON document at character {opener.start()}"

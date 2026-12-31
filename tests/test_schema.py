@@ -141,6 +141,8 @@ def test_placeholders_in_prose_before_the_only_document_are_skipped() -> None:
 
     assert extract_json(text) == {"result": {"items": [1]}}
     assert extract_json("Using {path}: [1, 2]") == [1, 2]
+    assert extract_json('See [note: a, b] above. {"ok": true}') == {"ok": True}
+    assert extract_json('A literal { opens an object.\n{"ok": true}') == {"ok": True}
 
 
 @pytest.mark.parametrize(
@@ -153,6 +155,9 @@ def test_placeholders_in_prose_before_the_only_document_are_skipped() -> None:
         '{unquoted: {"c": 1}}',
         "['broken', [1]]",
         '{"broken": "\\q", "b": {}}',
+        '{"a": \n```json\n{"child": true}\n```\n}',
+        '{"a": "unfinished\n```json\n{"child": true}\n```',
+        'Using {path}: {"a": 1 2, "b": \n```\n[3]\n```}',
     ],
 )
 def test_syntax_errors_cannot_promote_an_inner_document(text: str) -> None:
@@ -351,6 +356,11 @@ def test_the_same_document_cut_off_keeps_the_incomplete_message() -> None:
 
     assert "is incomplete: the answer ends before it closes" in str(caught.value)
     assert "changes" not in str(caught.value)
+
+
+def test_a_closing_fence_cannot_hide_an_output_limit() -> None:
+    with pytest.raises(ValueError, match="incomplete"):
+        extract_json('```json\n{"items": [1, 2]\n```', cut_off=True)
 
 
 def test_one_open_container_is_named_by_its_kind_and_where_it_opened() -> None:

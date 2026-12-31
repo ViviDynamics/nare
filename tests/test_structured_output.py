@@ -306,6 +306,7 @@ async def test_repeated_clipped_answers_do_not_leave_a_partial_output() -> None:
     ("text", "prose", "closers"),
     [
         ('Use {file}: {"name": "ada"}', True, False),
+        ('With {file}:\n```json\n{"name": "ada"}\n```', True, False),
         ('{"name": "ada"}}', False, True),
         ('Use {file}: {"name": "ada"', True, True),
     ],
