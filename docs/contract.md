@@ -435,7 +435,8 @@ scheme and host. The environment rule removes exact values of at least
 12 characters from credential-like variables present at startup. Use
 `nare redact` to filter older session files before sharing them.
 
-The `credential-assignment` rule distinguishes secrets from source code. A credential name is a whole word of a name, split at `_`, `-`, `.`
+The `credential-assignment` rule distinguishes secrets from source code.
+A credential name is a whole word of a name, split at `_`, `-`, `.`
 and camelCase: `token`, `auth`, `authorization`, `password`, `passwd`, `secret`,
 `credential`, `credentials` or `api` followed by `key`, and an all-caps name
 ending in one of them (`PGPASSWORD`). `authorId` is not one. The name must be
@@ -2820,9 +2821,8 @@ and records kind `answer` with an `answer_correction` progress detail.
 Exhaustion ends the run with `error` and `no_answer`. A turn-limit summary
 or budget wrap-up cannot start another correction.
 
-The option is off by default. Without it, a run can accept blank text,
-and reasoning alone still ends with `no_answer`. The option checks for
-the presence of text. Use a schema or verifier to check its contents.
+The correction is off by default. The option checks for the presence of
+text. Use a schema or verifier to check its contents.
 `nare contract` describes this option under `answer_requirement`.
 
 ## Run controls
@@ -3255,14 +3255,15 @@ constrained. Transient means:
 | --- | --- |
 | Read, write, connect or pool timeout | `timeout` |
 | Connect error, connection reset or closed mid-response | `connection` |
-| A stream that ended before its completion marker | `stream` |
+| A stream missing its completion marker or any reply missing its finish reason | `stream` |
 | HTTP 429, 502, 503, 504, 524, 529 | `status` |
 | anthropic and bedrock rails: HTTP 500, which is Anthropic's `api_error` | `status` |
 | anthropic and bedrock rails: an `overloaded_error` sent mid-stream | `overloaded` |
 | vanik rails: an `event: error` frame mid-stream whose envelope says `retriable: true` | `stream` |
 
-HTTP 402 and HTTP 429 with a billing or exhausted balance signal end the
-request immediately with `failure.reason` set to `quota`. Ordinary rate
+All HTTP 402 responses and any HTTP 429 indicating exhausted funds or a
+billing problem end the request immediately with `failure.reason` set to
+`quota`. Ordinary rate
 limits still qualify for a retry. `x-should-retry: false` prevents resends,
 including capacity queueing. `x-should-retry: true` allows other HTTP errors
 to be retried within the budget. It cannot override a quota failure or an
@@ -3270,11 +3271,10 @@ explicit Vanik refusal.
 
 An explicit prompt length refusal can trigger
 [context recovery](#context-recovery) with a smaller input.
-Without an explicit retry hint, other failures end the run on the first attempt, including a 400,
-401, 403, 404 or 422, any other status, a stream that finished but lacks its
-usage, and an error frame inside an openai-rail stream, whose
-meaning nare cannot tell. On the openai rail a 500 is permanent, because
-behind a proxy it is as often a translation failure that resending repeats.
+Other HTTP errors are permanent by default, including 400, 401, 403, 404
+and 422. On the openai rail this also includes 500, since a proxy can use
+it for a translation failure. A completed stream missing its final usage
+also ends the run, as does an unclassified openai stream error frame.
 
 On the vanik rails Vanik's error envelope, `{"code", "message", "retriable",
 "details"}`, has the last word: a response or stream error frame that says
@@ -3364,6 +3364,7 @@ A caller might branch like this:
 | `failure` | Likely cause |
 | --- | --- |
 | `status` 400 or 422, `constrained` true | The backend refuses the constrained request shape (`response_format`, the answer encoding) |
+| `reason` `quota` | Check the account balance and billing limits before resubmitting |
 | `status` 401 or 403 | The credential, or what it may reach |
 | `status` 502, 503 or 504, `transient` true | A gateway failure that outlasted the retries |
 | `reason` `connection`, `status` null | The route could not be reached |

@@ -269,13 +269,16 @@ proxy's support separately. Other providers refuse the option.
     nare run --yes --provider openai \
       --base-url https://your-proxy/v1 --model some/model "..."
 
-nare resends a model request that fails transiently, on both rails: a
-timeout, a dropped connection, a stream that ends early, or HTTP 429, 502,
-503, 504 or 529. `--request-retries N` (default 3, 0 turns it off) and
+Nare retries timeouts, lost connections, replies missing their finish
+reason, rate limits and common gateway failures. A billing or balance
+failure stops immediately with `failure.reason` set to `quota`.
+`--request-retries N` (default 3, 0 turns it off) and
 `--request-retry-seconds S` (default 60) bound it per request, and
 `--request-timeout S` (default 600) sets the HTTP timeout. Each has a
-`NARE_REQUEST_*` environment variable. A 401 or 404 is never resent. Each
-retry is a `progress` event, and the `result` line counts them in `retries`.
+`NARE_REQUEST_*` environment variable. Providers can request or veto a
+retry with `x-should-retry`. When a failure includes a valid retry delay,
+`failure.retry_after_ms` reports it even if it exceeds the wait budget.
+Each retry emits a `progress` event, and `result` counts them in `retries`.
 See [provider retries](docs/contract.md#provider-retries-and-the-request-timeout).
 
 If the provider says the prompt is too long before it starts answering,
@@ -525,8 +528,8 @@ See [calling nare from Python](docs/contract.md#calling-nare-from-python).
 
 ### Requiring an answer
 
-If a provider sometimes returns a successful response with no text, add
-`--require-answer` to request a replacement before reporting success.
+A blank free-text reply ends the run with `no_answer`. Add
+`--require-answer` to give the model a chance to supply the missing answer.
 
     nare run --tools none --require-answer "What is 19 + 23?"
 
@@ -840,6 +843,10 @@ In a Chat Completions stream, Nare also checks for repetition once a
 `read` call's arguments exceed 4,096 characters. This check skips `write`
 and `edit` because files can contain repetitive text.
 
+Each `bash` call defaults to 120 seconds. `--bash-max-timeout SECONDS`
+or `NARE_BASH_MAX_TIMEOUT` sets the per-call cap, which defaults to 600.
+If the model requests more time, the tool reports the shorter limit it used.
+
 `--timeout SECONDS` bounds one `nare run` by wall clock. At the deadline, or on
 SIGTERM or SIGINT, nare stops the call in flight, kills the bash commands the
 run started, saves the session and writes the result line with
@@ -902,12 +909,12 @@ and pins what it understands with `nare run --contract N`, and nare refuses
 to start when the numbers differ rather than emitting a stream the caller
 would mis-read.
 
-`nare redact` applies the same rules nare applies to its events to whatever a
-caller pipes through it, so a caller redacts its own logs with the rules it
-already trusts instead of copying them. It is linear in the input size, and it
-refuses to guess: stdin that is not readable UTF-8 text exits nonzero with
-nothing on stdout. The rules are named in the contract, so a caller can tell
-when they change.
+`nare redact` filters logs and saved sessions with the same rules as live
+events. Version 3 covers private keys, credentials in URLs, bearer tokens
+and several common API key formats. It also masks exact values of at least
+12 characters from credential-like environment variables present at startup.
+Invalid UTF-8 input exits nonzero with nothing on stdout. See the
+[redaction rules](docs/contract.md#the-redaction-rule-set) for coverage.
 
 See [docs/contract.md](docs/contract.md) for what a caller may rely on and what
 changes the version, [docs/architecture.md](docs/architecture.md) for the

@@ -182,3 +182,15 @@ def test_cli_opt_in_exhaustion_and_discovery(capsys: Any) -> None:
     contract = describe()
     assert contract["answer_requirement"]["flag"] == "--require-answer"
     assert "--require-answer" in contract["flags"]
+
+
+@pytest.mark.parametrize("provider", [FakeProvider, StreamingProvider])
+async def test_blank_default_is_an_error_and_leaves_resumable_history(
+    provider: type[FakeProvider],
+) -> None:
+    fake = provider([text_reply("  \t")])
+    s = new_session("go")
+    events = [e async for e in run(s, transport=fake)]
+    assert (s.status, s.stop_reason, s.turns) == ("error", "no_answer", 1)
+    assert all(e.type != "output" for e in events)
+    assert [m.role for m in loads(dumps(s)).messages] == ["user"]

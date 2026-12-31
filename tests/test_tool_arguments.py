@@ -305,3 +305,17 @@ def test_bash_timeout_cap_is_session_local(monkeypatch: pytest.MonkeyPatch) -> N
     for invalid in (0, -1, True):
         with pytest.raises(ValueError, match="positive integer"):
             Policy(bash_max_timeout=invalid)
+
+
+@pytest.mark.parametrize("flags", [[], ["--bash-max-timeout", "-1"]])
+def test_cli_rejects_a_nonpositive_cap_before_starting(
+    flags: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from fake_provider import FakeProvider
+    from nare.cli import main
+
+    monkeypatch.setenv("NARE_BASH_MAX_TIMEOUT", "37" if flags else "0")
+    assert main(["run", "go", "--yes", *flags], transport=FakeProvider([])) == 2
+    assert "--bash-max-timeout must be a positive integer" in capsys.readouterr().err
