@@ -227,6 +227,8 @@ def _call(
         if not failed:
             return Group(header, Text("\n".join(listed), style="yellow"))
     else:
+        if name == "read" and answer and not failed and "image" not in answer:
+            return Text(f"● {_done(name, args, answer, root)}", style="cyan")
         header = Text(f"● {name} {_summary(name, args, root)}", style="bold cyan")
     parts: list[RenderableType] = [header]
     if name == "edit":
@@ -503,6 +505,78 @@ def _turn_style(turns: int, max_turns: int) -> str | None:
     return None
 
 
+def workspace_line(root: str, provider: str, model: str, width: int) -> Text:
+    """Reserve space for the model even in a narrow split terminal."""
+    width = max(1, width)
+    title = Text().append("nare", style="bold cyan")
+    name = Path(root).name or root
+    model_text = Text().append(model, style="bold")
+    model_text.truncate(max(1, width - 6), overflow="ellipsis")
+    if provider == "vanik-staging" and width < model_text.cell_len + 30:
+        provider = "staging"
+    provider_text = Text().append(f"{provider}  ", style="dim")
+    if width >= model_text.cell_len + provider_text.cell_len + 6:
+        model_text = provider_text + model_text
+    left = width - model_text.cell_len - 2
+    if left >= 10:
+        title.append(" / ", style="dim")
+        title.append(name, style="bold default")
+    title.truncate(max(0, left), overflow="ellipsis")
+    title.append(" " * max(0, width - title.cell_len - model_text.cell_len))
+    return title + model_text
+
+
+def _compact_status(
+    width: int,
+    state: str,
+    activity: str,
+    note: str | None,
+    turns: int,
+    max_turns: int,
+    usage: Usage,
+    limit: float | None,
+) -> Text:
+    """Activity and any save failure come before meters and key hints."""
+    width = max(1, width)
+    style = (
+        "bold yellow"
+        if note or state in ("blocked", "interrupted", "awaiting approval")
+        else "bold cyan"
+    )
+    if state == "error":
+        style = "bold red"
+    text = Text().append(note or activity, style=style)
+    text.truncate(width, overflow="ellipsis")
+    right = Text()
+    extras: list[tuple[str, str | None]] = []
+    if state == "working":
+        extras.append(("Esc stop", None))
+    elif state != "awaiting approval":
+        extras.append(("F1 help", None))
+    if state == "idle":
+        extras += [
+            ("Enter send", None),
+            ("Ctrl+G compose", None),
+            ("Ctrl+Q quit", None),
+        ]
+    else:
+        extras += [
+            (f"turn {turns}/{max_turns}", _turn_style(turns, max_turns)),
+            (_total(usage), None),
+        ]
+        if usage.cost is not None or limit is not None:
+            extras.append((_cost(usage, limit), None))
+    for segment, segment_style in extras:
+        if text.cell_len + right.cell_len + 6 + len(segment) <= width:
+            if right:
+                right.append("   ")
+            right.append(segment, style=segment_style)
+    if right:
+        text.append(" " * (width - text.cell_len - right.cell_len))
+        text.append_text(right)
+    return text
+
+
 def status_line(
     model: str,
     turns: int,
@@ -515,10 +589,22 @@ def status_line(
     reason: str | None = None,
     live: str | None = None,
     hints: bool = False,
+    width: int | None = None,
 ) -> Text:
     """`live` replaces the state word while a turn runs. `hints` appends the
     keys, for an idle prompt.
     """
+    if width is not None:
+        return _compact_status(
+            width,
+            state,
+            live or _state_word(state, reason),
+            note,
+            turns,
+            max_turns,
+            usage,
+            limit,
+        )
     parts: list[tuple[str, str | None]] = [
         (model, None),
         (f"turn {turns}/{max_turns}", _turn_style(turns, max_turns)),

@@ -16,7 +16,8 @@ Before choosing a model, run `bin/bench models`. It lists what the endpoint
 serves today, so do not pick a model from a list in a document: proxy aliases
 change without notice. See "Which models the endpoint serves" below.
 
-    export ANTHROPIC_API_KEY=...        # OPENAI_API_KEY for NARE_PROVIDER=openai
+    export NARE_PROVIDER=vanik-staging   # use vanik and VANIK_API_KEY for production
+    export VANIK_STAGING_API_KEY=...
     export NARE_MODEL=...               # one that `bin/bench models` lists
     export NARE_BENCH_JUDGE_MODEL=...   # the judge, required for judged cases;
                                         # never defaults to NARE_MODEL
@@ -47,7 +48,7 @@ error rates this rule is built for.
 which each results line records, and not the ones in your shell. Results
 written before the provider and judge were recorded take them from the flags,
 or else from the shell as `run` would: `NARE_PROVIDER`, which defaults to
-`anthropic`, and `NARE_BENCH_JUDGE_MODEL`, which has no default: a run with a
+`vanik` (custom proxy URLs keep their Anthropic default), and `NARE_BENCH_JUDGE_MODEL`, which has no default: a run with a
 judged case refuses to start without one, because a model that grades its own
 reps measures its own self-preference. A run with no judged case needs none.
 A `--provider` or `--judge-model` that contradicts what the results recorded
@@ -191,15 +192,17 @@ runs. No scheduled comparison is enabled in repository CI.
 
 ## Which models the endpoint serves
 
-    bin/bench models                    # needs NARE_BASE_URL and the key
+    bin/bench models                    # needs the key for this provider
 
 prints every model the endpoint serves, with its context window and its price
 in dollars per million tokens in and out, and the tiers that have a baseline
 for it. It reads LiteLLM's `/v1/model/info`, and falls back to names only
 from `/v1/models` when that does not answer. It sends the key for
-`--provider` or `NARE_PROVIDER`, which is `ANTHROPIC_API_KEY` by default. It
-calls no model, so it costs nothing. With no base URL there is no proxy to
-ask, and it exits 2.
+`--provider` or `NARE_PROVIDER`. Use `VANIK_STAGING_API_KEY` for
+`vanik-staging` and `VANIK_API_KEY` for `vanik`. A custom proxy without
+an explicit provider keeps its `ANTHROPIC_API_KEY` default. It
+calls no model. VanikAI uses the selected deployment URL automatically.
+Other providers need an explicit base URL for this listing.
 
 ## The model matrix
 
@@ -590,7 +593,8 @@ Jev is reached only through the LiteLLM proxy's `/jev/decisions` route, so
 `NARE_BASE_URL` must name the proxy. The proxy holds the TypeSafe key; the
 benchmark sends the same proxy key it uses for `run`.
 
-    export ANTHROPIC_API_KEY=...        # OPENAI_API_KEY for NARE_PROVIDER=openai
+    export NARE_PROVIDER=vanik-staging   # use vanik and VANIK_API_KEY for production
+    export VANIK_STAGING_API_KEY=...
     export NARE_BASE_URL=https://...    # the proxy; required
     export NARE_BENCH_REFERENCE_MODEL=claude-opus-5-5   # the proxy's alias; required
     export NARE_BENCH_JUDGE_MODEL=...   # optional: defaults to the judge the run used
@@ -813,7 +817,8 @@ applied in a fresh sandbox, they give the same diff byte for byte every time.
 `calibrate judge` re-judges those, so the judge can be scored on them whenever
 it or its model changes:
 
-    export ANTHROPIC_API_KEY=...        # OPENAI_API_KEY for NARE_PROVIDER=openai
+    export NARE_PROVIDER=vanik-staging   # use vanik and VANIK_API_KEY for production
+    export VANIK_STAGING_API_KEY=...
     export NARE_BENCH_JUDGE_MODEL=...   # or pass --judge-model
     export NARE_BASE_URL=https://...    # only if you use a proxy
     bin/bench calibrate judge [--repeats 3] [--out <path>.jsonl]

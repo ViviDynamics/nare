@@ -33,14 +33,14 @@ def _case(judge: bool) -> Case:
 
 def test_flags_win_over_environment() -> None:
     config = resolve_config(
-        model="claude-haiku",
+        model="glm-5.3-flash",
         provider=None,
         base_url=None,
         judge_model=None,
-        env={"NARE_MODEL": "ignored", "ANTHROPIC_API_KEY": "k"},
+        env={"NARE_MODEL": "ignored", "VANIK_API_KEY": "k"},
     )
-    assert config.model == "claude-haiku"
-    assert config.provider == "anthropic"
+    assert config.model == config.gateway_model == "glm-5.3-flash"
+    assert config.provider == "vanik"
     assert config.base_url is None
 
 
@@ -69,7 +69,7 @@ def test_judge_model_has_no_default_so_it_is_never_the_model_under_test() -> Non
         provider=None,
         base_url=None,
         judge_model=None,
-        env={"ANTHROPIC_API_KEY": "k"},
+        env={"VANIK_API_KEY": "k"},
     )
     assert config.judge_model is None
     assert require_judge(config, [_case(judge=True)]) is not None
@@ -81,7 +81,7 @@ def test_a_run_with_no_judged_case_needs_no_judge() -> None:
         provider=None,
         base_url=None,
         judge_model=None,
-        env={"ANTHROPIC_API_KEY": "k"},
+        env={"VANIK_API_KEY": "k"},
     )
     assert require_judge(config, [_case(judge=False)]) is None
 
@@ -92,13 +92,13 @@ def test_a_named_judge_satisfies_the_requirement() -> None:
         provider=None,
         base_url=None,
         judge_model="gpt-5-nano",
-        env={"ANTHROPIC_API_KEY": "k"},
+        env={"VANIK_API_KEY": "k"},
     )
     assert require_judge(config, [_case(judge=True)]) is None
 
 
 def test_the_judge_output_cap_defaults_and_can_be_set_by_environment() -> None:
-    base = {"ANTHROPIC_API_KEY": "k"}
+    base = {"VANIK_API_KEY": "k"}
     default = resolve_config(
         model="m", provider=None, base_url=None, judge_model="j", env=base
     )
@@ -121,7 +121,7 @@ def test_a_judge_output_cap_must_be_a_positive_integer(raw: str) -> None:
             provider=None,
             base_url=None,
             judge_model="j",
-            env={"ANTHROPIC_API_KEY": "k", "NARE_BENCH_JUDGE_MAX_TOKENS": raw},
+            env={"VANIK_API_KEY": "k", "NARE_BENCH_JUDGE_MAX_TOKENS": raw},
         )
 
 
@@ -131,7 +131,7 @@ def test_judge_model_can_be_set_by_environment() -> None:
         provider=None,
         base_url=None,
         judge_model=None,
-        env={"ANTHROPIC_API_KEY": "k", "NARE_BENCH_JUDGE_MODEL": "gpt-5-nano"},
+        env={"VANIK_API_KEY": "k", "NARE_BENCH_JUDGE_MODEL": "gpt-5-nano"},
     )
     assert config.judge_model == "gpt-5-nano"
 
@@ -144,7 +144,7 @@ def test_the_agents_output_cap_can_be_set_by_environment() -> None:
         provider=None,
         base_url=None,
         judge_model=None,
-        env={"ANTHROPIC_API_KEY": "k", "NARE_BENCH_MAX_TOKENS": "16000"},
+        env={"VANIK_API_KEY": "k", "NARE_BENCH_MAX_TOKENS": "16000"},
     )
     assert config.max_tokens == 16000
 
@@ -155,7 +155,7 @@ def test_the_agents_output_cap_defaults_to_nares_own() -> None:
         provider=None,
         base_url=None,
         judge_model=None,
-        env={"ANTHROPIC_API_KEY": "k"},
+        env={"VANIK_API_KEY": "k"},
     )
     assert config.max_tokens is None
 
@@ -168,7 +168,7 @@ def test_a_bad_output_cap_is_refused(value: str) -> None:
             provider=None,
             base_url=None,
             judge_model=None,
-            env={"ANTHROPIC_API_KEY": "k", "NARE_BENCH_MAX_TOKENS": value},
+            env={"VANIK_API_KEY": "k", "NARE_BENCH_MAX_TOKENS": value},
         )
 
 
@@ -183,7 +183,7 @@ def test_streaming_follows_nares_own_variable(value: str, stream: bool) -> None:
         provider=None,
         base_url=None,
         judge_model=None,
-        env={"ANTHROPIC_API_KEY": "k", "NARE_STREAM": value},
+        env={"VANIK_API_KEY": "k", "NARE_STREAM": value},
     )
     assert config.stream is stream
 
@@ -191,7 +191,11 @@ def test_streaming_follows_nares_own_variable(value: str, stream: bool) -> None:
 def test_a_cap_above_what_anthropic_takes_unstreamed_needs_streaming() -> None:
     # nare refuses it at startup without --stream, so every rep would end
     # with no result line and the whole paid run would measure nothing.
-    env = {"ANTHROPIC_API_KEY": "k", "NARE_BENCH_MAX_TOKENS": "32000"}
+    env = {
+        "NARE_PROVIDER": "anthropic",
+        "ANTHROPIC_API_KEY": "k",
+        "NARE_BENCH_MAX_TOKENS": "32000",
+    }
     with pytest.raises(ConfigError, match="NARE_STREAM"):
         resolve_config(
             model="m", provider=None, base_url=None, judge_model=None, env=env
@@ -218,7 +222,11 @@ def test_the_unstreamed_limit_is_the_models_own(
             provider=None,
             base_url=None,
             judge_model=None,
-            env={"ANTHROPIC_API_KEY": "k", "NARE_BENCH_MAX_TOKENS": "9000"},
+            env={
+                "NARE_PROVIDER": "anthropic",
+                "ANTHROPIC_API_KEY": "k",
+                "NARE_BENCH_MAX_TOKENS": "9000",
+            },
         )
 
 
@@ -253,7 +261,7 @@ def test_streaming_is_off_by_default() -> None:
         provider=None,
         base_url=None,
         judge_model=None,
-        env={"ANTHROPIC_API_KEY": "k"},
+        env={"VANIK_API_KEY": "k"},
     )
     assert config.stream is False
 
@@ -265,12 +273,12 @@ def test_missing_model_is_refused() -> None:
             provider=None,
             base_url=None,
             judge_model=None,
-            env={"ANTHROPIC_API_KEY": "k"},
+            env={"VANIK_API_KEY": "k"},
         )
 
 
 def test_missing_api_key_is_refused() -> None:
-    with pytest.raises(ConfigError, match="ANTHROPIC_API_KEY"):
+    with pytest.raises(ConfigError, match="VANIK_API_KEY"):
         resolve_config(
             model="claude-haiku",
             provider=None,

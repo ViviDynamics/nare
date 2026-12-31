@@ -13,6 +13,7 @@ from typing import Any, cast
 
 from nare import transport
 from nare.credentials import key_for
+from nare.defaults import default_model, default_provider
 from nare.session import Message, dumps, loads, new_session
 from nare.tools import tool_result
 from nare.transport import (
@@ -157,8 +158,11 @@ async def diagnose(args: argparse.Namespace, provided: Transport | None) -> int:
         )
         return NEVER_STARTED
     results = []
-    for model in args.model or [os.environ.get("NARE_MODEL", "claude-sonnet-5")]:
-        provider = args.provider or "anthropic"
+    fallback = args.provider or default_provider(args.base_url)
+    for model in args.model or [
+        os.environ.get("NARE_MODEL") or default_model(fallback)
+    ]:
+        provider = fallback
         prefix, _, suffix = model.partition("/")
         if (
             args.model

@@ -184,9 +184,9 @@ changing what an existing flag does, as version 4 did for `--allowed-tools`
 | `--capacity-shared-dir` | yes | | A local directory where nare processes that name it share one limit per route. Needs `--capacity-adaptive` |
 | `--proxy-num-retries` | yes | | Send `num_retries` to an OpenAI-compatible proxy |
 | `--cache-breakpoints` | no | | Mark prompt-cache breakpoints on the openai rail ([Prompt-cache breakpoints](#prompt-cache-breakpoints)) |
-| `--provider` | yes | `anthropic`, `bedrock`, `openai`, `vanik`, `vanik-staging`, `fake` | Model provider (`bedrock` is Claude on Amazon Bedrock, signed with AWS credentials. `vanik` is the Vanik AI API and `vanik-staging` its staging deployment) |
+| `--provider` | yes | `anthropic`, `bedrock`, `openai`, `vanik`, `vanik-staging`, `fake` | Model provider (default `vanik`). `bedrock` is Claude on Amazon Bedrock, signed with AWS credentials. `vanik` is the Vanik AI API and `vanik-staging` its staging deployment. |
 | `--replay` | yes | | JSON script of replies `--provider fake` replays ([Scripted runs](#scripted-runs)) |
-| `--model` | yes | | Model name, also `-m`. `provider/model` picks the provider too when neither `--provider`, `NARE_PROVIDER` nor `--base-url` names one ([Other tools' spellings](#other-tools-spellings)) |
+| `--model` | yes | | Model name, also `-m`. Defaults to `glm-5.3-flash` on both VanikAI deployments. `provider/model` picks the provider too when neither `--provider`, `NARE_PROVIDER` nor `--base-url` names one ([Other tools' spellings](#other-tools-spellings)) |
 | `--base-url` | yes | | Override the provider endpoint (on `bedrock`, the Bedrock runtime endpoint) |
 | `--region` | yes | | AWS region for `--provider bedrock`; refused with any other provider |
 | `--temperature` | yes | | Sampling temperature; not accepted by the anthropic provider |

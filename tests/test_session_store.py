@@ -64,7 +64,7 @@ def tui_calls(monkeypatch: pytest.MonkeyPatch) -> list[argparse.Namespace]:
         return 0
 
     # A key, so the person-facing check for one (#328) lets the TUI start.
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    monkeypatch.setenv("VANIK_API_KEY", "offline")
     monkeypatch.setattr(person, "tui_available", lambda: True)
     monkeypatch.setattr(person, "interactive_terminal", lambda: True)
     monkeypatch.setattr("nare.tui.app.main", fake_tui)

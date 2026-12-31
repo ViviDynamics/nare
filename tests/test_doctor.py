@@ -87,7 +87,7 @@ def test_doctor_infers_only_known_providers(
     items = json.loads(capsys.readouterr().out)["models"]
     assert [(x["provider"], x["model"]) for x in items] == [
         ("vanik-staging", "test"),
-        ("anthropic", "org/test"),
+        ("vanik", "org/test"),
     ]
 
 

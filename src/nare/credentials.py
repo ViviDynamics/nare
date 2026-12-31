@@ -19,6 +19,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from nare.defaults import default_provider
 from nare.session import nare_home, private_folder
 
 # The providers a key can be stored for, and the variable that overrides it.
@@ -172,8 +173,11 @@ def missing_key_line(provider: str) -> str | None:
     except ValueError as exc:
         return str(exc)
     name = KEY_NAMES[provider]
+    target = os.environ.get("NARE_PROVIDER") or default_provider(
+        os.environ.get("NARE_BASE_URL")
+    )
     return (
         f"no {name} API key: run nare auth login"
-        + ("" if provider == "anthropic" else f" --provider {provider}")
+        + ("" if provider == target else f" --provider {provider}")
         + f" to store one, or set {env}"
     )

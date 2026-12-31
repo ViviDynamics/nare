@@ -30,6 +30,7 @@ from typing import Any
 
 from nare import __version__, cli
 from nare.contract import EXIT_CODES, NEVER_STARTED
+from nare.defaults import DEFAULT_PROVIDER, default_provider
 from nare.loop import final_text
 from nare.session import (
     SavedSession,
@@ -45,7 +46,7 @@ from nare.session import (
 from nare.transport import Transport
 
 # The first word that keeps meaning a subcommand. Anything else is a task.
-SUBCOMMANDS = ("doctor", "run", "tui", "contract", "redact", "mcp")
+SUBCOMMANDS = ("acp", "doctor", "run", "tui", "contract", "redact", "mcp")
 # The person-facing commands this module answers, in Codex's spelling.
 SESSION_COMMANDS = ("sessions", "resume", "fork")
 AUTH_COMMANDS = ("auth", "login", "logout")
@@ -67,7 +68,7 @@ EXIT_WORDS = frozenset({"exit", "quit", "/exit", "/quit"})
 
 KEYS = """\
 nare needs a model key: run nare auth login to store one, or set
-ANTHROPIC_API_KEY (OPENAI_API_KEY with --provider openai). nare run --help
+VANIK_API_KEY for Vanik AI (glm-5.3-flash by default). nare run --help
 lists every provider option."""
 
 GETTING_STARTED = f"""\
@@ -101,6 +102,7 @@ Start here:
   -c, -r <id>         continue the newest session here, or the one named;
                       --fork-session writes the continuation as a new one
   sessions            nare sessions: this directory's saved sessions
+  acp                 run as a local Agent Client Protocol provider for editors
   doctor              probe a model with small live requests
   auth                nare auth login|status|logout: store a key once
                       (also nare login, nare logout)
@@ -339,7 +341,9 @@ def auth_main(argv: list[str]) -> int:
     args = parser.parse_args(words)
     # The default is NARE_PROVIDER, checked here because argparse never checks
     # a default against choices (#354).
-    env = os.environ.get("NARE_PROVIDER") or "anthropic"
+    env = os.environ.get("NARE_PROVIDER") or default_provider(
+        os.environ.get("NARE_BASE_URL")
+    )
     try:
         if args.provider is None and env not in cli.PROVIDERS:
             raise ValueError(
@@ -349,7 +353,7 @@ def auth_main(argv: list[str]) -> int:
         if args.action == "login":
             # fake replays a script and needs no key, so the key a person
             # types is for the default provider; the message names it.
-            provider = args.provider or ("anthropic" if env == "fake" else env)
+            provider = args.provider or (DEFAULT_PROVIDER if env == "fake" else env)
             if provider == "bedrock":
                 raise ValueError(
                     "bedrock signs with AWS credentials, not a stored key: use an "

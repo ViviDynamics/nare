@@ -169,7 +169,7 @@ def test_the_line_session_loads_them(
 
     from nare import person
 
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    monkeypatch.setenv("VANIK_API_KEY", "offline")
     monkeypatch.setattr(person, "tui_available", lambda: False)
     monkeypatch.setattr(person, "interactive_terminal", lambda: True)
     monkeypatch.setattr(sys, "stdin", io.StringIO(""))
@@ -299,7 +299,7 @@ def built(monkeypatch: pytest.MonkeyPatch) -> list[str | None]:
         return FakeProvider([text_reply("ok")])
 
     monkeypatch.setattr("nare.cli.make_transport", factory)
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    monkeypatch.setenv("VANIK_API_KEY", "offline")
     return sent
 
 
@@ -412,7 +412,7 @@ def start_tui(
         apps.append(app.prepare(args, transport))
         return 0
 
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    monkeypatch.setenv("VANIK_API_KEY", "offline")
     monkeypatch.setattr(person, "tui_available", lambda: True)
     monkeypatch.setattr(person, "interactive_terminal", lambda: True)
     monkeypatch.setattr(app, "main", start)

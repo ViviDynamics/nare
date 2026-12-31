@@ -58,6 +58,7 @@ from nare.contract import (
     describe,
 )
 from nare.corrections import SCHEMA_CORRECTIONS_DEFAULT
+from nare.defaults import DEFAULT_PROVIDER, default_model, default_provider
 from nare.events import Event, redact, redact_value
 from nare.loop import (
     BUDGET_WRAPUP_DEFAULT,
@@ -350,6 +351,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_run_command_flags(run_parser)
 
+    acp_parser = sub.add_parser(
+        "acp", help="serve editors over the Agent Client Protocol on stdin and stdout"
+    )
+    add_run_flags(acp_parser)
+    acp_parser.set_defaults(stream=True)
+    acp_parser.add_argument(
+        "--model-option",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="offer another model on this provider in the editor picker (repeatable)",
+    )
+    acp_parser.add_argument(
+        "--login", action="store_true", help="sign in from the editor's terminal"
+    )
     tui_parser = sub.add_parser(
         "tui",
         help="work with nare in a terminal UI, or watch a run with --attach",
@@ -364,6 +380,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="watch the session file at PATH, read-only; other flags are ignored",
     )
     add_run_flags(tui_parser)
+    tui_parser.set_defaults(stream=True)
     tui_parser.add_argument("--fork", action="store_true", help=FORK_HELP)
     return parser
 
@@ -727,7 +744,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     args = parser.parse_args(argv)
     command = getattr(args, "command", None)
     [sub] = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
-    if command in ("run", "tui"):
+    if command in ("run", "tui", "acp"):
         resolve_aliases(sub.choices[command], argv[1:], args)
     return args
 
@@ -856,6 +873,10 @@ def resolve_aliases(
     if schema is not None and origin.get("schema") != "--schema":
         if schema.lstrip().startswith("{"):
             args.schema_text, args.schema = schema, None
+    if "provider" not in origin and not os.environ.get("NARE_PROVIDER"):
+        args.provider = default_provider(args.base_url)
+    if "model" not in origin and not os.environ.get("NARE_MODEL"):
+        args.model = default_model(args.provider)
     _split_model(args, origin)
 
 
@@ -1087,8 +1108,9 @@ def add_run_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--provider",
         choices=PROVIDERS,
-        default=os.environ.get("NARE_PROVIDER", "anthropic"),
-        help="model provider: anthropic, bedrock for Claude on Amazon Bedrock "
+        default=os.environ.get("NARE_PROVIDER") or DEFAULT_PROVIDER,
+        help="model provider (default vanik): anthropic, bedrock for Claude "
+        "on Amazon Bedrock "
         "(AWS credentials, --region), or openai for anything speaking Chat "
         "Completions, including a proxy or a local server via --base-url, "
         "vanik for the Vanik AI API (vanik-staging for its staging deployment), "
@@ -1103,8 +1125,10 @@ def add_run_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--model",
         "-m",
-        default=os.environ.get("NARE_MODEL", "claude-sonnet-5"),
-        help="model name (env: NARE_MODEL). provider/model, such as "
+        default=os.environ.get("NARE_MODEL")
+        or default_model(os.environ.get("NARE_PROVIDER") or DEFAULT_PROVIDER),
+        help="model name (default glm-5.3-flash on Vanik, env: NARE_MODEL). "
+        "provider/model, such as "
         "openai/gpt-5, also picks the provider when neither --provider, "
         "NARE_PROVIDER nor --base-url names one; otherwise it is the model name",
     )
@@ -2386,6 +2410,20 @@ def main(argv: list[str] | None = None, *, transport: Transport | None = None) -
         if args.mcp_command == "logout":
             return _mcp_logout(args)
         return _mcp_login(args)
+
+    if args.command == "acp":
+        if args.login:
+            return person.auth_main(["auth", "login", "--provider", args.provider])
+        if importlib.util.find_spec("acp") is None:
+            print(
+                "nare acp needs the acp extra. Install nare[acp] or run "
+                "uv run --extra acp nare acp from source.",
+                file=sys.stderr,
+            )
+            return NEVER_STARTED
+        from nare.acp_agent import serve
+
+        return serve(args)
 
     if args.command == "tui":
         if importlib.util.find_spec("textual") is None:

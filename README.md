@@ -5,7 +5,7 @@ against a project's tools and report what happened as typed events, a session
 file and an exit code.
 
     curl -fsSL https://github.com/ViviDynamics/nare/releases/latest/download/install.sh | sh
-    export ANTHROPIC_API_KEY=...
+    nare auth login                     # VanikAI, model glm-5.3-flash
     nare "fix the failing test"         # the terminal UI, with that first task
     nare -p "what does this repo do?"   # one-shot: the answer on stdout
 
@@ -85,13 +85,13 @@ releases older than the installer are installed. nare is not on PyPI, so
 `pip install nare` does not work and this file will not pretend it does.
 
     # wheel, from the release (add the tui extra for the terminal UI)
-    V=2026.11.9
+    V=2026.12.24
     uv tool install --python 3.12 "https://github.com/ViviDynamics/nare/releases/download/$V/nare-$V-py3-none-any.whl"
     uv tool install --python 3.12 "nare[tui] @ https://github.com/ViviDynamics/nare/releases/download/$V/nare-$V-py3-none-any.whl"
 
     # container, same argv as the CLI
-    docker run --rm -e ANTHROPIC_API_KEY -v "$PWD:/work" \
-      ghcr.io/vividynamics/nare:$V run --yes --jsonl "..."
+    docker run --rm -e VANIK_API_KEY -v "$PWD:/work" \
+      ghcr.io/vividynamics/nare:$V run --yes --jsonl --provider vanik --model glm-5.3-flash "..."
 
     # from source, at a tag
     pip install "git+https://github.com/ViviDynamics/nare@$V"
@@ -130,13 +130,23 @@ names, and `--no-deps` keeps the wheel from pulling anything the file does not
 list. `UV_PYTHON_DOWNLOADS=never` keeps uv on the base image's Python rather
 than downloading one. The release workflow installs these two files this way,
 on Python 3.12 and 3.14, before it pushes the image, and again from the
-published image after. The `tui` and `bedrock` extras are not in the file; a
+published image after. The `tui`, `acp` and `bedrock` extras are not in the file; a
 caller that needs one adds its packages with their own hashes.
 
 ## Providers
 
-Two model rails, with named providers on top of them. `--provider anthropic`
-(the default) speaks Anthropic's API and reads `ANTHROPIC_API_KEY`. `--provider
+Nare defaults to **VanikAI** with **glm-5.3-flash**. For staging, run
+`export NARE_PROVIDER=vanik-staging` before `nare auth login`. Production
+and staging have separate keys. If one is missing, Nare stops and names it.
+
+If you previously relied on the Anthropic default, set
+`NARE_PROVIDER=anthropic` to keep using that account and `claude-sonnet-5`.
+A custom `--base-url` or `NARE_BASE_URL` without an explicit provider
+keeps its Anthropic protocol and key. The two standard VanikAI endpoints
+select their corresponding deployment. A provider flag takes precedence
+over the environment.
+
+`--provider anthropic` speaks Anthropic's API and reads `ANTHROPIC_API_KEY`. `--provider
 openai` speaks Chat Completions, which is also what a LiteLLM proxy, vLLM,
 llama.cpp and Ollama speak, and reads `OPENAI_API_KEY`; point it anywhere with
 `--base-url`. `--provider bedrock` is the Anthropic rail reached through AWS,
@@ -154,12 +164,12 @@ To keep a key without exporting it in every shell, store it once:
 `~/.nare/credentials.json` (under `NARE_HOME`), mode 0600, and never through
 argv. The environment variable, when set, wins over a stored key, for every
 command including `nare run`. `nare auth status` exits 0 when the default
-provider (`NARE_PROVIDER`, else anthropic) has a key and 1 when not; for
+provider (`NARE_PROVIDER`, normally `vanik`) has a key and 1 when not; for
 bedrock it reports whether the AWS credential chain resolves, and `fake` needs
-none. Under `NARE_PROVIDER=fake`, `nare auth login` stores an anthropic key;
+none. Under `NARE_PROVIDER=fake`, `nare auth login` stores a VanikAI key;
 `nare auth logout` under fake or bedrock removes nothing unless `--provider`
 names a key; and a `NARE_PROVIDER` nare does not know is an exit 2 for all
-three, never taken for anthropic. Nothing prompts without a terminal:
+three, never taken for VanikAI. Nothing prompts without a terminal:
 `nare auth login` there needs `--with-api-key`. `nare`, `nare "<task>"` and
 `nare -p` with no key say so in one line, naming `nare auth login`.
 
@@ -599,6 +609,40 @@ results and verifier feedback.
 The switch only happens after two failed checks, if a repair still fits
 the run's limits. The JSON result shows each [routing decision](docs/contract.md#adaptive-effort-and-escalation).
 
+## Editor integration
+
+Editors that support the [Agent Client Protocol](https://agentclientprotocol.com/)
+can launch Nare as a local provider. Install the `acp` extra alongside
+`tui` from a release that includes editor support.
+
+    V=$(gh release view --repo ViviDynamics/nare --json tagName --jq .tagName)
+    uv tool install --python 3.12 "nare[tui,acp] @ https://github.com/ViviDynamics/nare/releases/download/$V/nare-$V-py3-none-any.whl"
+
+To install from a local checkout, use this command in the repository root.
+
+    uv tool install --python 3.12 "nare[tui,acp] @ file://$PWD"
+
+Sign in once and find the executable.
+
+    nare auth login --provider vanik-staging
+    command -v nare
+
+In the editor's provider settings choose **Run a local command**. Name it
+**Nare**, use the absolute path printed above as the executable, and set
+the arguments to `acp --provider vanik-staging`. For production, use
+`vanik` in both commands. Keep credentials in Nare. Pick Nare and
+**glm-5.3-flash** in a new thread. Start in supervised mode to review
+commands and edits. Other permission modes may answer requests for you.
+
+`nare acp` speaks ACP v1 on stdio. Each editor session uses the workspace
+sent by the client and saves to `$NARE_HOME/sessions/acp-<id>.json`.
+Nare supports streaming text, file links and embedded text, tool activity,
+one-time approvals, cancellation, and reload in the same workspace. Pass
+`--model-option NAME` for each additional model to offer on the same
+provider. The editor can supply stdio and HTTP MCP servers. Image and audio
+attachments, extra workspace folders and custom ACP system prompts are
+unsupported. Installing only the base package keeps the SDK optional.
+
 ## Terminal UI
 
 `nare tui` is the same loop for a person, and so are `nare` and
@@ -608,6 +652,15 @@ that tool for as long as this `nare tui` runs (it is not saved to the
 session). `edit` and `write` show a diff first. `read`, `list`, `search` and `ask` never prompt.
 
     nare tui "add a docstring to foo() in bar.py" --root .
+
+The header shows the workspace, provider and model. **F1** opens full
+paths, usage and shortcuts. With an empty prompt, **F2** drafts a review
+request and **F3** drafts a project overview. Edit either before sending.
+**↑** and **↓** recall single-line prompts
+from this session and restore the draft when you return to the bottom.
+**Ctrl-G** opens a multiline editor. Pasting multiple lines opens it too.
+Use **Ctrl-S** to send or **Esc** to keep the original draft. **Ctrl-End**
+returns to the live response while you are reading earlier messages.
 
 **Esc** or **Ctrl-C** stops the current turn without losing the session; type
 a follow-up to keep going. When nare asks a question, the answer is the next
@@ -634,7 +687,8 @@ says so.
 
 `nare tui --resume` with no path lists the saved sessions that started in the
 current directory, newest first, with the first prompt, when each last changed,
-its status and its turns. It lists sessions from `~/.nare/sessions`, from this
+its status and its turns. Type to filter by prompt, status or session ID.
+Arrow keys move through the matches. It lists sessions from `~/.nare/sessions`, from this
 directory's folder in the store, and from the folder used before them (see below). Enter resumes one and saves back to its file;
 Esc starts nothing. `nare run --resume` needs the path and lists the candidates
 when it is missing.

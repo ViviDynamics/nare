@@ -31,12 +31,14 @@ system package manager and rerun it.
 Reuse the provider, model, endpoint and credentials from the project's normal
 launch environment. Keep existing `NARE_PROVIDER`, `NARE_MODEL` and
 `NARE_BASE_URL` settings. When checking whether credentials are present, test
-only for presence (for example, `test -n "${ANTHROPIC_API_KEY:+set}"`). Avoid
+only for presence (for example, `test -n "${VANIK_API_KEY:+set}"`). Avoid
 printing the environment or opening secret files.
 
 | Provider | What the verification shell needs |
 | --- | --- |
-| Anthropic (default) | `ANTHROPIC_API_KEY`. Use the default model, or set `NARE_MODEL` to an enabled model. |
+| VanikAI (default) | `VANIK_API_KEY` or `nare auth login`. The default model is `glm-5.3-flash`. |
+| VanikAI staging | `NARE_PROVIDER=vanik-staging` and `VANIK_STAGING_API_KEY` or `nare auth login --provider vanik-staging`. |
+| Anthropic | `NARE_PROVIDER=anthropic` and `ANTHROPIC_API_KEY`. Set `NARE_MODEL` to change models. |
 | OpenAI or a compatible endpoint | `NARE_PROVIDER=openai`, `OPENAI_API_KEY` and `NARE_MODEL` set to the served model ID. Set `NARE_BASE_URL` for a proxy or local server. |
 | Amazon Bedrock | `NARE_PROVIDER=bedrock`, a Bedrock model or inference-profile ID in `NARE_MODEL`, an AWS region and credentials from the AWS chain. See [Bedrock setup](../README.md#claude-on-amazon-bedrock). |
 
@@ -47,12 +49,12 @@ or missing. For missing credentials, have the operator
 launch the verification shell or coding agent through their secret manager.
 For a one-time API key, the operator can also run the following in a private
 Bash terminal and continue verification there. For an OpenAI-compatible
-provider, replace both occurrences of `ANTHROPIC_API_KEY` with `OPENAI_API_KEY`
+provider, replace both occurrences of `VANIK_API_KEY` with `OPENAI_API_KEY`
 and change the prompt label.
 
 ```bash
 set +x
-IFS= read -rs -p 'Anthropic API key: ' ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY
+IFS= read -rs -p 'VanikAI API key: ' VANIK_API_KEY && export VANIK_API_KEY
 printf '\n'
 ```
 

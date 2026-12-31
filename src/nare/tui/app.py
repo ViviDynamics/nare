@@ -25,6 +25,7 @@ from rich.segment import Segment
 from rich.style import Style
 from rich.syntax import Syntax
 from rich.text import Text
+from textual import events
 from textual.app import App, ComposeResult
 from textual.await_remove import AwaitRemove
 from textual.binding import Binding, BindingType
@@ -35,9 +36,10 @@ from textual.message import Message
 from textual.screen import ModalScreen
 from textual.selection import Selection
 from textual.strip import Strip
+from textual.theme import Theme
 from textual.timer import Timer
 from textual.visual import Visual
-from textual.widgets import Collapsible, Input, OptionList, Static
+from textual.widgets import Collapsible, Input, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 from textual.worker import Worker, WorkerCancelled
 
@@ -87,14 +89,40 @@ from nare.tui.render import (
     render_user,
     settled,
     status_line,
+    workspace_line,
 )
 
 CSS = """
-#transcript { height: 1fr; }
-#live { height: auto; max-height: 12; color: $text-muted; }
-#outcome { height: auto; }
-#status { height: 1; background: $boost; }
-#queued { height: auto; color: $text-muted; }
+#workspace, #picker-title {
+    height: 1; padding: 0 2; background: $surface; color: $text;
+}
+#transcript { height: 1fr; padding: 0 2; scrollbar-size: 1 1; }
+#transcript.starting { align: center middle; }
+#intro { width: 40; height: auto; max-width: 100%; }
+#wordmark { color: $primary; text-style: bold; text-align: center; }
+#suggestions { text-align: center; margin-top: 1; color: $text-muted; }
+#live, #outcome-scroll { height: auto; padding: 0 2; scrollbar-size: 1 1; }
+#live { max-height: 35vh; color: $text-muted; }
+#outcome-scroll { max-height: 25vh; }
+#queued { height: auto; max-height: 2; padding: 0 2; color: $accent; }
+#status { height: 1; padding: 0 2; background: $background; color: $text-muted; }
+#input, #filter {
+    height: 3; padding: 1 1; border: none; border-left: thick $panel;
+    background: $surface; color: $text;
+}
+#input:focus, #filter:focus { border-left: thick $primary; }
+#sessions { height: 1fr; border: none; padding: 0 1; }
+#matches { height: 1; color: $text-muted; padding: 0 2; }
+ComposeScreen, HelpScreen { align: center middle; }
+#compose-box, #help {
+    width: 86%; max-width: 92; border: round $primary;
+    padding: 0 2; background: $surface;
+}
+#compose-box { height: 70%; }
+#compose-box TextArea { height: 1fr; padding: 0; border: none; background: $surface; }
+#help { height: auto; max-height: 90%; }
+.dialog-title { color: $primary; text-style: bold; height: 2; }
+.dialog-keys { color: $text-muted; height: 1; }
 ApprovalScreen { align: center middle; }
 #approval-box {
     width: 90%; height: auto; max-height: 80%;
@@ -110,7 +138,24 @@ GroupsScreen > VerticalScroll {
 }
 """
 
-# A run is in one of these while a person may not type.
+
+def workspace_theme(app: App[Any]) -> None:
+    theme = Theme(
+        name="nare",
+        primary="#68d9c2",
+        secondary="#92bcff",
+        accent="#92bcff",
+        foreground="#e2edf5",
+        background="#101923",
+        surface="#1a2939",
+        panel="#294259",
+        warning="#efbe77",
+    )
+    app.register_theme(theme)
+    app.theme = theme.name
+
+
+# A message submitted in one of these states waits for the current step.
 BUSY = ("working", "awaiting approval")
 
 
@@ -154,6 +199,53 @@ class PromptInput(Input):
     paste key sends the system clipboard as a paste, which Input inserts.
     """
 
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("up", "recall(-1)", "previous prompt", show=False),
+        Binding("down", "recall(1)", "next prompt", show=False),
+        Binding("ctrl+g", "compose_prompt", "multiline prompt", show=False),
+    ]
+
+    class Compose(Message):
+        def __init__(self, text: str) -> None:
+            super().__init__()
+            self.text = text
+
+    def __init__(self) -> None:
+        super().__init__(id="input", select_on_focus=False)
+        self.history: list[str] = []
+        self.index = 0
+        self.draft = ""
+
+    def remember(self, text: str) -> None:
+        # Never squeeze a multiline prompt into the single-line editor.
+        if "\n" not in text and self.history[-1:] != [text]:
+            self.history.append(text)
+        self.index = len(self.history)
+        self.draft = ""
+
+    def action_recall(self, direction: int) -> None:
+        if self.index == len(self.history):
+            self.draft = self.value
+        self.index = max(0, min(len(self.history), self.index + direction))
+        self.value = (
+            self.draft if self.index == len(self.history) else self.history[self.index]
+        )
+        self.cursor_position = len(self.value)
+
+    def action_compose_prompt(self) -> None:
+        self.post_message(self.Compose(self.value))
+
+    def on_paste(self, event: events.Paste) -> None:
+        # Input's default paste silently discards everything past line one.
+        if "\n" in event.text or "\r" in event.text:
+            event.stop()
+            event.prevent_default()
+            start, end = sorted(self.selection)
+            text = event.text.replace("\r\n", "\n").replace("\r", "\n")
+            self.post_message(
+                self.Compose(self.value[:start] + text + self.value[end:])
+            )
+
     def action_paste(self) -> None:
         self.app.notify(
             "ctrl+v does not read the system clipboard. Paste with your "
@@ -162,34 +254,122 @@ class PromptInput(Input):
         )
 
 
+class ComposeScreen(ModalScreen[str | None]):
+    BINDINGS: ClassVar[list[BindingType]] = [
+        ("escape", "dismiss", "back"),
+        Binding("ctrl+s", "send", "send", priority=True),
+    ]
+
+    def __init__(self, text: str) -> None:
+        super().__init__()
+        self.text = text
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="compose-box"):
+            yield Static("Compose a message", classes="dialog-title")
+            yield TextArea(self.text)
+            yield Static("Ctrl+S  send    Esc  discard edits", classes="dialog-keys")
+
+    def on_mount(self) -> None:
+        field = self.query_one(TextArea)
+        field.move_cursor(field.document.end)
+        field.focus()
+
+    def action_send(self) -> None:
+        text = self.query_one(TextArea).text
+        if text.strip():
+            self.dismiss(text)
+
+
+class HelpScreen(ModalScreen[None]):
+    BINDINGS: ClassVar[list[BindingType]] = [("escape,f1", "dismiss", "close")]
+
+    def __init__(self, details: Text) -> None:
+        super().__init__()
+        self.details = details
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="help"):
+            yield Static("Session  /  F1 or Esc to close", classes="dialog-title")
+            yield Static(self.details, id="session-detail")
+            yield Static(
+                Text(
+                    "\nEnter       Send or queue a follow-up\n"
+                    "↑ / ↓       Recall a single-line prompt\n"
+                    "Ctrl+G      Compose multiple lines, Ctrl+S to send\n"
+                    "F2 / F3     Draft a review or a project overview\n"
+                    "PgUp/Dn     Scroll the transcript\n"
+                    "Ctrl+End    Follow the latest response\n"
+                    "Ctrl+C      Copy a selection or interrupt\n"
+                    "Esc         Interrupt a running turn\n"
+                    "/fork PATH  Continue in a new session file\n"
+                    "Ctrl+Q      Save and quit"
+                )
+            )
+
+
 class SessionPicker(App[str | None]):
     """`nare tui --resume` with no path: the saved sessions that started in
     this directory, newest first. Enter resumes one; Esc starts nothing.
     """
 
-    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "cancel")]
+    CSS = CSS
+    BINDINGS: ClassVar[list[BindingType]] = [
+        ("escape", "cancel", "cancel"),
+        Binding("up", "move(-1)", "previous", priority=True),
+        Binding("down", "move(1)", "next", priority=True),
+    ]
 
     def __init__(self, rows: list[SavedSession]) -> None:
         super().__init__()
+        workspace_theme(self)
         self.rows = rows
+        self.matches = rows
 
     def compose(self) -> ComposeResult:
-        yield Static(
-            "Resume which session? enter resumes, esc cancels.", id="picker-title"
-        )
-        yield OptionList(
-            *(
-                Option(self._line(row), id=str(index))
-                for index, row in enumerate(self.rows)
-            ),
-            id="sessions",
-        )
+        yield Static("nare   /   Resume a session", id="picker-title")
+        yield Input(placeholder="Search prompts, status or session ID", id="filter")
+        yield OptionList(id="sessions")
+        yield Static(id="matches")
 
     def on_mount(self) -> None:
-        self.query_one(OptionList).focus()
+        self._filter("")
+        self.query_one(Input).focus()
+
+    def _filter(self, text: str) -> None:
+        query = text.casefold().strip()
+        self.matches = [
+            row
+            for row in self.rows
+            if query in f"{row.prompt} {row.status} {row.id}".casefold()
+        ]
+        options = self.query_one(OptionList)
+        options.set_options(Option(self._line(row)) for row in self.matches)
+        options.highlighted = 0 if self.matches else None
+        count = (
+            f"{len(self.matches)} of {len(self.rows)}" if self.matches else "No matches"
+        )
+        self.query_one("#matches", Static).update(
+            f"{count}    ↑ ↓ select    Enter resume    Esc cancel"
+        )
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        self._filter(event.value)
+
+    def action_move(self, direction: int) -> None:
+        options = self.query_one(OptionList)
+        if direction < 0:
+            options.action_cursor_up()
+        else:
+            options.action_cursor_down()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        selected = self.query_one(OptionList).highlighted
+        if selected is not None:
+            self.exit(str(self.matches[selected].path))
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        self.exit(str(self.rows[event.option_index].path))
+        self.exit(str(self.matches[event.option_index].path))
 
     def action_cancel(self) -> None:
         self.exit(None)
@@ -323,6 +503,10 @@ class TuiApp(App[None]):
         Binding("escape", "interrupt", "interrupt"),
         Binding("ctrl+q", "quit", "quit", priority=True),
         # The input box has focus and no use for them: the transcript does.
+        Binding("f1", "help", "session and shortcuts"),
+        Binding("f2", "draft('review')", "review changes", show=False),
+        Binding("f3", "draft('explain')", "explain project", show=False),
+        Binding("ctrl+end", "latest", "latest", show=False),
         Binding("pageup", "page(-1)", "scroll up", show=False),
         Binding("pagedown", "page(1)", "scroll down", show=False),
     ]
@@ -340,6 +524,7 @@ class TuiApp(App[None]):
         warning: str | None = None,
     ) -> None:
         super().__init__()
+        workspace_theme(self)
         self.session = session
         self.session_id = session_id
         self.warning = warning
@@ -379,13 +564,28 @@ class TuiApp(App[None]):
         self.not_killed: list[str] = []
 
     def compose(self) -> ComposeResult:
-        yield Transcript(id="transcript")
+        yield Static(id="workspace")
+        with Transcript(id="transcript"):
+            if self.session is None and not self.prompt and not self.warning:
+                with Vertical(id="intro"):
+                    yield Static(
+                        "█   █  ▄███▄  ████▄  █████\n"
+                        "██  █  █   █  █   █  █    \n"
+                        "█ █ █  █████  ████▀  ████ \n"
+                        "█  ██  █   █  █  █   █    \n"
+                        "█   █  █   █  █   █  █████",
+                        id="wordmark",
+                    )
+                    yield Static(
+                        "F2  Review changes   F3  Explain project", id="suggestions"
+                    )
         # Anchored to its end, so the newest streamed text stays in view.
         with VerticalScroll(id="live"):
             yield Static(id="live-text")
-        yield Static(id="outcome")
+        with VerticalScroll(id="outcome-scroll"):
+            yield Static(id="outcome")
         yield Static(id="queued")
-        yield PromptInput(id="input")
+        yield PromptInput()
         yield Static(id="status")
 
     def on_mount(self) -> None:
@@ -395,21 +595,64 @@ class TuiApp(App[None]):
         self.query_one(Transcript).anchor()
         # The clock on the status line: redrawn once a second while busy.
         self.set_interval(1.0, self._tick)
-        start = (
-            f"nare {NARE_VERSION} · {self.args.model} · root {self.root} · "
-            f"session {Path(self.args.session).resolve()}"
-        )
-        blocks = [Block(Text(start, style="dim"))]
+        self._workspace()
         if self.warning:
-            blocks.append(Block(Text(self.warning, style="yellow")))
-        self.query_one(Transcript).add(blocks)
+            self.query_one(Transcript).note(self.warning, "yellow")
+        elif self.session is None and not self.prompt:
+            self.query_one(Transcript).anchor(False)
+            self.query_one(Transcript).add_class("starting")
         if self.session is not None:
             self._draw()
         self._set_state(self.run_state)
         if self.prompt:
+            self.query_one(PromptInput).remember(self.prompt)
             self._submit(self.prompt)
 
+    def _workspace(self) -> None:
+        self.query_one("#workspace", Static).update(
+            workspace_line(
+                self.root, self.args.provider, self.args.model, self.size.width - 4
+            )
+        )
+
+    def on_resize(self, event: events.Resize) -> None:
+        if self.query("#workspace"):
+            self._workspace()
+            self._status()
+
+    def action_help(self) -> None:
+        details = Text(
+            f"nare {NARE_VERSION}   ·   {self.args.provider} / {self.args.model}\n"
+        )
+        details.append(
+            f"Workspace   {self.root}\n"
+            f"Session     {Path(self.args.session).resolve()}\n\n"
+        )
+        details.append_text(self.status_text())
+        self.push_screen(HelpScreen(details))
+
+    def action_draft(self, choice: str) -> None:
+        # Starters always land in the input for review before sending.
+        field = self.query_one(PromptInput)
+        if field.value:
+            field.focus()
+            return
+        field.value = (
+            "Review my uncommitted changes for bugs and missing tests."
+            if choice == "review"
+            else "Explain how this project is organized and where to start."
+        )
+        field.cursor_position = len(field.value)
+        field.focus()
+
+    def action_latest(self) -> None:
+        self.query_one(Transcript).anchor()
+
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action in ("help", "page", "latest", "draft") and isinstance(
+            self.screen, ModalScreen
+        ):
+            return False
         # Off when nothing runs, so Ctrl-C still copies in the input box.
         # A cancelled worker still unwinds (MCP, stream cleanup): a second
         # cancel would cut that short.
@@ -495,10 +738,17 @@ class TuiApp(App[None]):
         self.exit()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        text = event.value.strip()
+        self._send(event.value)
+
+    def on_prompt_input_compose(self, event: PromptInput.Compose) -> None:
+        self.push_screen(ComposeScreen(event.text), self._send)
+
+    def _send(self, value: str | None) -> None:
+        text = (value or "").strip()
         if not text:
             return
-        if text == "/fork" or text.startswith("/fork "):
+        self.query_one(PromptInput).remember(text)
+        if "\n" not in text and (text == "/fork" or text.startswith("/fork ")):
             self.query_one(Input).value = ""
             self._fork_to(text[len("/fork") :].strip())
             return
@@ -508,6 +758,7 @@ class TuiApp(App[None]):
             self.query_one(Input).value = ""
             self._show_queue()
             return
+        self.query_one(PromptInput).value = ""
         self._submit(text)
 
     def _fork_to(self, target: str) -> None:
@@ -593,6 +844,8 @@ class TuiApp(App[None]):
 
     def _submit(self, text: str) -> None:
         if self.session is None:
+            self.query_one(Transcript).remove_class("starting")
+            self.query("#intro").remove()
             self.session = new_session(text, self.session_id)
             # Where the run started, so the resume picker can find it again.
             self.session.cwd = os.getcwd()
@@ -618,7 +871,6 @@ class TuiApp(App[None]):
         # Now, not after the first turn: reopen cleared interrupted_at, and
         # --attach would read the live run as interrupted until then.
         self._save()
-        self.query_one(Input).value = ""
         self.note = None
         self.worker = self.run_worker(self._drive(self.session), exclusive=True)
 
@@ -739,7 +991,7 @@ class TuiApp(App[None]):
         box = self.query_one(Input)
         # Never disabled: typing during a turn queues a message (see submit).
         box.placeholder = placeholder(state)
-        if state not in BUSY:
+        if state not in BUSY and not isinstance(self.screen, ModalScreen):
             box.focus()
         self._status()
 
@@ -748,9 +1000,9 @@ class TuiApp(App[None]):
             self._status()
 
     def _status(self) -> None:
-        self.query_one("#status", Static).update(self.status_text())
+        self.query_one("#status", Static).update(self.status_text(self.size.width - 4))
 
-    def status_text(self) -> Text:
+    def status_text(self, width: int | None = None) -> Text:
         now = time.monotonic()
         live = live_for(
             self.run_state,
@@ -768,7 +1020,8 @@ class TuiApp(App[None]):
             self.note,
             reason=None if self.session is None else self.session.error,
             live=live,
-            hints=self.run_state == "idle",
+            hints=self.run_state == "idle" and width is None,
+            width=width,
         )
 
     async def _approve(self, tool: str, args: dict[str, Any]) -> bool | str:
@@ -885,6 +1138,7 @@ class AttachApp(App[None]):
 
     def __init__(self, path: Path, interval: float = 1.0) -> None:
         super().__init__()
+        workspace_theme(self)
         self.watcher = Watcher(path)
         self.interval = interval
         self.drawn = 0

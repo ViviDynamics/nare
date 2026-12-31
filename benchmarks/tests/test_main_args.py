@@ -507,7 +507,7 @@ def argued(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: str = "") -> R
     monkeypatch.setattr(bench, "build_image", build)
     monkeypatch.setattr(bench, "judge_transport", lambda config: None)
     monkeypatch.setattr(bench, "new_stamp", lambda: STAMP)
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    monkeypatch.setenv("VANIK_API_KEY", "k")
     for var in (
         "NARE_PROVIDER",
         "NARE_BASE_URL",
@@ -621,11 +621,11 @@ def test_a_typo_is_reported_before_the_key_is_asked_for(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     argued(tmp_path, monkeypatch)
-    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    monkeypatch.delenv("VANIK_API_KEY")
     assert main([*RUN, "--", "--max-tok", "5"]) == 2
     err = capsys.readouterr().err
     assert "run arguments: unknown flag '--max-tok'" in err
-    assert "ANTHROPIC_API_KEY" not in err
+    assert "VANIK_API_KEY" not in err
 
 
 def test_run_refuses_a_prompt_copy_it_cannot_write(

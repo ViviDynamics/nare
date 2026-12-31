@@ -41,8 +41,8 @@ def test_defaults_match_the_spec(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(var, raising=False)
     args = parse("do a thing")
     assert args.prompt == "do a thing"
-    assert args.provider == "anthropic"
-    assert args.model == "claude-sonnet-5"
+    assert args.provider == "vanik"
+    assert args.model == "glm-5.3-flash"
     assert args.base_url is None
     assert args.temperature is None
     assert args.max_tokens is None  # resolved to 8192 inside the transport
@@ -92,7 +92,17 @@ def test_transport_from_args_binds_every_knob(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-    args = parse("go", "--model", "m", "--max-tokens", "512", "--system", "persona")
+    args = parse(
+        "go",
+        "--provider",
+        "anthropic",
+        "--model",
+        "m",
+        "--max-tokens",
+        "512",
+        "--system",
+        "persona",
+    )
     transport = transport_from_args(args)
     assert isinstance(transport, AnthropicTransport)
     assert (transport.model, transport.max_tokens) == ("m", 512)
@@ -104,7 +114,9 @@ def test_temperature_is_refused_by_the_anthropic_transport(
 ) -> None:
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     with pytest.raises(ValueError, match="temperature"):
-        transport_from_args(parse("go", "--temperature", "0.2"))
+        transport_from_args(
+            parse("go", "--provider", "anthropic", "--temperature", "0.2")
+        )
 
 
 def test_an_unknown_provider_from_the_environment_fails_at_construction(
@@ -135,7 +147,7 @@ def test_a_run_sends_the_default_system_prompt(
     # nare sent no system prompt, so nothing checked the model's defaults: the
     # practice run installed Postgres from guessed URLs, left it running, and
     # committed under an invented git identity.
-    monkeypatch.delenv("NARE_PROVIDER", raising=False)
+    monkeypatch.setenv("NARE_PROVIDER", "anthropic")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     transport = transport_from_args(parse("go"))
     assert isinstance(transport, AnthropicTransport)
@@ -143,7 +155,7 @@ def test_a_run_sends_the_default_system_prompt(
 
 
 def test_the_tui_sends_the_same_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("NARE_PROVIDER", raising=False)
+    monkeypatch.setenv("NARE_PROVIDER", "anthropic")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     args = build_parser().parse_args(["tui", "--append-system", "be brief", "go"])
     args.stream = True  # tui.app.prepare sets it; the tui has no --stream flag
@@ -419,7 +431,18 @@ def test_a_construction_failure_exits_two_with_no_stdout(
     # No transport= here on purpose: this exercises main()'s own
     # construction path, which every other test bypasses.
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-    code = main(["run", "--yes", "--jsonl", "--temperature", "0.2", "go"])
+    code = main(
+        [
+            "run",
+            "--provider",
+            "anthropic",
+            "--yes",
+            "--jsonl",
+            "--temperature",
+            "0.2",
+            "go",
+        ]
+    )
     captured = capsys.readouterr()
     assert code == 2
     assert captured.out == ""
@@ -429,12 +452,12 @@ def test_a_construction_failure_exits_two_with_no_stdout(
 def test_a_missing_api_key_exits_two_with_no_stdout(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("VANIK_API_KEY", raising=False)
     code = main(["run", "--yes", "--jsonl", "go"])
     captured = capsys.readouterr()
     assert code == 2
     assert captured.out == ""
-    assert "ANTHROPIC_API_KEY" in captured.err
+    assert "VANIK_API_KEY" in captured.err
 
 
 def test_an_unreadable_resume_path_exits_two(

@@ -27,7 +27,7 @@ def work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     project = tmp_path / "project"
     (project / ".git").mkdir(parents=True)
     monkeypatch.chdir(project)
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    monkeypatch.setenv("VANIK_API_KEY", "offline")
     for name in ("NARE_PROVIDER", "NARE_MODEL", "NARE_BASE_URL"):
         monkeypatch.delenv(name, raising=False)
     return project

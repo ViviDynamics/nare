@@ -219,7 +219,7 @@ def test_an_unknown_ref_is_refused_before_any_build(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("NARE_MODEL", "m")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    monkeypatch.setenv("VANIK_API_KEY", "k")
     monkeypatch.setenv("NARE_BENCH_JUDGE_MODEL", "j")
     code = main(["ab", "--base", "no-such-ref-for-bench-ab", "--head", "HEAD"])
     assert code == 2
