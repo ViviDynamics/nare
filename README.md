@@ -609,24 +609,33 @@ results and verifier feedback.
 The switch only happens after two failed checks, if a repair still fits
 the run's limits. The JSON result shows each [routing decision](docs/contract.md#adaptive-effort-and-escalation).
 
-## T3 Code
+## Editor integration
 
-T3 Code can launch Nare as a [local ACP provider](https://github.com/pingdotgg/t3code/blob/main/docs/user/providers-acp.md).
-From this checkout, install both interfaces and sign in once.
+Editors that support the [Agent Client Protocol](https://agentclientprotocol.com/)
+can launch Nare as a local provider. Install the `acp` extra alongside
+`tui` from a release that includes editor support.
+
+    V=$(gh release view --repo ViviDynamics/nare --json tagName --jq .tagName)
+    uv tool install --python 3.12 "nare[tui,acp] @ https://github.com/ViviDynamics/nare/releases/download/$V/nare-$V-py3-none-any.whl"
+
+To install from a local checkout, use this command in the repository root.
 
     uv tool install --python 3.12 "nare[tui,acp] @ file://$PWD"
+
+Sign in once and find the executable.
+
     nare auth login --provider vanik-staging
     command -v nare
 
-In T3 Code's provider settings choose **Run a local command**. Name it
+In the editor's provider settings choose **Run a local command**. Name it
 **Nare**, use the absolute path printed above as the executable, and set
 the arguments to `acp --provider vanik-staging`. For production, use
 `vanik` in both commands. Keep credentials in Nare. Pick Nare and
 **glm-5.3-flash** in a new thread. Start in supervised mode to review
-commands and edits. Other T3 permission modes may answer requests for you.
+commands and edits. Other permission modes may answer requests for you.
 
 `nare acp` speaks ACP v1 on stdio. Each editor session uses the workspace
-sent by the client and saves to `NARE_HOME/sessions/acp-<id>.json`.
+sent by the client and saves to `$NARE_HOME/sessions/acp-<id>.json`.
 Nare supports streaming text, file links and embedded text, tool activity,
 one-time approvals, cancellation, and reload in the same workspace. Pass
 `--model-option NAME` for each additional model to offer on the same

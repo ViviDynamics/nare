@@ -15,7 +15,7 @@ from contextlib import aclosing
 from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Never
 
 import acp
 from acp import schema as wire
@@ -115,7 +115,7 @@ class Conversation:
 
 
 class TurnResponse(wire.PromptResponse):
-    """T3 reads per-prompt usage. ACP SDK 1.2 only models stopReason."""
+    """Report per-prompt usage alongside the SDK 1.2 stop reason."""
 
     usage: wire.Usage | None = None
 
@@ -310,6 +310,36 @@ class NareAgent(acp.Agent):
 
     def on_connect(self, conn: Client) -> None:
         self.client = conn
+
+    # The SDK Agent protocol includes optional and experimental methods.
+    # Reject requests outside the advertised capabilities with JSON-RPC
+    # Method not found, and ignore unknown notifications as the SDK does.
+    async def _unsupported(self, *args: object, **kwargs: object) -> Never:
+        raise RequestError(-32601, "Method not supported by this agent")
+
+    archive_session = _unsupported
+    authenticate = _unsupported
+    auth_status = _unsupported
+    delete_session = _unsupported
+    disable_provider = _unsupported
+    ext_method = _unsupported
+    fork_session = _unsupported
+    list_providers = _unsupported
+    list_sessions = _unsupported
+    logout = _unsupported
+    quota_status = _unsupported
+    session_options = _unsupported
+    session_status = _unsupported
+    set_provider = _unsupported
+    set_session_mode = _unsupported
+    set_session_title = _unsupported
+    unarchive_session = _unsupported
+
+    async def ext_notification(self, method: str, params: dict[str, Any]) -> None:
+        pass
+
+    async def notify_mcp(self, *args: object, **kwargs: object) -> None:
+        pass
 
     async def initialize(
         self,
@@ -528,12 +558,6 @@ class NareAgent(acp.Agent):
         return wire.CloseSessionResponse()
 
 
-def create_agent(args: argparse.Namespace) -> NareAgent:
-    # SDK 1.2 declares optional capabilities as abstract protocol methods.
-    # Implement only the capabilities advertised in initialize.
-    return NareAgent(args)  # type: ignore[abstract]
-
-
 def serve(args: argparse.Namespace) -> int:
     if args.session or args.resume is not None or args.image_input:
         print(
@@ -548,5 +572,5 @@ def serve(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return NEVER_STARTED
-    asyncio.run(acp.run_agent(create_agent(args)))
+    asyncio.run(acp.run_agent(NareAgent(args)))
     return 0

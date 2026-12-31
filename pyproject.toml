@@ -20,7 +20,7 @@ dependencies = [
 # The terminal UI. Optional so the base install, the container image and the
 # bench images stay free of it.
 tui = ["textual>=8.2,<9"]
-# Local Agent Client Protocol servers such as T3 Code launch this entry point.
+# Local editor integration over the Agent Client Protocol.
 acp = ["agent-client-protocol>=1.2,<2"]
 # Claude on Amazon Bedrock. The SDK's Bedrock client signs requests through
 # botocore and decodes Bedrock's event streams with it, so the extra is what

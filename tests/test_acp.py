@@ -13,7 +13,7 @@ import pytest
 from acp import schema as wire
 from acp.exceptions import RequestError
 
-from nare.acp_agent import create_agent
+from nare.acp_agent import NareAgent
 from nare.cli import parse_args
 from test_vanik_transport import answer_stream
 
@@ -106,6 +106,10 @@ async def test_editor_conversation(tmp_path: Path) -> None:
         init = await request(1, "initialize", protocolVersion=2, clientCapabilities={})
         assert init["protocolVersion"] == 1
         assert init["agentInfo"]["name"] == "nare"
+        # Optional capabilities that were not advertised must fail explicitly.
+        send(id=11, method="session/list", params={})
+        unsupported = await receive()
+        assert unsupported["id"] == 11 and unsupported["error"]["code"] == -32601
         created = await request(2, "session/new", cwd=str(root), mcpServers=[])
         sid = created["sessionId"]
         model = created["configOptions"][0]
@@ -230,7 +234,7 @@ async def test_staging_auth_and_streamed_usage(
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("VANIK_API_KEY", "production-only")
-    agent = create_agent(parse_args(["acp", "--provider", "vanik-staging"]))
+    agent = NareAgent(parse_args(["acp", "--provider", "vanik-staging"]))
     client = AsyncMock()
     agent.on_connect(client)
     init = await agent.initialize(1)
@@ -274,13 +278,13 @@ async def test_staging_auth_and_streamed_usage(
         == "Ready."
     )
     await agent.close_session(session.session_id)
-    restarted = create_agent(parse_args(["acp", "--provider", "vanik-staging"]))
+    restarted = NareAgent(parse_args(["acp", "--provider", "vanik-staging"]))
     await restarted.resume_session(session.session_id, str(tmp_path))
     assert restarted.sessions[session.session_id].session is not None
 
 
 async def test_session_options_and_mcp_are_local_to_a_workspace(tmp_path: Path) -> None:
-    agent = create_agent(
+    agent = NareAgent(
         parse_args(["acp", "--model", "primary", "--model-option", "extra"])
     )
     server = wire.McpServerStdio(name="tools", command="tool", args=[], env=[])

@@ -352,7 +352,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_run_command_flags(run_parser)
 
     acp_parser = sub.add_parser(
-        "acp", help="serve an editor such as T3 Code over ACP on stdin and stdout"
+        "acp", help="serve editors over the Agent Client Protocol on stdin and stdout"
     )
     add_run_flags(acp_parser)
     acp_parser.set_defaults(stream=True)
