@@ -20,7 +20,7 @@ from nare import Tool
 from nare.events import Event
 from nare.loop import run
 from nare.schema import SchemaError
-from nare.session import Session, Usage, new_session
+from nare.session import Session, Usage, dumps, loads, new_session
 from nare.tools import Policy
 from nare.transport import Reply, StopReason, ToolCall
 
@@ -299,6 +299,97 @@ async def test_repeated_clipped_answers_do_not_leave_a_partial_output() -> None:
     assert (session.status, session.stop_reason) == ("error", "schema_violation")
     assert session.output is None
     assert session.turns == 2 and session.schema_corrections == 1
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    ("text", "prose", "closers"),
+    [
+        ('Use {file}: {"name": "ada"}', True, False),
+        ('With {file}:\n```json\n{"name": "ada"}\n```', True, False),
+        ('{"name": "ada"}}', False, True),
+        ('Use {file}: {"name": "ada"', True, True),
+    ],
+)
+async def test_recovery_is_recorded_once_and_keeps_the_reply(
+    text: str, prose: bool, closers: bool, streaming: bool
+) -> None:
+    provider = (StreamingProvider if streaming else FakeProvider)([text_reply(text)])
+    session = new_session("who?")
+    events = await drain(session, provider, schema=PERSON)
+
+    assert session.output == {"name": "ada"}
+    assert session.turns == 1 and session.schema_corrections == 0
+    [event] = [e for e in events if "json_recovery" in e.detail]
+    assert event.type == "progress"
+    assert event.detail["json_recovery"] == {
+        "turn": 1,
+        "model": None,
+        "skipped_prose": prose,
+        "settled_closers": closers,
+    }
+    restored = loads(dumps(session))
+    assert restored.messages[-1].content == [{"type": "text", "text": text}]
+    assert restored.output == session.output
+
+
+async def test_recovery_runs_checks_on_detached_values() -> None:
+    class NamedProvider(FakeProvider):
+        model = "test-model"
+
+    provider = NamedProvider(
+        [
+            text_reply('{"name": 1'),
+            text_reply('{"name": "bob"'),
+            text_reply('{"name": "ada"'),
+        ]
+    )
+    diagnosed: list[Any] = []
+    checked: list[Any] = []
+
+    def diagnose(answer: dict[str, Any]) -> None:
+        diagnosed.append(answer.pop("name"))
+
+    def check(answer: dict[str, Any]) -> list[str]:
+        checked.append(answer.pop("name"))
+        return ["choose another name"] if checked[-1] == "bob" else []
+
+    session = new_session("who?")
+    events = await drain(
+        session,
+        provider,
+        schema=PERSON,
+        check=check,
+        diagnose=diagnose,
+        max_corrections=3,
+    )
+    assert diagnosed == [1, "bob", "ada"] and checked == ["bob", "ada"]
+    assert session.status == "done" and session.output == {"name": "ada"}
+    records = [e.detail["json_recovery"] for e in events if "json_recovery" in e.detail]
+    assert [(r["turn"], r["model"]) for r in records] == [
+        (i, "test-model") for i in (1, 2, 3)
+    ]
+
+
+@pytest.mark.parametrize("reason", ["max_tokens", "repetition", "refusal"])
+async def test_an_unfinished_turn_cannot_supply_recovered_output(
+    reason: StopReason,
+) -> None:
+    session = new_session("who?")
+    provider = FakeProvider([text_reply('{"name": "ada"', stop_reason=reason)])
+    events = await drain(session, provider, schema=PERSON, max_cutoffs=0)
+    assert session.status == "error" and session.stop_reason == reason
+    assert session.output is None and not any(
+        "json_recovery" in e.detail for e in events
+    )
+
+
+async def test_a_tool_turn_cannot_supply_recovered_closers(notes: Policy) -> None:
+    provider = FakeProvider([prose_tool_reply('{"name": "ada"')])
+    session = new_session("who?")
+    events = await drain(session, provider, schema=PERSON, policy=notes, max_turns=1)
+    assert session.tool_calls == 1 and session.output is None
+    assert not any("json_recovery" in e.detail for e in events)
 
 
 async def test_a_check_error_reaches_the_model_as_the_next_correction(

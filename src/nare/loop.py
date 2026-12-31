@@ -65,7 +65,13 @@ from nare.images import attachment_refusal, is_attached, scrub_exception
 from nare.mcp import Server, connect
 from nare.reads import NO_READS, ReadRequirement, read_record, unmet
 from nare.reads import build as build_reads
-from nare.schema import DuplicateKeyError, SchemaError, extract_json, validate
+from nare.schema import (
+    DuplicateKeyError,
+    JsonDocument,
+    SchemaError,
+    extract_document,
+    validate,
+)
 from nare.session import (
     Message,
     Session,
@@ -931,33 +937,42 @@ def state_schema(session: Session, schema: dict[str, Any]) -> None:
     session.schema_sha256 = digest
 
 
-def _parses(text: str) -> bool:
-    """Whether the answer is a JSON document at all, which is what makes its
-    validator messages comparable with an earlier answer's."""
+def _parse_answer(
+    s: Session,
+    transport: Transport,
+    text: str,
+    schema: dict[str, Any],
+    *,
+    finished: bool,
+) -> tuple[JsonDocument | None, list[SchemaError]]:
+    """Parse once per reply, including when retaining partial output. A JSON
+    null is a document too. Only parse failures preclude diagnostics."""
     try:
-        extract_json(text)
-    except ValueError:
-        return False
-    return True
-
-
-def _answer_errors(
-    text: str, schema: dict[str, Any], *, cut_off: bool = False
-) -> list[SchemaError]:
-    """The validator's complaints about this answer, or none. A reply that is
-    not one JSON document, or repeats a key, is a complaint too, coded so a
-    caller can tell it from a schema violation. `cut_off` is whether the reply
-    was cut off, which decides how a document it ends inside is described."""
-    try:
-        parsed = extract_json(text, cut_off=cut_off)
+        document = extract_document(text, cut_off=not finished)
     except DuplicateKeyError as exc:
-        return [
+        return None, [
             SchemaError("duplicate_key", location, f"duplicate key: {key}")
             for location, key in exc.found
         ]
     except ValueError as exc:
-        return [SchemaError("invalid_json", (), str(exc))]
-    return validate(parsed, schema)
+        return None, [SchemaError("invalid_json", (), str(exc))]
+    if document.skipped_prose or document.settled_closers:
+        model = getattr(transport, "model", None)
+        s.events.append(
+            Event(
+                "progress",
+                "recovered a JSON document for validation",
+                {
+                    "json_recovery": {
+                        "turn": s.turns,
+                        "model": model if isinstance(model, str) else None,
+                        "skipped_prose": document.skipped_prose,
+                        "settled_closers": document.settled_closers,
+                    }
+                },
+            )
+        )
+    return document, validate(document.value, schema)
 
 
 # A check takes the parsed answer, and optionally the run's reads as a second
@@ -2274,6 +2289,12 @@ async def step(
     # With a check, nothing is kept here: the check runs only on a candidate
     # final answer, and the final-answer branch below decides whether it is
     # the output. Turn text that is not JSON is never parsed for a check.
+    parsed = None
+    finished = (
+        not summary
+        and not reply.tool_calls
+        and reply.stop_reason in ("end_turn", "stop_sequence")
+    )
     if (
         schema is not None
         and check is None
@@ -2282,11 +2303,12 @@ async def step(
         and work is None
         and decision is None
     ):
-        candidate = _final_text(reply.content)
-        if not _answer_errors(
-            candidate, schema, cut_off=reply.stop_reason in CUTOFF_REASONS
-        ):
-            s.output = extract_json(candidate)
+        parsed = _parse_answer(
+            s, transport, _final_text(reply.content), schema, finished=finished
+        )
+        document, errors = parsed
+        if document is not None and not errors:
+            s.output = document.value
 
     unfinished = _UNFINISHED.get(reply.stop_reason)
     s.stop_reason = reply.stop_reason
@@ -2357,23 +2379,28 @@ async def step(
             # either way, so a free-text summary is not checked against the
             # schema and does not spend a correction.
             return s
-        # A cut-off reply was handled above, so this answer finished: a
-        # document it ends inside is described as left open, not as cut.
-        errors = _answer_errors(text, schema)
+        document, errors = parsed or _parse_answer(
+            s, transport, text, schema, finished=finished
+        )
         domain_errors: list[SchemaError] = []
         try:
-            if diagnose is not None and _parses(text):
+            if diagnose is not None and document is not None:
                 # Diagnostics see a detached candidate and may not admit or
                 # normalize it. A structural error must not hide an independent
                 # domain error until a later correction spends another allowance.
                 domain_errors.extend(
                     await _check_errors(
-                        deepcopy(extract_json(text)), diagnose, deepcopy(read_record(s))
+                        deepcopy(document.value), diagnose, deepcopy(read_record(s))
                     )
                 )
-            if not errors and not domain_errors and check is not None:
+            if (
+                document is not None
+                and not errors
+                and not domain_errors
+                and check is not None
+            ):
                 domain_errors = await _check_errors(
-                    extract_json(text), check, read_record(s)
+                    deepcopy(document.value), check, read_record(s)
                 )
             errors.extend(domain_errors)
         except CheckRaised as exc:
@@ -2382,8 +2409,8 @@ async def step(
             s.error = str(exc)
             s.events.append(Event("error", s.error))
             return s
-        if not errors:
-            answer = extract_json(text)
+        if document is not None and not errors:
+            answer = document.value
             if await _hold_for_reads(s, reads, max_corrections, answer):
                 return s
             if work and await _hold_for_work(
@@ -2399,7 +2426,7 @@ async def step(
             schema,
             errors,
             max_corrections,
-            comparable=_parses(text),
+            comparable=document is not None,
             domain=bool(domain_errors),
         )
 

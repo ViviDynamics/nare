@@ -327,6 +327,11 @@ def describe() -> dict[str, Any]:
             "event": "progress",
             "event_detail": "mcp_defer",
         },
+        "json_recovery": {
+            "event": "progress",
+            "event_detail": "json_recovery",
+            "fields": ["turn", "model", "skipped_prose", "settled_closers"],
+        },
         # Additive: how many times a failing --schema answer may be corrected.
         "schema_corrections": {
             "flag": "--max-corrections",
