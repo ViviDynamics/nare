@@ -42,7 +42,6 @@ from nare.transport import (
     Transient,
     checked_timeout,
     reported_cost,
-    retry_after_seconds,
     transient,
 )
 
@@ -153,6 +152,8 @@ def stop_reason_from(raw: str | None) -> StopReason:
     than killing a run, because the loop decides when to stop from tool_calls,
     not from this field.
     """
+    if raw is None:
+        raise StreamDropped("incomplete model reply: stop reason missing")
     if raw in _STOP_REASONS:
         return _STOP_REASONS[raw]
     log.warning("unknown anthropic stop_reason %r; reporting end_turn", raw)
@@ -575,16 +576,10 @@ class AnthropicTransport:
             error = body.get("error")
             if isinstance(error, dict) and error.get("type") == "overloaded_error":
                 if exc.status_code < 400:
-                    return Transient("overloaded")
-            if exc.status_code == 500:
-                return Transient(
-                    "status",
-                    status=500,
-                    retry_after=retry_after_seconds(
-                        exc.response.headers.get("retry-after")
-                    ),
-                )
-        return transient(exc)
+                    hint = exc.response.headers.get("x-should-retry", "")
+                    if hint.strip().lower() != "false":
+                        return Transient("overloaded")
+        return transient(exc, retry_500=True)
 
     def context_parts(
         self, messages: list[Message], tools: list[dict[str, Any]], **options: Any
@@ -815,11 +810,11 @@ class AnthropicTransport:
                 return
             if not finished:
                 raise StreamDropped("incomplete model stream: message_stop missing")
-            if not complete_usage:
-                raise RuntimeError("incomplete model stream: final usage missing")
             response = await stream.get_final_message()
             if response.stop_reason is None:
-                raise RuntimeError("incomplete model stream: stop reason missing")
+                raise StreamDropped("incomplete model stream: stop reason missing")
+            if not complete_usage:
+                raise RuntimeError("incomplete model stream: final usage missing")
             reason, content = self._completed_content(response)
             calls: list[ToolCall] = []
             for index, block in enumerate(content):

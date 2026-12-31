@@ -473,8 +473,23 @@ def test_the_classification(
 
 def test_the_contract_advertises_the_failure_record() -> None:
     assert describe()["provider_failure"] == {
-        "reasons": ["timeout", "connection", "stream", "status", "overloaded", None],
-        "fields": ["reason", "status", "transient", "constrained", "attempts"],
+        "reasons": [
+            "timeout",
+            "connection",
+            "stream",
+            "status",
+            "overloaded",
+            "quota",
+            None,
+        ],
+        "fields": [
+            "reason",
+            "status",
+            "transient",
+            "constrained",
+            "attempts",
+            "retry_after_ms",
+        ],
         "providers": ["anthropic", "bedrock", "openai", "vanik", "vanik-staging"],
         "event": "error",
         "event_detail": "failure",
@@ -596,3 +611,70 @@ async def test_an_overloaded_stream_after_retries() -> None:
     assert [e.detail.get("failure") for e in events if e.type == "error"] == [
         session.failure
     ]
+
+
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+@pytest.mark.parametrize("streaming", [True, False])
+async def test_missing_stop_is_retried_then_reported_as_stream(
+    provider: str,
+    streaming: bool,
+    no_wait: None,
+) -> None:
+    from nare.transport.openai import OpenAITransport
+
+    posts = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal posts
+        posts += 1
+        if streaming:
+            if provider == "openai":
+                chunks = openai_chunks()
+                chunks[2] = chunks[2].replace(b'"stop"', b"null")
+            else:
+                chunks = anthropic_chunks()
+                chunks[-2] = chunks[-2].replace(b'"end_turn"', b"null")
+            return httpx2.Response(
+                200, headers={"content-type": "text/event-stream"}, stream=Bytes(chunks)
+            )
+        if provider == "openai":
+            return httpx2.Response(
+                200,
+                json={
+                    "choices": [
+                        {"message": {"role": "assistant", "content": "unfinished"}}
+                    ],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 2},
+                },
+            )
+        return httpx2.Response(
+            200,
+            json={
+                "id": "m",
+                "type": "message",
+                "role": "assistant",
+                "model": "m",
+                "content": [{"type": "text", "text": "unfinished"}],
+                "usage": {"input_tokens": 1, "output_tokens": 2},
+                "stop_reason": None,
+            },
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        cls = OpenAITransport if provider == "openai" else AnthropicTransport
+        transport = cls(
+            model="m", api_key="test", streaming=streaming, http_client=client
+        )
+        session = new_session("go")
+        events = [
+            e
+            async for e in run(
+                session,
+                transport=transport,
+                context_window=32000,
+                retry=RetryPolicy(retries=1),
+            )
+        ]
+    assert session.status == "error" and posts == 2
+    assert session.failure == failure("stream", None, transient=True, attempts=2)
+    assert not any(e.type == "output" for e in events)

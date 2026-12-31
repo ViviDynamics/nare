@@ -68,5 +68,9 @@ def test_every_run_flag_is_documented_in_the_contract() -> None:
     section = doc.read_text(encoding="utf-8").split("## Run flags", 1)[1]
     section = section.split("\n## ", 1)[0]
     documented = re.findall(r"^\| `(--[a-z0-9-]+)` \|", section, re.MULTILINE)
-    assert documented == list(describe()["flags"])
+    flags = describe()["flags"]
+    assert documented == list(flags)
+    for name, entry in flags.items():
+        takes_value = "yes" if entry["takes_value"] else "no"
+        assert f"| `{name}` | {takes_value} |" in section, name
     assert "`flags`" in section

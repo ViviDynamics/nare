@@ -99,6 +99,17 @@ async def test_real_tool_results_survive_and_schema_shares_the_budget(
     assert fake.calls[2][0][-1].content[0]["type"] == "tool_result"
 
 
+@pytest.mark.parametrize("blank", [EMPTY, text_reply("   ")])
+async def test_blank_answer_keeps_schema_correction_and_valid_history(
+    blank: Reply,
+) -> None:
+    fake = FakeProvider([blank, text_reply("{}")])
+    s = new_session("go")
+    _ = [e async for e in run(s, transport=fake, schema={"type": "object"})]
+    assert (s.status, s.output, s.schema_corrections) == ("done", {}, 1)
+    assert [m.role for m in fake.calls[1][0]] == ["user"]
+
+
 async def test_blank_constrained_correction_keeps_the_schema() -> None:
     schema = {"type": "object"}
     fake = StructuredProvider([text_reply("[]"), EMPTY, text_reply("{}")])
@@ -150,8 +161,11 @@ async def test_no_correction_on_terminal_turn(tmp_path: Path, summary: bool) -> 
 
 def test_cli_opt_in_exhaustion_and_discovery(capsys: Any) -> None:
     args = ["run", "go", "--yes", "--jsonl", "--contract", "4", "--tools", "none"]
-    assert main(args, transport=FakeProvider([EMPTY])) == 0
-    capsys.readouterr()
+    assert main(args, transport=FakeProvider([EMPTY])) == 1
+    first = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert (first[-1]["status"], first[-1]["stop_reason"]) == ("error", "no_answer")
+    assert first[-1]["turns"] == 1
+    assert all(e["type"] != "output" for e in first)
     assert (
         main(
             [*args, "--require-answer", "--max-corrections", "2"],
@@ -168,3 +182,15 @@ def test_cli_opt_in_exhaustion_and_discovery(capsys: Any) -> None:
     contract = describe()
     assert contract["answer_requirement"]["flag"] == "--require-answer"
     assert "--require-answer" in contract["flags"]
+
+
+@pytest.mark.parametrize("provider", [FakeProvider, StreamingProvider])
+async def test_blank_default_is_an_error_and_leaves_resumable_history(
+    provider: type[FakeProvider],
+) -> None:
+    fake = provider([text_reply("  \t")])
+    s = new_session("go")
+    events = [e async for e in run(s, transport=fake)]
+    assert (s.status, s.stop_reason, s.turns) == ("error", "no_answer", 1)
+    assert all(e.type != "output" for e in events)
+    assert [m.role for m in loads(dumps(s)).messages] == ["user"]

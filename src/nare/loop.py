@@ -2231,11 +2231,13 @@ async def step(
         return s
     # Account for the turn, but never save an unusable assistant message or
     # let text from a missing tool call become validated partial output.
-    if (
-        require_answer
-        and not reply.tool_calls
-        and reply.stop_reason not in _UNFINISHED
-        and (reply.stop_reason == "tool_use" or not _final_text(reply.content).strip())
+    text = _final_text(reply.content)
+    finished_without_calls = (
+        not reply.tool_calls and reply.stop_reason not in _UNFINISHED
+    )
+    blank = finished_without_calls and not text.strip()
+    if require_answer and (
+        blank or (finished_without_calls and reply.stop_reason == "tool_use")
     ):
         s.events.append(cost)
         s.stop_reason = reply.stop_reason
@@ -2274,7 +2276,10 @@ async def step(
                     },
                 )
             )
-    if not (corrected and not reply.content):
+    # A schema correction also needs a valid history. Keep reasoning blocks
+    # but never send an empty assistant message back to the provider.
+    empty_message = blank and all(b.get("type") == "text" for b in reply.content)
+    if not empty_message and (reply.content or not corrected):
         s.messages.append(Message(role="assistant", content=reply.content))
 
     for block in [] if streamed else reply.content:
@@ -2303,9 +2308,7 @@ async def step(
         and work is None
         and decision is None
     ):
-        parsed = _parse_answer(
-            s, transport, _final_text(reply.content), schema, finished=finished
-        )
+        parsed = _parse_answer(s, transport, text, schema, finished=finished)
         document, errors = parsed
         if document is not None and not errors:
             s.output = document.value
@@ -2327,8 +2330,10 @@ async def step(
             s.error = unfinished
             s.events.append(Event("error", unfinished))
             return s
-        text = _final_text(reply.content)
-        if not text and any(block.get("type") == "thinking" for block in reply.content):
+        thinking_only = blank and any(
+            block.get("type") == "thinking" for block in reply.content
+        )
+        if thinking_only or (blank and schema is None):
             # Reasoning with no answer is what a translation to Anthropic's
             # shape can produce when a proxy drops it: the reasoning and the
             # answer arrive together and only one survives. Reporting done
@@ -2336,6 +2341,8 @@ async def step(
             s.error = (
                 "model emitted reasoning but no answer; a proxy translation "
                 "may have dropped it"
+                if thinking_only
+                else "model returned no answer"
             )
             s.status = "error"
             # The provider said the turn ended normally; left as end_turn, a

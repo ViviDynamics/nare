@@ -21,6 +21,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass, field
 from io import BytesIO, StringIO
@@ -44,6 +45,8 @@ from nare.transport import CREDENTIAL_ENV, ToolCall
 from nare.unsupported import refuse_on_windows
 from nare.verification import current_digest
 
+BASH_TIMEOUT_DEFAULT = 120
+BASH_MAX_TIMEOUT_DEFAULT = 600
 MAX_TOOL_OUTPUT = 30_000
 MAX_SAVED_CHARS = 4_000_000
 OUTPUT_ROW = 2_000
@@ -319,7 +322,7 @@ class _Version:
 def _save(
     target: Path, content: str, version: _Version | None, *, replacing: bool
 ) -> None:
-    data = content.replace("\n", os.linesep).encode("utf-8")
+    data = content.encode("utf-8")
     if version:
         version.verify(replacing=replacing)
     target.write_bytes(data)
@@ -343,6 +346,19 @@ def write_file(path: str, content: str, *, version: _Version | None = None) -> s
     return f"wrote {len(content)} characters to {path}"
 
 
+def _lf(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _raw_offset(raw: str, offset: int) -> int:
+    """Map an LF-normalized boundary back across the extra CRs in CRLF."""
+    for pair in re.finditer("\r\n", raw):
+        if pair.start() >= offset:
+            break
+        offset += 1
+    return offset
+
+
 def edit_file(path: str, old: str, new: str, *, version: _Version | None = None) -> str:
     """Replace the one exact occurrence of `old`, or fail saying why not.
 
@@ -354,19 +370,33 @@ def edit_file(path: str, old: str, new: str, *, version: _Version | None = None)
     target = Path(path)
     if version:
         version.verify()
-    text = target.read_text(encoding="utf-8")
+    raw = target.read_bytes().decode("utf-8")
+    text, old, new = _lf(raw), _lf(old), _lf(new)
     if not old:
         raise ValueError("old is empty; to replace a whole file, use write")
+    if old == new:
+        raise ValueError("old and new are identical; nothing would change")
     count = text.count(old)
     if count == 0:
-        raise ValueError(_not_found(path, text, old))
+        hint = (
+            "The new text is present; the edit may already be applied. "
+            if new and new in text
+            else ""
+        )
+        raise ValueError(hint + _not_found(path, text, old))
     if count > 1:
         raise ValueError(
             f"old appears {count} times in {path}, at lines "
             f"{_listed(_occurrences(text, old))}; include enough "
             "surrounding context to make it unique"
         )
-    _save(target, text.replace(old, new), version, replacing=False)
+    offset = text.index(old)
+    start = _raw_offset(raw, offset)
+    end = _raw_offset(raw, offset + len(old))
+    endings = Counter(re.findall(r"\r\n|\r|\n", raw[start:end]))
+    ending = endings.most_common(1)[0][0] if endings else "\n"
+    content = raw[:start] + new.replace("\n", ending) + raw[end:]
+    _save(target, content, version, replacing=False)
     return f"edited {path}"
 
 
@@ -734,7 +764,7 @@ async def _spawn(
 
 async def bash_outcome(
     command: str,
-    timeout: int = 120,
+    timeout: int = BASH_TIMEOUT_DEFAULT,
     *,
     cwd: str | None = None,
     credentials: bool = False,
@@ -897,7 +927,7 @@ async def _run_shell(
 
 async def run_bash(
     command: str,
-    timeout: int = 120,
+    timeout: int = BASH_TIMEOUT_DEFAULT,
     *,
     cwd: str | None = None,
     credentials: bool = False,
@@ -1618,7 +1648,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "The command to run."},
-                "timeout": {"type": "integer", "description": "Seconds before kill."},
+                "timeout": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Seconds before kill.",
+                },
             },
             "required": ["command"],
         },
@@ -1740,7 +1774,11 @@ class Policy:
         default=None, repr=False, compare=False
     )
 
+    bash_max_timeout: int = BASH_MAX_TIMEOUT_DEFAULT
+
     def __post_init__(self) -> None:
+        if type(self.bash_max_timeout) is not int or self.bash_max_timeout < 1:
+            raise ValueError("--bash-max-timeout must be a positive integer")
         unknown = sorted(self.tools - set(TOOLS) - self.external.keys() - self.pending)
         if unknown:
             raise ValueError(
@@ -1852,9 +1890,18 @@ class Policy:
         return sent
 
     def schemas(self) -> list[dict[str, Any]]:
-        return [s for s in TOOL_SCHEMAS if s["name"] in self.tools] + [
-            schema for _, schema in self.offered_external()
-        ]
+        offered = []
+        for schema in TOOL_SCHEMAS:
+            if schema["name"] not in self.tools:
+                continue
+            if schema["name"] == "bash":
+                note = (
+                    f" Timeout defaults to {BASH_TIMEOUT_DEFAULT}s and is capped"
+                    f" at {self.bash_max_timeout}s."
+                )
+                schema = {**schema, "description": schema["description"] + note}
+            offered.append(schema)
+        return offered + [schema for _, schema in self.offered_external()]
 
     def recorded(self) -> dict[str, Any]:
         """What the session stores, so a run's permissions are readable after it.
@@ -1873,6 +1920,11 @@ class Policy:
                 else {}
             ),
             **({"bash_credentials": True} if self.bash_credentials else {}),
+            **(
+                {"bash_max_timeout": self.bash_max_timeout}
+                if self.bash_max_timeout != BASH_MAX_TIMEOUT_DEFAULT
+                else {}
+            ),
             **({} if self.stale_check else {"stale_check": False}),
             **({"bash_allow": sorted(self.bash_allow)} if self.bash_allow else {}),
             **({"bash_deny": sorted(self.bash_deny)} if self.bash_deny else {}),
@@ -2345,6 +2397,14 @@ async def dispatch(
             text, record = await asyncio.to_thread(page, **args)
             output = text
         elif call.name == "bash":
+            requested = args.get("timeout", BASH_TIMEOUT_DEFAULT)
+            note = ""
+            if requested > policy.bash_max_timeout:
+                args["timeout"] = policy.bash_max_timeout
+                note = (
+                    f"\n[Timeout capped from {requested}s to "
+                    f"{policy.bash_max_timeout}s.]"
+                )
             try:
                 outcome = await bash_outcome(**args)
             except subprocess.TimeoutExpired as exc:
@@ -2353,13 +2413,15 @@ async def dispatch(
                 if on_outcome is not None:
                     on_outcome(BASH_TIMEOUT)
                 return tool_result(
-                    call.id, _timeout_message(args["command"], exc), is_error=True
+                    call.id,
+                    _timeout_message(args["command"], exc) + note,
+                    is_error=True,
                 )
             if on_bash is not None:
                 on_bash(args["command"])
             if outcome.group is not None and left_running is not None:
                 left_running(outcome.group, group_label(str(args["command"])))
-            return tool_result(call.id, outcome.text, is_error=outcome.failed)
+            return tool_result(call.id, outcome.text + note, is_error=outcome.failed)
         else:
             watched = policy.repetitions if call.name in {"edit", "write"} else None
             if watched:

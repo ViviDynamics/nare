@@ -594,3 +594,133 @@ async def test_a_tool_free_constrained_run_is_retried_constrained() -> None:
 def test_an_invalid_budget_is_refused(kwargs: dict[str, Any]) -> None:
     with pytest.raises(ValueError):
         RetryPolicy(**kwargs)
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai"])
+@pytest.mark.parametrize(
+    "status, code, text, headers, reason, attempts, delay",
+    [
+        (
+            429,
+            "insufficient_quota",
+            "no more",
+            {"x-should-retry": "true"},
+            "quota",
+            1,
+            None,
+        ),
+        (
+            429,
+            "rate_limit_error",
+            "Your credit balance is too low",
+            {},
+            "quota",
+            1,
+            None,
+        ),
+        (429, "BudgetExceededError", "over budget", {}, "quota", 1, None),
+        (402, "payment_required", "declined", {"retry-after": "90"}, "quota", 1, 90000),
+        (
+            429,
+            "rate_limit_error",
+            "per-minute quota",
+            {"retry-after": "90"},
+            "status",
+            1,
+            90000,
+        ),
+        (
+            503,
+            "busy",
+            "no",
+            {"x-should-retry": "false", "retry-after-ms": "250"},
+            "status",
+            1,
+            250,
+        ),
+        (500, "busy", "no", {"x-should-retry": "FALSE"}, "status", 1, None),
+        (409, "conflict", "try again", {"x-should-retry": "true"}, "status", 2, None),
+        (
+            429,
+            "busy",
+            "later",
+            {"retry-after-ms": "2350", "retry-after": "90"},
+            "status",
+            2,
+            2350,
+        ),
+        (
+            429,
+            "busy",
+            "later",
+            {"retry-after-ms": "nan", "retry-after": "3"},
+            "status",
+            2,
+            3000,
+        ),
+        (
+            429,
+            "busy",
+            "later",
+            {"retry-after": "Thu, 01 Jan 1970 00:17:22 GMT"},
+            "status",
+            2,
+            42000,
+        ),
+    ],
+)
+async def test_provider_retry_instructions(
+    provider: str,
+    status: int,
+    code: str,
+    text: str,
+    headers: dict[str, str],
+    reason: str,
+    attempts: int,
+    delay: int | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import nare.transport
+    from nare.session import dumps, loads
+
+    monkeypatch.setattr(nare.transport, "_now_seconds", lambda: 1000.0, raising=False)
+    posts = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal posts
+        posts += 1
+        return httpx2.Response(
+            status,
+            headers=headers,
+            json={"error": {"type": "api_error", "code": code, "message": text}},
+        )
+
+    waits = Sleeps()
+    s, events = await drive(
+        _rail(provider, handler), RetryPolicy(retries=1, sleep=waits)
+    )
+    assert s.status == "error" and s.failure
+    assert s.failure["reason"] == reason
+    assert s.failure["transient"] is (
+        reason != "quota" and headers.get("x-should-retry", "").lower() != "false"
+    )
+    assert s.failure["attempts"] == posts == attempts
+    assert s.failure.get("retry_after_ms") == delay
+    assert waits.waits == ([max(2.0, (delay or 0) / 1000)] if attempts == 2 else [])
+    assert (
+        s.failure
+        == loads(dumps(s)).failure
+        == next(e.detail["failure"] for e in events if e.type == "error")
+    )
+
+
+def test_retry_veto_also_prevents_capacity_queue_and_context_resend() -> None:
+    from nare.transport import capacity_refusal, context_rejection
+
+    headers = {"x-should-retry": "false"}
+    exc = ProviderStatusError("busy", status_code=429, headers=headers)
+    assert capacity_refusal(exc, ("busy",), emitted=False) is None
+    exc = ProviderStatusError(
+        "too long", status_code=400, code="context_length_exceeded", headers=headers
+    )
+    assert not context_rejection(exc)

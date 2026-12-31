@@ -243,3 +243,79 @@ async def test_a_streamed_anthropic_call_repeating_a_key_is_refused() -> None:
     assert call.args == {}
     assert call.error is not None
     assert "duplicate key: path" in call.error
+
+
+@pytest.mark.parametrize("timeout", [0, -1])
+async def test_nonpositive_timeout_never_starts(timeout: int, tmp_path: Path) -> None:
+    result = await run(
+        "bash", {"command": "touch ran", "timeout": timeout}, root=tmp_path
+    )
+    assert result["is_error"] and "timeout" in result["content"]
+    assert not result["approved"] and not (tmp_path / "ran").exists()
+
+
+@pytest.mark.parametrize("requested", [10**9, None])
+async def test_bash_timeout_cap(
+    requested: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nare.tools import BashOutcome
+
+    async def fake(**kw: Any) -> BashOutcome:
+        assert kw["timeout"] == 7
+        return BashOutcome("exit 0\nok", False)
+
+    monkeypatch.setattr("nare.tools.bash_outcome", fake)
+    result = await run(
+        "bash", {"command": "true", "timeout": requested}, bash_max_timeout=7
+    )
+    assert not result["is_error"]
+    assert "exit 0" in result["content"]
+    assert "7" in result["content"] and str(requested or 120) in result["content"]
+
+
+async def test_capped_timeout_preserves_partial_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    async def expire(**kw: Any) -> None:
+        raise subprocess.TimeoutExpired(kw["command"], kw["timeout"], output=b"started")
+
+    monkeypatch.setattr("nare.tools.bash_outcome", expire)
+    result = await run("bash", {"command": "true", "timeout": 999}, bash_max_timeout=7)
+    assert result["is_error"]
+    assert "started" in result["content"]
+    assert "timed out after 7 seconds" in result["content"]
+    assert "capped from 999s to 7s" in result["content"]
+
+
+def test_bash_timeout_cap_is_session_local(monkeypatch: pytest.MonkeyPatch) -> None:
+    from nare.cli import parse_args, policy_from_args, validate_run_args
+    from nare.contract import describe
+
+    monkeypatch.setenv("NARE_BASH_MAX_TIMEOUT", "37")
+    for flags, expected in [([], 37), (["--bash-max-timeout", "83"], 83)]:
+        a = parse_args(["run", "go", *flags])
+        validate_run_args(a)
+        policy = policy_from_args(a)
+        assert policy.bash_max_timeout == expected
+        schema = next(s for s in policy.schemas() if s["name"] == "bash")
+        assert str(expected) in schema["description"]
+    assert describe()["bash_max_timeout"]["default"] == 600
+    for invalid in (0, -1, True):
+        with pytest.raises(ValueError, match="positive integer"):
+            Policy(bash_max_timeout=invalid)
+
+
+@pytest.mark.parametrize("flags", [[], ["--bash-max-timeout", "-1"]])
+def test_cli_rejects_a_nonpositive_cap_before_starting(
+    flags: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from fake_provider import FakeProvider
+    from nare.cli import main
+
+    monkeypatch.setenv("NARE_BASH_MAX_TIMEOUT", "37" if flags else "0")
+    assert main(["run", "go", "--yes", *flags], transport=FakeProvider([])) == 2
+    assert "--bash-max-timeout must be a positive integer" in capsys.readouterr().err

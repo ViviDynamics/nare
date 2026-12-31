@@ -15,6 +15,9 @@ import time
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
+from datetime import UTC
+from email.utils import parsedate_to_datetime
+from time import time as _now_seconds
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import httpx2
@@ -222,16 +225,25 @@ class ProviderStatusError(RuntimeError):
         status_code: int,
         retry_after: str | None = None,
         code: str | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
-        self.retry_after = retry_after
+        self.retry_headers = {
+            k.lower(): v
+            for k, v in (headers or {}).items()
+            if k.lower() in ("retry-after", "retry-after-ms", "x-should-retry")
+        }
+        self.retry_after = retry_after or self.retry_headers.get("retry-after")
         self.code = code
 
 
 def context_rejection(exc: Exception) -> bool:
     """Only an explicit input refusal. Error text may quote the prompt."""
-    if getattr(exc, "status_code", None) not in (400, 422):
+    if (
+        getattr(exc, "status_code", None) not in (400, 422)
+        or _retry_hint(exc) == "false"
+    ):
         return False
     if isinstance(exc, ProviderStatusError):
         return exc.code in (
@@ -290,6 +302,8 @@ def capacity_refusal(
     while current is not None:
         status = getattr(current, "status_code", None)
         if type(status) is int and status in statuses:
+            if _retry_hint(current) == "false" or _quota(current, status):
+                return None
             if hasattr(current, "capacity_marker"):
                 marker = current.capacity_marker
                 if isinstance(marker, str) and marker in markers:
@@ -339,24 +353,87 @@ def checked_timeout(value: float | None) -> float | None:
     return float(value)
 
 
-def retry_after_seconds(value: str | None) -> float | None:
-    """A Retry-After given in seconds. The HTTP-date form is ignored."""
-    if value is None:
-        return None
+def _delay_number(value: str) -> float | None:
     try:
         seconds = float(value)
     except ValueError:
         return None
-    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+    # The delay must also fit when represented in milliseconds.
+    return seconds if math.isfinite(seconds * 1000) and seconds >= 0 else None
 
 
-def transient(exc: BaseException) -> Transient | None:
-    """Whether a model request's failure is transient, and why.
+def retry_after_seconds(value: str | None) -> float | None:
+    """Accept numeric seconds or an HTTP date. A past date asks for no delay."""
+    if not value:
+        return None
+    if (seconds := _delay_number(value)) is not None:
+        return seconds
+    try:
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=UTC)
+        return max(0.0, date.timestamp() - _now_seconds())
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
 
-    Walks the explicit cause chain, because an SDK raises its own error from
-    the transport's. Anything not named here is permanent: resending a request
-    the provider refused for what it is gets the same refusal.
-    """
+
+def _header(exc: BaseException, name: str) -> str | None:
+    if isinstance(exc, ProviderStatusError):
+        return exc.retry_headers.get(name)
+    headers = getattr(getattr(exc, "response", None), "headers", None)
+    value = headers.get(name) if headers is not None else None
+    return value if isinstance(value, str) else None
+
+
+def _retry_after(exc: BaseException) -> float | None:
+    ms = _header(exc, "retry-after-ms")
+    if ms and (delay := _delay_number(ms)) is not None:
+        return delay / 1000
+    raw = getattr(exc, "retry_after", None)
+    return retry_after_seconds(
+        raw if isinstance(raw, str) else _header(exc, "retry-after")
+    )
+
+
+def _retry_hint(exc: BaseException) -> str:
+    return (_header(exc, "x-should-retry") or "").strip().lower()
+
+
+# A rate bucket may also be called a quota. Require a billing signal, not
+# just the word "quota" or a reference to token limits.
+_QUOTA_MARKERS = (
+    "insufficient quota",
+    "exceeded your current quota",
+    "insufficient balance",
+    "insufficient credits",
+    "credit balance is too low",
+    "out of credits",
+    "budget exceeded",
+    "budgetexceedederror",
+    "billing hard limit",
+    "billing error",
+    "quota exhausted",
+)
+
+
+def _quota(exc: BaseException, status: int | None) -> bool:
+    if status != 429:
+        return status == 402
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        body = body.get("error", body)
+    parts = [getattr(exc, "code", None)]
+    if isinstance(body, dict):
+        parts.extend(body.get(key) for key in ("code", "type", "message"))
+    else:
+        parts.append(str(exc))
+    text = " ".join(p for p in parts if isinstance(p, str)).lower()
+    text = text.replace("_", " ").replace("-", " ")
+    return any(marker in text for marker in _QUOTA_MARKERS)
+
+
+def transient(exc: BaseException, *, retry_500: bool = False) -> Transient | None:
+    """Follow explicit causes until the first classified provider failure."""
     current: BaseException | None = exc
     while current is not None:
         kind = _kind(current)
@@ -364,10 +441,18 @@ def transient(exc: BaseException) -> Transient | None:
             reason, status = kind
             if reason != "status":
                 return Transient(reason)
-            if status in RETRY_STATUSES:
+            hint = _retry_hint(current)
+            if hint == "false" or _quota(current, status):
+                return None
+            if (
+                hint == "true"
+                or status in RETRY_STATUSES
+                or (retry_500 and status == 500)
+            ):
                 return Transient(
                     "status", status=status, retry_after=_retry_after(current)
                 )
+            return None
         current = current.__cause__
     return None
 
@@ -392,7 +477,14 @@ def _kind(exc: BaseException) -> tuple[TransientReason, int | None] | None:
 
 
 # The fields of a provider failure record, in order (`nare contract`).
-FAILURE_FIELDS = ("reason", "status", "transient", "constrained", "attempts")
+FAILURE_FIELDS = (
+    "reason",
+    "status",
+    "transient",
+    "constrained",
+    "attempts",
+    "retry_after_ms",
+)
 
 
 def provider_failure(
@@ -413,36 +505,34 @@ def provider_failure(
     `status` null. Only an enum, a status code, booleans and a count: never a
     body, a header or the error text.
     """
-    reason: TransientReason | None = None
+    current: BaseException | None = exc
+    kind = None
+    while current is not None:
+        kind = _kind(current)
+        if kind is not None:
+            break
+        current = current.__cause__
+
+    reason: str | None = None
     status: int | None = None
+    delay = found.retry_after if found else None
     if found is not None:
         reason, status = found.reason, found.status
-    else:
-        current: BaseException | None = exc
-        while current is not None:
-            kind = _kind(current)
-            if kind is not None:
-                reason, status = kind
-                break
-            current = current.__cause__
+    elif kind is not None:
+        reason, status = kind
+    if current is not None:
+        if _quota(current, status):
+            reason = "quota"
+        if delay is None:
+            delay = _retry_after(current)
     return {
         "reason": reason,
         "status": status,
-        "transient": found is not None,
+        "transient": found is not None and reason != "quota",
         "constrained": constrained,
         "attempts": attempts,
+        **({"retry_after_ms": round(delay * 1000)} if delay is not None else {}),
     }
-
-
-def _retry_after(exc: BaseException) -> float | None:
-    raw = getattr(exc, "retry_after", None)
-    if isinstance(raw, str):
-        return retry_after_seconds(raw)
-    response = getattr(exc, "response", None)
-    headers = getattr(response, "headers", None)
-    if headers is None:
-        return None
-    return retry_after_seconds(headers.get("retry-after"))
 
 
 class StreamingTransport(Protocol):
@@ -768,13 +858,19 @@ async def discover_model(
                 break
             status = response.status_code
             report["reason"] = f"HTTP {status}"
-            if status not in RETRY_STATUSES:
-                break
             if vanik and isinstance(data, dict) and data.get("retriable") is False:
                 break
-            hint = response.headers.get("retry-after")
-            if hint is not None:
-                seconds = retry_after_seconds(hint)
+            error = ProviderStatusError(
+                response.text, status_code=status, headers=response.headers
+            )
+            failure = transient(error)
+            if failure is None:
+                break
+            if (
+                "retry-after" in response.headers
+                or "retry-after-ms" in response.headers
+            ):
+                seconds = failure.retry_after
                 if seconds is None or seconds > 1:
                     break
                 delay = max(delay, seconds)

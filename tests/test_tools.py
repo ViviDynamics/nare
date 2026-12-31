@@ -1145,3 +1145,35 @@ async def test_the_kill_advice_stops_a_group_from_a_later_call() -> None:
         assert not group_alive(pgid)
     finally:
         stop_group(pgid)
+
+
+@pytest.mark.parametrize("old", ["b\nc", "b\r\nc", "b\rc"])
+def test_edit_preserves_untouched_bytes(tmp_path: Path, old: str) -> None:
+    p = tmp_path / "mixed"
+    p.write_bytes(b"\xef\xbb\xbfA\r\nb\r\nc\rd\n")
+    edit_file(str(p), old, "B\nC")
+    assert p.read_bytes() == b"\xef\xbb\xbfA\r\nB\r\nC\rd\n"
+
+
+@pytest.mark.parametrize("ending", ["\r\n", "\r", "\n"])
+def test_edit_uses_local_line_ending_and_preserves_other_lines(
+    tmp_path: Path, ending: str
+) -> None:
+    p = tmp_path / "example"
+    p.write_bytes(f"one{ending}two{ending}three{ending}".encode())
+    edit_file(str(p), "two\n", "new\n")
+    assert p.read_bytes() == f"one{ending}new{ending}three{ending}".encode()
+
+
+def test_edit_no_op_does_not_touch_file(tmp_path: Path) -> None:
+    p = tmp_path / "example"
+    before = b"one\r\ntwo\r\n"
+    p.write_bytes(before)
+    stamp = p.stat().st_mtime_ns
+    with pytest.raises(ValueError, match="nothing would change"):
+        edit_file(str(p), "two", "two")
+    with pytest.raises(ValueError, match="nothing would change"):
+        edit_file(str(p), "two\n", "two\r\n")
+    with pytest.raises(ValueError, match="already"):
+        edit_file(str(p), "absent", "two\n")
+    assert p.read_bytes() == before and p.stat().st_mtime_ns == stamp

@@ -174,10 +174,10 @@ changing what an existing flag does, as version 4 did for `--allowed-tools`
 | `--request-timeout` | yes | | HTTP timeout for each model request ([Provider retries and the request timeout](#provider-retries-and-the-request-timeout)) |
 | `--request-retries` | yes | | Resend a model request after a transient failure, up to this many times |
 | `--request-retry-seconds` | yes | | Longest wait between one request's retries |
-| `--capacity-queue` | yes | | Wait out a provider capacity refusal and resend the same request, not a retry ([capacity queueing](#capacity-queueing)) |
+| `--capacity-queue` | no | | Wait out a provider capacity refusal and resend the same request, not a retry ([capacity queueing](#capacity-queueing)) |
 | `--capacity-wait-seconds` | yes | | Most seconds one request may spend queued on capacity refusals |
 | `--capacity-refusals` | yes | | Most capacity refusals one run queues |
-| `--capacity-adaptive` | yes | | Adapt the in-flight limit on the provider route to capacity refusals ([Adaptive capacity](#adaptive-capacity)) |
+| `--capacity-adaptive` | no | | Adapt the in-flight limit on the provider route to capacity refusals ([Adaptive capacity](#adaptive-capacity)) |
 | `--capacity-ceiling` | yes | | Most requests in flight on the route, and the limit's ceiling. Needs `--capacity-adaptive` |
 | `--capacity-floor` | yes | | The lowest limit a refusal can cut to. Needs `--capacity-adaptive` |
 | `--capacity-quiet-seconds` | yes | | Seconds without a refusal before the limit rises by one. Needs `--capacity-adaptive` |
@@ -217,6 +217,7 @@ changing what an existing flag does, as version 4 did for `--allowed-tools`
 | `--bash-credentials` | no | | Let `bash` see the provider credentials nare reads ([The bash environment](#the-bash-environment)) |
 | `--bash-allow` | yes | | Run a `bash` command matching PATTERN without asking; repeatable ([Bash command rules](#bash-command-rules)) |
 | `--bash-deny` | yes | | Refuse a `bash` command matching PATTERN, even with `--yes`; repeatable ([Bash command rules](#bash-command-rules)) |
+| `--bash-max-timeout` | yes | | Cap each Bash call in seconds (default 600, `NARE_BASH_MAX_TIMEOUT`) |
 | `--bash-sandbox` | no | | Run each `bash` command under the OS sandbox: writes only in `--root`, each `--add-root` and a private temp dir, credentials unreadable, no network ([Bash sandbox](#bash-sandbox)) |
 | `--bash-network` | no | | With `--bash-sandbox`, let `bash` use the network ([Bash sandbox](#bash-sandbox)) |
 | `--resume` | yes | | Continue the session at a path, also `-r`. `nare tui --resume` with no path picks one of this directory's saved sessions; `nare run` needs the path. `nare -p`, `nare exec` and `nare "<task>"` also take a session id from `nare sessions` |
@@ -425,12 +426,17 @@ Every event's `text`, and whatever text a caller pipes through:
 
     nare redact < its-own-log.txt > its-redacted-log.txt
 
-is redacted by the same rule set. The rules, in the order they are applied, are
-`anthropic-key`, `openai-key`, `github-token` and `credential-assignment`.
-Matching is replaced with `[redacted]`.
+is redacted by the same rule set. Redaction version 3 includes
+`anthropic-key`, `openai-key`, `github-token`, `credential-assignment`,
+`aws-access-key-id`, `github-fine-grained-token`, `slack-token`, `stripe-key`,
+`google-api-key`, `private-key-block`, `url-credentials`, `bearer-token`
+and `environment-value`. Matches become `[redacted]`. URLs retain their
+scheme and host. The environment rule removes exact values of at least
+12 characters from credential-like variables present at startup. Use
+`nare redact` to filter older session files before sharing them.
 
-Version 3 narrowed `credential-assignment`, so it removes secrets and leaves
-code alone. A credential name is a whole word of a name, split at `_`, `-`, `.`
+The `credential-assignment` rule distinguishes secrets from source code.
+A credential name is a whole word of a name, split at `_`, `-`, `.`
 and camelCase: `token`, `auth`, `authorization`, `password`, `passwd`, `secret`,
 `credential`, `credentials` or `api` followed by `key`, and an all-caps name
 ending in one of them (`PGPASSWORD`). `authorId` is not one. The name must be
@@ -453,8 +459,8 @@ output runs `nare redact` instead of copying the patterns, and reads the
 identity back so a drift between its nare and its assumptions is detected
 rather than silently ignored.
 
-The route is a filter: text on stdin, redacted text on stdout, no arguments
-and no state. It exits 0 with the redacted text on stdout. When stdin is not
+The filter takes no arguments, reads text from stdin and writes redacted
+text to stdout. It exits 0 on success. When stdin is not
 readable UTF-8 text it exits 1, explains on stderr, and writes nothing to
 stdout. It is linear in the input size: a megabyte of command output is
 redacted in milliseconds, not minutes.
@@ -673,7 +679,7 @@ has a kind, which says what a caller can do about it:
 | `commands_required` | `answer` | `error` | A required command has yet to run and the correction budget is spent |
 | `verification_failed` | `answer` | `error` | Work verification failed and the correction budget is spent |
 | `reads_required` | `answer` | `error` | A final answer came before the reads `--require-reads`, `--require-read` or `--require-cited-reads` demand, and the correction budget is spent |
-| `no_answer` | `answer` | `error` | The model sent reasoning alone, or `--require-answer` exhausted corrections for missing text or a missing tool call |
+| `no_answer` | `answer` | `error` | The model returned a blank or reasoning-only answer, or `--require-answer` exhausted corrections for missing text or a missing tool call |
 | `interrupted` | `stopped` | `error` | SIGTERM or SIGINT stopped the run (see Run deadline and stop signals) |
 | null | `failure` | `error` | No completed response: the provider call raised (a transport failure, after any retries), or nare did, or the reply's tool calls could not be [told apart by id](#tool-call-ids). `failure` says which, and how (see [Provider failures](#provider-failures)) |
 | `mcp` | `failure` | `error` | An MCP server failed to start, list its tools, or close (see MCP tool sources) |
@@ -2456,6 +2462,16 @@ MCP servers without sign-in are not refused, but nothing tests them on Windows.
 File modes such as 0600 have no effect there, so a saved session has the
 permissions of its folder.
 
+## Bash timeouts
+
+Each Bash call has a positive integer timeout in seconds, defaulting to 120.
+Nare rejects zero and negative timeouts before approval or execution.
+`--bash-max-timeout` (`NARE_BASH_MAX_TIMEOUT`, or `Policy(bash_max_timeout=...)`)
+caps both explicit and default timeouts at 600 seconds unless configured.
+A clamped call reports both durations in the tool result. This limit applies
+per call, independently of the run deadline. `nare contract` describes it
+under `bash_max_timeout`.
+
 ## The bash environment
 
 `bash` runs with nare's environment minus the provider credentials nare reads
@@ -2757,6 +2773,12 @@ A call to a tool nare does not have is an `is_error` result listing only the
 tools this session allows (`none` when it allows none), never every tool nare
 has, so the model is not offered one it would then be refused.
 
+`edit` compares text with line endings normalized to LF. The replacement
+uses the most common line ending in the matched region, or LF when it has
+none. Other bytes stay intact. Identical `old` and `new` values are rejected
+without writing the file. If `old` is missing but `new` is present, the
+error suggests checking whether the edit has already been applied.
+
 A failed `edit` says why `old` did not match, and changes nothing. When `old`
 matches with all whitespace ignored, the error says so and shows those lines
 of the file, numbered. Otherwise it shows the lines closest to `old`'s first
@@ -2781,6 +2803,9 @@ any tool's input refuses every tool call in that reply.
 
 ## Answer requirements
 
+A blank free-text reply ends with an error and `no_answer` by default.
+A schema still gets its normal correction path.
+
 Use `--require-answer` or `run(..., require_answer=True)` to require at
 least one non-whitespace character in the final text. On a completed turn
 with no calls, Nare requests a replacement for blank or reasoning-only
@@ -2796,9 +2821,8 @@ and records kind `answer` with an `answer_correction` progress detail.
 Exhaustion ends the run with `error` and `no_answer`. A turn-limit summary
 or budget wrap-up cannot start another correction.
 
-The option is off by default. Without it, a run can accept blank text,
-and reasoning alone still ends with `no_answer`. The option checks for
-the presence of text. Use a schema or verifier to check its contents.
+The correction is off by default. The option checks for the presence of
+text. Use a schema or verifier to check its contents.
 `nare contract` describes this option under `answer_requirement`.
 
 ## Run controls
@@ -2873,7 +2897,7 @@ caller limits in effect. A discovered combined context window reserves
 the requested output allowance after clamping it to the published limit.
 
 A transient model metadata failure can trigger one more GET after 100 ms.
-A longer numeric Retry-After up to one second sets the delay. Longer or
+A longer provider retry delay up to one second sets the wait. Longer or
 unrecognized hints and explicit Vanik refusals skip this retry. These
 lookups never count as model turns or paid retries. A failed lookup can
 use the caller's limit or 32,000 tokens and is retried on the next run.
@@ -3181,8 +3205,9 @@ transcripts and final outcomes are the same for equivalent streamed and
 nonstreamed replies.
 
 OpenAI-compatible streaming requests ask for `stream_options.include_usage`.
-Missing/incomplete final usage, stop reason or stream completion marker is a
-provider failure, rather than a successful turn with invented zero usage.
+Missing final usage is a provider failure. A missing completion marker
+or a missing stop reason (even on a nonstreaming reply) follows the stream
+retry policy. A new, unrecognized stop reason still produces a warning.
 Anthropic streaming requires `message_stop` and final output usage. Streaming
 permits Anthropic output limits above the SDK's nonstreaming ceiling; retain
 provider/model output limits and require max output to exceed a
@@ -3230,19 +3255,26 @@ constrained. Transient means:
 | --- | --- |
 | Read, write, connect or pool timeout | `timeout` |
 | Connect error, connection reset or closed mid-response | `connection` |
-| A stream that ended before its completion marker | `stream` |
+| A stream missing its completion marker or any reply missing its finish reason | `stream` |
 | HTTP 429, 502, 503, 504, 524, 529 | `status` |
 | anthropic and bedrock rails: HTTP 500, which is Anthropic's `api_error` | `status` |
 | anthropic and bedrock rails: an `overloaded_error` sent mid-stream | `overloaded` |
 | vanik rails: an `event: error` frame mid-stream whose envelope says `retriable: true` | `stream` |
 
+All HTTP 402 responses and any HTTP 429 indicating exhausted funds or a
+billing problem end the request immediately with `failure.reason` set to
+`quota`. Ordinary rate limits still qualify for a retry.
+`x-should-retry: false` prevents resends,
+including capacity queueing. `x-should-retry: true` allows other HTTP errors
+to be retried within the budget. It cannot override a quota failure or an
+explicit Vanik refusal.
+
 An explicit prompt length refusal can trigger
 [context recovery](#context-recovery) with a smaller input.
-Other failures are permanent and end the run on the first attempt, including a 400,
-401, 403, 404 or 422, any other status, a stream that finished but lacks its
-usage or stop reason, and an error frame inside an openai-rail stream, whose
-meaning nare cannot tell. On the openai rail a 500 is permanent, because
-behind a proxy it is as often a translation failure that resending repeats.
+Other HTTP errors are permanent by default, including 400, 401, 403, 404
+and 422. On the openai rail this also includes 500, since a proxy can use
+it for a translation failure. A completed stream missing its final usage
+also ends the run, as does an unclassified openai stream error frame.
 
 On the vanik rails Vanik's error envelope, `{"code", "message", "retriable",
 "details"}`, has the last word: a response or stream error frame that says
@@ -3259,8 +3291,9 @@ failure every few turns does not run out early.
 | `--request-retry-seconds S` | `NARE_REQUEST_RETRY_SECONDS` | 60 | Most seconds one request waits between its attempts |
 | `--request-timeout S` | `NARE_REQUEST_TIMEOUT` | 600 | HTTP timeout: the longest wait to connect or for the next bytes |
 
-Waits are 2, 4, 8 and 16 seconds, then 30 each, with no jitter. A
-`Retry-After` given in seconds lengthens a wait to it. A retry whose wait would
+Waits are 2, 4, 8 and 16 seconds, then 30 each, with no jitter. A longer
+provider delay extends the wait. Nare reads `retry-after-ms` first, then
+`Retry-After` as seconds or an HTTP date. A retry whose wait would
 take the request past its seconds budget is not made. The seconds bound the
 waiting, not the attempts: one attempt that times out takes up to the request
 timeout by itself. The request timeout bounds each wait for bytes, not a whole
@@ -3319,7 +3352,8 @@ gateway failure or a connection that never opened without reading `error`:
 
 | Field | Meaning |
 | --- | --- |
-| `reason` | `status`, `timeout`, `connection`, `stream` or `overloaded`, named as the retry table above names them, or null for a failure nothing names (a response that finished but is malformed or incomplete, an error frame inside an openai-rail stream) |
+| `retry_after_ms` | Delay the provider requested in milliseconds, when valid, even if it exceeds the budget or the request cannot be retried |
+| `reason` | `quota` for billing or balance failures, or `status`, `timeout`, `connection`, `stream` or `overloaded`, named as the retry table above names them, or null for a failure nothing names (a response that finished but is malformed or incomplete, an error frame inside an openai-rail stream) |
 | `status` | The HTTP error status (400 to 599) the provider answered with, or null when no error status arrived: a timeout, a connection that never opened or closed early, a dropped stream |
 | `transient` | Whether the retry rule called the failure transient. True on a model request means the retry budget ran out (or was 0); false means it ended the run on the first attempt |
 | `constrained` | Whether the failed request was a schema-constrained answer turn (see [Schema-constrained answers](#schema-constrained-answers)), so a 400 or 422 there is likely the backend refusing the constraint or answer encoding |
@@ -3330,6 +3364,7 @@ A caller might branch like this:
 | `failure` | Likely cause |
 | --- | --- |
 | `status` 400 or 422, `constrained` true | The backend refuses the constrained request shape (`response_format`, the answer encoding) |
+| `reason` `quota` | Check the account balance and billing limits before resubmitting |
 | `status` 401 or 403 | The credential, or what it may reach |
 | `status` 502, 503 or 504, `transient` true | A gateway failure that outlasted the retries |
 | `reason` `connection`, `status` null | The route could not be reached |
@@ -3382,8 +3417,8 @@ A refusal qualifies only when all of these hold:
 - no response has started. On a streamed turn, nothing has reached the caller
   yet, so a refusal after the first stream item is never queued.
 
-The wait is the `Retry-After` in seconds when the proxy gives one; otherwise it
-is 2 seconds, doubling to 60, each scaled by a random factor in [0.5, 1). The
+The queue uses the delay in `retry-after-ms` or `Retry-After` when provided.
+Otherwise it waits 2 seconds, doubling to 60, each scaled by a random factor in [0.5, 1). The
 identical request is resent: the messages and tools are the same bytes, so the
 prefix still hits.
 

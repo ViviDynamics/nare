@@ -366,6 +366,30 @@ async def test_retriable_false_wins_over_a_retry_status() -> None:
     assert transport.transient(raised.value) is None
 
 
+@pytest.mark.parametrize(
+    "status, code, retriable, hint",
+    [
+        (429, "insufficient_quota", True, "true"),
+        (503, "backend_unavailable", True, "false"),
+        (503, "backend_unavailable", False, "true"),
+    ],
+)
+async def test_vanik_respects_quota_and_both_retry_vetoes(
+    status: int, code: str, retriable: bool, hint: str
+) -> None:
+    from nare.transport import provider_failure
+
+    response = refused(status, code, retriable=retriable)
+    response.headers.update({"x-should-retry": hint, "retry-after-ms": "2300"})
+    transport = vanik(Server(response))
+    with pytest.raises(VanikError) as raised:
+        await transport.turn(HELLO, [])
+    assert transport.transient(raised.value) is None
+    failure = provider_failure(raised.value, None, attempts=1, constrained=False)
+    assert failure["reason"] == ("quota" if status == 429 else "status")
+    assert failure["retry_after_ms"] == 2300
+
+
 async def test_an_edge_error_page_is_not_an_envelope() -> None:
     page = "<html><head><title>524: A timeout occurred</title></head></html>"
     server = Server(

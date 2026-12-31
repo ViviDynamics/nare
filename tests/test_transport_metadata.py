@@ -620,3 +620,32 @@ async def test_streamed_usage_cost_needs_a_litellm_response() -> None:
     )
     reply = await transport.turn([Message("user", [])], [])
     assert reply.cost is None
+
+
+@pytest.mark.parametrize(
+    "status, headers, attempts",
+    [
+        (503, {"x-should-retry": "false"}, 1),
+        (409, {"x-should-retry": "true"}, 2),
+        (429, {"retry-after-ms": "1001"}, 1),
+        (429, {"retry-after-ms": "50", "retry-after": "90"}, 2),
+    ],
+)
+async def test_metadata_retry_honors_provider_hints(
+    status: int, headers: dict[str, str], attempts: int
+) -> None:
+    from nare.transport import discover_model
+
+    seen = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal seen
+        seen += 1
+        if seen == 1:
+            return httpx2.Response(status, headers=headers, text="retry decision")
+        return httpx2.Response(200, json={"data": []})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        data, report = await discover_model(client, "https://offline.test/info", {})
+    assert seen == report["attempts"] == attempts
+    assert data == ({"data": []} if attempts == 2 else {})

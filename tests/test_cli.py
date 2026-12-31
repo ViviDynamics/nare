@@ -821,3 +821,18 @@ def test_the_compaction_flag_reaches_the_run(
         if "compaction_summary" in line.get("detail", {})
     ] == ["applied"]
     assert loads(path.read_text(encoding="utf-8")).summaries[0]["summary"] == "S"
+
+
+def test_redact_filters_legacy_session_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    pem = "-----BEGIN PRIVATE KEY-----\nZmFrZQ==\n-----END PRIVATE KEY-----"
+    prior = {
+        "redaction": {"version": 2},
+        "messages": [{"text": pem}, {"text": "Bearer value-12345"}],
+    }
+    stdin, stdout = FakeStdin(json.dumps(prior).encode()), FakeStdout()
+    monkeypatch.setattr(sys, "stdin", stdin)
+    monkeypatch.setattr(sys, "stdout", stdout)
+    assert main(["redact"]) == 0
+    assert (
+        json.loads(stdout.buffer.getvalue())["messages"] == [{"text": "[redacted]"}] * 2
+    )
