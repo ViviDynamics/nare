@@ -250,9 +250,89 @@ UNCLOSED = (
 )
 
 
+def test_only_the_final_closers_can_be_inferred_after_a_complete_value() -> None:
+    assert extract_json(UNCLOSED) == {
+        "summary": "ok",
+        "changes": {"add": ["a", "b"], "remove": {"pkg": "x"}},
+    }
+    assert extract_json('Result: {"findings": [{"a": 1}, {"b": 2}]') == {
+        "findings": [{"a": 1}, {"b": 2}]
+    }
+    assert extract_json('{"findings": [{"a": 1}, {"lines": [1, 2') == {
+        "findings": [{"a": 1}, {"lines": [1, 2]}]
+    }
+    assert extract_json('{"note": "a } and a [", "k\\"ey": {"v": "{"') == {
+        "note": "a } and a [",
+        'k"ey': {"v": "{"},
+    }
+
+
+NESTED = '{"answer": {"items": [{"id": "a"'
+
+
+@pytest.mark.parametrize(
+    ("prefix", "ending"),
+    [
+        ("", "}]}"),
+        ("", "}]}}}"),
+        ("", "}]},}"),
+        ("", "}}}"),
+        ("Use {root}.\n```json\n", "}]}\n```"),
+        ("", "}]}}}</result>"),
+        ("", "}]}\n</answer>"),
+        ("", "} ] } ,\n}  "),
+    ],
+)
+def test_settle_only_a_finished_documents_final_closers(
+    prefix: str, ending: str
+) -> None:
+    text = prefix + NESTED + ending
+    assert extract_json(text) == {"answer": {"items": [{"id": "a"}]}}
+    with pytest.raises(ValueError):
+        extract_json(text, cut_off=True)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"a":',
+        '{"a"',
+        '{"a": 1,',
+        '{"a": {},',
+        '{"a": tr',
+        '{"a": 1e',
+        '{"a": "open',
+        '{"a": "open }]}',
+        '{"a": "open\\',
+        '{"a": [',
+        '{"a": {',
+        "[",
+        "{",
+        '{"a": 1,}',
+        '{"a": [1,]}',
+        '{"a": [1],,}',
+        '{"a": [1]}} prose',
+        '{"a": [1, 2 3], "b": {"c": 1}',
+        '{"a": [1], "b": 2, "c": }',
+        '{"a": 1} {"b": 2',
+        '{"a": 1}\n```json\n{"b": 2\n```',
+        'outer": {"inner": 1}}',
+        'outer": {"inner": 1',
+    ],
+)
+def test_final_closers_cannot_invent_a_value_or_hide_damage(text: str) -> None:
+    with pytest.raises(ValueError):
+        extract_json(text)
+
+
+def test_a_recovered_document_still_refuses_duplicate_keys() -> None:
+    with pytest.raises(DuplicateKeyError, match=r"items\[0\]: duplicate key: id"):
+        extract_json('Use {path}. {"items": [{"id": 1, "id": 2}]')
+
+
 def test_an_unclosed_document_in_a_finished_answer_names_the_open_container() -> None:
     with pytest.raises(ValueError) as caught:
-        extract_json(UNCLOSED)
+        extract_json(UNCLOSED + ",")
 
     message = str(caught.value)
     assert message == (
@@ -275,7 +355,7 @@ def test_the_same_document_cut_off_keeps_the_incomplete_message() -> None:
 
 def test_one_open_container_is_named_by_its_kind_and_where_it_opened() -> None:
     with pytest.raises(ValueError) as caught:
-        extract_json('Result: {"findings": [{"a": 1}, {"b": 2}]')
+        extract_json('Result: {"findings": [{"a": 1}, {"b": 2}],')
 
     assert str(caught.value) == (
         "the answer is complete but its JSON document, starting at character 8, "
@@ -287,11 +367,11 @@ def test_one_open_container_is_named_by_its_kind_and_where_it_opened() -> None:
 
 def test_an_open_array_is_named_by_its_index_path() -> None:
     with pytest.raises(ValueError, match=r"the array at findings\[1\]\.lines,"):
-        extract_json('{"findings": [{"a": 1}, {"lines": [1, 2')
+        extract_json('{"findings": [{"a": 1}, {"lines": [1, 2,')
 
 
 def test_a_key_with_escapes_and_brackets_in_strings_do_not_mislead_the_path() -> None:
-    text = '{"note": "a } and a [", "k\\"ey": {"v": "{"'
+    text = '{"note": "a } and a [", "k\\"ey": {"v": "{",'
 
     with pytest.raises(ValueError) as caught:
         extract_json(text)
@@ -314,7 +394,7 @@ def test_a_second_incomplete_document_after_one_is_refused() -> None:
         extract_json('{"a": 1}\n{"a": 2, "b"')
 
 
-def test_malformed_json_is_never_repaired() -> None:
+def test_a_trailing_comma_after_a_scalar_is_not_repaired() -> None:
     with pytest.raises(ValueError, match="not valid JSON") as caught:
         extract_json('Here: {"a": 1,} done')
 

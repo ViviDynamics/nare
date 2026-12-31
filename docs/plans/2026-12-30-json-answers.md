@@ -18,5 +18,5 @@ session files and the strict JSON loader alone.
 ## Tasks
 
 - [x] Skip prose placeholders and reject ambiguous documents, including two fenced answers.
-- [ ] Test final closers against cutoffs, malformed values and clipped outer containers.
+- [x] Test final closers against cutoffs, malformed values and clipped outer containers.
 - [ ] Report recovery once per reply and verify the original transcript, checks and corrections.

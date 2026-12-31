@@ -319,10 +319,8 @@ UNCLOSED_PERSON = '{"name": "ada", "status": "open", "age": 36, "tags": {"a": 1}
 
 
 async def test_a_finished_answer_left_open_is_not_told_it_was_cut_off() -> None:
-    # The model ended its turn normally with the closing brace missing. The
-    # correction names what is open and says it was not cut off, so the model
-    # fixes the brackets instead of resending the same document.
-    provider = FakeProvider([text_reply(UNCLOSED_PERSON), text_reply(VALID)])
+    # The comma promises another member. Closers alone cannot finish it.
+    provider = FakeProvider([text_reply(UNCLOSED_PERSON + ","), text_reply(VALID)])
     session = new_session("go")
 
     await drain(session, provider, schema=PERSON, max_corrections=2)

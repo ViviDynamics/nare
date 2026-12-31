@@ -693,6 +693,7 @@ class JsonDocument:
 
     value: Any
     skipped_prose: bool = False
+    settled_closers: bool = False
 
 
 def extract_json(text: str, *, cut_off: bool = False) -> Any:
@@ -707,9 +708,11 @@ def extract_json(text: str, *, cut_off: bool = False) -> Any:
     document that repeats an object key is refused (DuplicateKeyError) rather
     than read with its last value.
 
-    `cut_off` says the reply was cut off at an output limit. Without it, a
-    document the answer ends inside is one the model finished with a bracket
-    or quote left open, and the error names it instead of reading as a cut.
+    Only a finished reply may have its final closers settled. Supply missing
+    brackets after a complete value, ignore surplus closing brackets, or
+    remove a comma between closers. Never complete a string, key or value,
+    change the interior or merge documents. Set `cut_off` at an output limit
+    to forbid settling even if the prefix could be closed.
     """
     return extract_document(text, cut_off=cut_off).value
 
@@ -755,6 +758,8 @@ _OPENERS = re.compile(r"[{\[]")
 _NONSPACE = re.compile(r"\S")
 _CITATION = re.compile(r"(?<=\w )\[\d+\]")
 _MARKER = re.compile(r"""\{[^{}\[\]"',:]+\}|\[[^{}\[\]"',:]+\]""")
+_CLOSING_TAG = re.compile(r"</[\w-]+>\Z")
+_CLIPPED_MEMBER = re.compile(r'(?:"\s*:|,)\s*\Z')
 
 
 def _incomplete(exc: json.JSONDecodeError, text: str) -> bool:
@@ -878,6 +883,45 @@ def _unmatched_closer(text: str, end: int) -> int | None:
     return None
 
 
+def _without_wrapper(text: str) -> str:
+    """A closing fence or tag may follow the final brackets, but no prose."""
+    body = text.rstrip()
+    if tag := _CLOSING_TAG.search(body):
+        body = body[: tag.start()].rstrip()
+    return body.removesuffix("```").rstrip()
+
+
+def _finish_document(
+    text: str, start: int, error: int, skipped_prose: bool
+) -> JsonDocument | None:
+    """Infer only the suffix the open containers require. The decoder must
+    have reached that suffix, and must accept the result from the start."""
+    body = _without_wrapper(text[start:])
+    core = body.rstrip(" \t\r\n]},")
+    if error < start + len(core) or _CLIPPED_MEMBER.search(text, 0, start):
+        return None
+    tail = "".join(body[len(core) :].split())
+    if tail.startswith(",") or tail.endswith(",") or ",," in tail:
+        return None
+    stack, string = _open_at_end(core, 0)
+    if string is not None or not stack:
+        return None
+    expected = "".join("}" if item.bracket == "{" else "]" for item in reversed(stack))
+    # An empty container must already be closed. Never invent a value at
+    # an opening bracket. The written closers must occur in stack order,
+    # even when a missing bracket belongs before the last one.
+    if core.endswith(("{", "[")) and not tail.startswith(expected[0]):
+        return None
+    remaining = iter(expected)
+    if any(c not in remaining for c in tail if c != ","):
+        return None
+    try:
+        value = _DECODER.decode(core + expected)
+    except json.JSONDecodeError:
+        return None
+    return JsonDocument(_settle(value), skipped_prose, settled_closers=True)
+
+
 def _embedded_document(text: str, cut_off: bool) -> JsonDocument:
     first = _OPENERS.search(text)
     if first is None:
@@ -888,6 +932,12 @@ def _embedded_document(text: str, cut_off: bool) -> JsonDocument:
             value, end = _DECODER.raw_decode(text, start)
             break
         except json.JSONDecodeError as exc:
+            if not cut_off and (
+                finished := _finish_document(
+                    text, start, exc.pos, start != first.start()
+                )
+            ):
+                return finished
             if _incomplete(exc, text):
                 if not cut_off:
                     raise ValueError(_unclosed(text, start)) from None
@@ -911,6 +961,18 @@ def _embedded_document(text: str, cut_off: bool) -> JsonDocument:
                 f"no JSON document found in the answer: the text at character {start} "
                 f"is not valid JSON ({exc.msg} at character {exc.pos})"
             ) from None
+    # A repeated root closer can be surplus. A different kind of closer
+    # or a preceding member name points to a lost opening instead.
+    tail = _without_wrapper(text[end:])
+    if (
+        not cut_off
+        and tail
+        and not tail.strip(" \t\r\n," + text[end - 1])
+        and not _CLIPPED_MEMBER.search(text, 0, start)
+    ):
+        return JsonDocument(
+            _settle(value), start != first.start(), settled_closers=True
+        )
     closer = _unmatched_closer(text, end)
     if closer is not None:
         raise ValueError(
@@ -938,7 +1000,7 @@ def _check_after(text: str, start: int, end: int) -> None:
         try:
             _DECODER.raw_decode(text, opener.start())
         except json.JSONDecodeError as exc:
-            if _incomplete(exc, text):
+            if _incomplete(exc, text) or exc.pos >= len(_without_wrapper(text)):
                 raise ValueError(
                     "the answer has text after the JSON document that starts an "
                     f"incomplete JSON document at character {opener.start()}"
