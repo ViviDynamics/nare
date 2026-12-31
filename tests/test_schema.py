@@ -136,6 +136,44 @@ def test_prose_with_braces_that_are_not_json_is_tolerated() -> None:
     assert extract_json(text) == {"a": 1}
 
 
+def test_placeholders_in_prose_before_the_only_document_are_skipped() -> None:
+    text = 'Copy {source} into {destination} [see note].\n{"result": {"items": [1]}}'
+
+    assert extract_json(text) == {"result": {"items": [1]}}
+    assert extract_json("Using {path}: [1, 2]") == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"a": [1, 2 3], "b": {"c": 1}}',
+        'Using {path}: {"a": bad, "b": {"c": 1}}',
+        '{"a": {"c": 1} "b": [2]}',
+        '[1 2, {"c": 1}]',
+        '{unquoted: {"c": 1}}',
+        "['broken', [1]]",
+        '{"broken": "\\q", "b": {}}',
+    ],
+)
+def test_syntax_errors_cannot_promote_an_inner_document(text: str) -> None:
+    with pytest.raises(ValueError, match="not valid JSON"):
+        extract_json(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'Use {path}: {"x": 1} then [2]',
+        '```json\n{"x": 1}\n```\n```json\n{"x": 2}\n```',
+        '{"x": 1}\n```json\n{"x": 2}\n```',
+        '```json\n{"x": 1}\n```\n{"x": 2}',
+    ],
+)
+def test_wrappers_do_not_choose_between_documents(text: str) -> None:
+    with pytest.raises(ValueError, match="two JSON documents"):
+        extract_json(text)
+
+
 def test_nested_documents_are_one_document() -> None:
     assert extract_json('Result: {"a": {"b": [1]}} ok') == {"a": {"b": [1]}}
 
