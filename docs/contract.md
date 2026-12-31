@@ -174,10 +174,10 @@ changing what an existing flag does, as version 4 did for `--allowed-tools`
 | `--request-timeout` | yes | | HTTP timeout for each model request ([Provider retries and the request timeout](#provider-retries-and-the-request-timeout)) |
 | `--request-retries` | yes | | Resend a model request after a transient failure, up to this many times |
 | `--request-retry-seconds` | yes | | Longest wait between one request's retries |
-| `--capacity-queue` | yes | | Wait out a provider capacity refusal and resend the same request, not a retry ([capacity queueing](#capacity-queueing)) |
+| `--capacity-queue` | no | | Wait out a provider capacity refusal and resend the same request, not a retry ([capacity queueing](#capacity-queueing)) |
 | `--capacity-wait-seconds` | yes | | Most seconds one request may spend queued on capacity refusals |
 | `--capacity-refusals` | yes | | Most capacity refusals one run queues |
-| `--capacity-adaptive` | yes | | Adapt the in-flight limit on the provider route to capacity refusals ([Adaptive capacity](#adaptive-capacity)) |
+| `--capacity-adaptive` | no | | Adapt the in-flight limit on the provider route to capacity refusals ([Adaptive capacity](#adaptive-capacity)) |
 | `--capacity-ceiling` | yes | | Most requests in flight on the route, and the limit's ceiling. Needs `--capacity-adaptive` |
 | `--capacity-floor` | yes | | The lowest limit a refusal can cut to. Needs `--capacity-adaptive` |
 | `--capacity-quiet-seconds` | yes | | Seconds without a refusal before the limit rises by one. Needs `--capacity-adaptive` |
@@ -217,7 +217,7 @@ changing what an existing flag does, as version 4 did for `--allowed-tools`
 | `--bash-credentials` | no | | Let `bash` see the provider credentials nare reads ([The bash environment](#the-bash-environment)) |
 | `--bash-allow` | yes | | Run a `bash` command matching PATTERN without asking; repeatable ([Bash command rules](#bash-command-rules)) |
 | `--bash-deny` | yes | | Refuse a `bash` command matching PATTERN, even with `--yes`; repeatable ([Bash command rules](#bash-command-rules)) |
-| `--bash-max-timeout` | no | | Cap each Bash call in seconds (default 600, `NARE_BASH_MAX_TIMEOUT`) |
+| `--bash-max-timeout` | yes | | Cap each Bash call in seconds (default 600, `NARE_BASH_MAX_TIMEOUT`) |
 | `--bash-sandbox` | no | | Run each `bash` command under the OS sandbox: writes only in `--root`, each `--add-root` and a private temp dir, credentials unreadable, no network ([Bash sandbox](#bash-sandbox)) |
 | `--bash-network` | no | | With `--bash-sandbox`, let `bash` use the network ([Bash sandbox](#bash-sandbox)) |
 | `--resume` | yes | | Continue the session at a path, also `-r`. `nare tui --resume` with no path picks one of this directory's saved sessions; `nare run` needs the path. `nare -p`, `nare exec` and `nare "<task>"` also take a session id from `nare sessions` |
@@ -3263,8 +3263,8 @@ constrained. Transient means:
 
 All HTTP 402 responses and any HTTP 429 indicating exhausted funds or a
 billing problem end the request immediately with `failure.reason` set to
-`quota`. Ordinary rate
-limits still qualify for a retry. `x-should-retry: false` prevents resends,
+`quota`. Ordinary rate limits still qualify for a retry.
+`x-should-retry: false` prevents resends,
 including capacity queueing. `x-should-retry: true` allows other HTTP errors
 to be retried within the budget. It cannot override a quota failure or an
 explicit Vanik refusal.
