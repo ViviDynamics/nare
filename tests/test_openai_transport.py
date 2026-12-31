@@ -11,7 +11,7 @@ import httpx2
 import pytest
 
 from nare.session import Message
-from nare.transport import Transport, make_transport
+from nare.transport import StreamDropped, Transport, make_transport
 from nare.transport.openai import (
     OpenAITransport,
     messages_from,
@@ -319,7 +319,6 @@ async def test_tool_arguments_that_are_not_json_do_not_kill_the_run() -> None:
         ("function_call", "tool_use"),
         ("length", "max_tokens"),
         ("content_filter", "refusal"),
-        (None, "end_turn"),
         ("something_new", "end_turn"),
     ],
 )
@@ -327,6 +326,11 @@ def test_finish_reasons_map_into_nares_vocabulary(
     finish: str | None, expected: str
 ) -> None:
     assert stop_reason_from(finish) == expected
+
+
+def test_absent_finish_reason_is_an_incomplete_reply() -> None:
+    with pytest.raises(StreamDropped):
+        stop_reason_from(None)
 
 
 def test_cached_prompt_tokens_are_excluded_from_input() -> None:

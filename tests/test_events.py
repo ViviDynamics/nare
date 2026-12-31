@@ -340,3 +340,76 @@ def test_a_run_of_spaces_after_a_credential_name_streams_promptly() -> None:
     elapsed = time.perf_counter() - start
     assert len(live.pending) < 64
     assert elapsed < 5.0
+
+
+_PEM = "-----BEGIN RSA PRIVATE KEY-----\nZmFrZQ==\n-----END RSA PRIVATE KEY-----"
+
+
+@pytest.mark.parametrize(
+    ("sample", "ordinary"),
+    [
+        ("AKIA" + "IOSFODNN7EXAMPLE", "AWS keys can start with AKIA"),
+        ("ASIA" + "Z" * 16, "ASIA"),
+        (_PEM, "BEGIN or END, public keys"),
+        ("github_pat_" + "a" * 82, "github_pat_example"),
+        ("xoxb-" + "1" * 25, "xoxb-id"),
+        ("xoxp-" + "b" * 25, "Slack uses xoxp-"),
+        ("sk_live_" + "a" * 24, "sk_live_demo"),
+        ("AIza" + "x" * 35, "AIza is a prefix"),
+        ("Bearer t0ken.example.123", "a bearer of good news"),
+        ("Bearer abcdefghijklmnop", "the bearer holds it"),
+        ("https://user:pw@example.test/path", "https://example.test/path?contact=x@y"),
+    ],
+)
+def test_additional_formats_are_redacted_across_chunks(
+    sample: str, ordinary: str
+) -> None:
+    assert redact(ordinary) == ordinary
+    expected = (
+        "https://[redacted]@example.test/path"
+        if sample.startswith("https:")
+        else "[redacted]"
+    )
+    assert redact(sample) == expected
+    snippet = f"start {sample} then more"
+    live = LiveText()
+    assert (
+        "".join(live.feed(ch) for ch in snippet) + live.finish()
+        == f"start {expected} then more"
+    )
+    assert Event("progress", "", {"nested": [sample]}).detail == {"nested": [expected]}
+
+
+def test_credential_values_at_startup_are_redacted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import subprocess
+    import sys
+
+    env = {
+        **os.environ,
+        "EXAMPLE_API_KEY": "a secret unknown format",
+        "APP_PASSWORD": "short",
+        "UNRELATED": "normal reference",
+    }
+    code = """
+from nare.events import LiveText,redact
+import os
+del os.environ["EXAMPLE_API_KEY"]
+print(redact("a secret unknown format short normal reference"))
+live=LiveText()
+print("".join(live.feed(x) for x in "a secret unknown format.")+live.finish())
+"""
+    lines = subprocess.check_output(
+        [sys.executable, "-c", code], text=True, env=env
+    ).splitlines()
+    assert lines == ["[redacted] short normal reference", "[redacted]."]
+
+
+def test_repeated_scheme_words_are_not_an_unbounded_hold() -> None:
+    live = LiveText()
+    for _ in range(1000):
+        live.feed("Bearer ")
+    assert live.pending == "Bearer "
+    assert live.feed("t0ken.example.123 ") == "[redacted] "

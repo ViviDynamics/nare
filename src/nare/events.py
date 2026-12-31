@@ -7,6 +7,7 @@ own event type maps these onto it in its adapter.
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -17,12 +18,21 @@ EventType = Literal["progress", "tool_use", "thinking", "cost", "error", "output
 # One version number for the rule set, and one stable name per rule. Both are
 # published through `nare contract`, so a caller can tell when the redaction it
 # is paying for has changed without diffing patterns.
-REDACTION_VERSION = 2
+REDACTION_VERSION = 3
 REDACTION_RULES: tuple[str, ...] = (
     "anthropic-key",
     "openai-key",
     "github-token",
     "credential-assignment",
+    "aws-access-key-id",
+    "github-fine-grained-token",
+    "slack-token",
+    "stripe-key",
+    "google-api-key",
+    "private-key-block",
+    "url-credentials",
+    "bearer-token",
+    "environment-value",
 )
 
 REDACTED = "[redacted]"
@@ -33,7 +43,25 @@ _PREFIX_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("anthropic-key", re.compile(r"sk-ant-[A-Za-z0-9_\-]{20,}")),
     ("openai-key", re.compile(r"sk-[A-Za-z0-9_\-]{20,}")),
     ("github-token", re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}")),
+    ("aws-access-key-id", re.compile(r"(?:AKIA|ASIA)[A-Z0-9]{16}")),
+    ("github-fine-grained-token", re.compile(r"github_pat_[A-Za-z0-9_]{20,}")),
+    ("slack-token", re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}")),
+    ("stripe-key", re.compile(r"[sr]k_live_[A-Za-z0-9]{16,}")),
+    ("google-api-key", re.compile(r"AIza[A-Za-z0-9_-]{35}")),
 )
+
+# Match both a multiline value and its JSON representation. A log may
+# end in the middle of a block so do not require a closing marker.
+_PRIVATE_KEY = re.compile(
+    r"-----BEGIN (?P<label>(?:[A-Z0-9-]{1,16} ){0,3}PRIVATE KEY)-----"
+    r".*?(?:(?P<end>-----END (?P=label)-----)|\Z)",
+    re.DOTALL,
+)
+_URL_USERINFO = re.compile(
+    r"""(\b[a-zA-Z][a-zA-Z0-9+.-]{0,31}://)[^/\s?#"'<>]+@(?=[^/\s?#@"'<>])"""
+)
+_BEARER = re.compile(r"(?i)\bbearer[ \t]{1,8}([A-Za-z0-9._~+/-]{8,}={0,2})")
+
 
 # A credential rule matches a credential NAME and a credential-shaped VALUE,
 # never a keyword inside a longer word and never a code expression. The shapes
@@ -209,10 +237,39 @@ def _redact_credentials(text: str) -> str:
     return "".join(pieces)
 
 
+# Take a snapshot before any tools run. Replace longer secrets first when
+# one key is a prefix of another. Never publish the names or values.
+_ENV_VALUES = sorted(
+    {v for k, v in os.environ.items() if len(v) >= 12 and _is_credential_name(k)},
+    key=len,
+    reverse=True,
+)
+
+
+# A secret with embedded whitespace can straddle a streaming boundary.
+# Compute possible split positions once, including for multiline values.
+_ENV_SPLITS = [
+    (value, space.end())
+    for value in _ENV_VALUES
+    for space in re.finditer(r"\s", value)
+    if space.end() < len(value)
+]
+
+
+def _bearer(match: re.Match[str]) -> str:
+    if len(match[1]) >= 12 or _scheme_value_is_secret(match[1]):
+        return REDACTED
+    return match[0]
+
+
 def redact(text: str) -> str:
+    text = _PRIVATE_KEY.sub(REDACTED, text)
+    for value in _ENV_VALUES:
+        text = text.replace(value, REDACTED)
+    text = _URL_USERINFO.sub(r"\1" + REDACTED + "@", text)
     for _, pattern in _PREFIX_PATTERNS:
         text = pattern.sub(REDACTED, text)
-    return _redact_credentials(text)
+    return _BEARER.sub(_bearer, _redact_credentials(text))
 
 
 def redact_value(value: Any) -> Any:
@@ -305,6 +362,33 @@ def _cut_before_open_name(text: str, cut: int) -> int:
     return cut
 
 
+_OPEN_HEADER = re.compile(
+    r"(?i:\bbearer[ \t]{1,8})\Z|-----BEGIN (?:[A-Z0-9-]{1,16} ){0,4}\Z"
+)
+
+
+def _multitoken_boundary(text: str, boundary: int) -> int:
+    """Do not expose an intermediate word of a secret split across deltas."""
+    prefix = text[:boundary]
+    cut = boundary
+    if match := _OPEN_HEADER.search(prefix):
+        # A completed short word cannot be a bearer token. In particular
+        # a run of repeated "Bearer " should only hold the last one.
+        if match[0].startswith("-----") or not re.match(
+            r"\S{1,7}\s", text[boundary : boundary + 8]
+        ):
+            cut = match.start()
+    for match in _PRIVATE_KEY.finditer(prefix):
+        if not match["end"]:
+            cut = min(cut, match.start())
+    for value, size in _ENV_SPLITS:
+        if size <= boundary and prefix.endswith(value[:size]):
+            cut = min(cut, boundary - size)
+    if cut == len(prefix):
+        return cut
+    return _cut_before_open_name(prefix, _token_start(prefix, cut))
+
+
 class LiveText:
     def __init__(self) -> None:
         self.pending = ""
@@ -335,6 +419,9 @@ class LiveText:
                 # A keyword inside a completed value belongs to this assignment,
                 # so withholding it would split the value from its redaction rule.
                 complete_value_end = span[1]
+        # Holding one credential can expose the end of a preceding header.
+        while (earlier := _multitoken_boundary(self.pending, boundary)) < boundary:
+            boundary = earlier
         output = redact(self.pending[:boundary])
         self.pending = self.pending[boundary:]
         return output

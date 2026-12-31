@@ -97,7 +97,14 @@ from nare.session import (
     save,
     unanswered,
 )
-from nare.tools import TOOLS, Approve, Policy, approve_all, stop_group
+from nare.tools import (
+    BASH_MAX_TIMEOUT_DEFAULT,
+    TOOLS,
+    Approve,
+    Policy,
+    approve_all,
+    stop_group,
+)
 from nare.transport import (
     EFFORTS,
     Transport,
@@ -1340,6 +1347,16 @@ def add_run_flags(parser: argparse.ArgumentParser) -> None:
         ),
     )
     parser.add_argument(
+        "--bash-max-timeout",
+        type=int,
+        metavar="SECONDS",
+        default=os.environ.get("NARE_BASH_MAX_TIMEOUT", BASH_MAX_TIMEOUT_DEFAULT),
+        help=(
+            f"maximum duration of a bash call (default {BASH_MAX_TIMEOUT_DEFAULT}s, "
+            "env NARE_BASH_MAX_TIMEOUT)"
+        ),
+    )
+    parser.add_argument(
         "--bash-sandbox",
         action="store_true",
         help=(
@@ -1635,6 +1652,7 @@ def policy_from_args(args: argparse.Namespace) -> Policy:
         extra_roots=extra_roots,
         pending=unresolved_names,
         bash_credentials=args.bash_credentials,
+        bash_max_timeout=args.bash_max_timeout,
         stale_check=not args.no_stale_check,
         bash_allow=frozenset(args.bash_allow),
         bash_deny=frozenset(args.bash_deny),

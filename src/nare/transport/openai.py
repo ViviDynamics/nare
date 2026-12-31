@@ -69,8 +69,9 @@ def stop_reason_from(raw: str | None) -> StopReason:
     """
     if raw in _STOP_REASONS:
         return _STOP_REASONS[raw]
-    if raw is not None:
-        log.warning("unknown finish_reason %r; reporting end_turn", raw)
+    if raw is None:
+        raise StreamDropped("incomplete model reply: finish reason missing")
+    log.warning("unknown finish_reason %r; reporting end_turn", raw)
     return "end_turn"
 
 
@@ -733,10 +734,10 @@ class OpenAITransport:
                 looped = degenerate("".join(text)) or degenerate("".join(reasoning))
             if not looped:
                 if not done or finish is None or usage is None:
-                    # No final marker is a connection that ended mid-response,
-                    # which resending can cure; a finished stream that lacks
-                    # the rest is the server's shape, which it cannot.
-                    failure = StreamDropped if not done else RuntimeError
+                    # Usage alone can be missing on a complete response.
+                    failure = (
+                        StreamDropped if not done or finish is None else RuntimeError
+                    )
                     raise failure(
                         "incomplete model stream: "
                         "final marker, stop reason or usage missing"
@@ -756,7 +757,9 @@ class OpenAITransport:
                 else [calls[i] for i in sorted(calls)],
             }
             reply_data = {
-                "choices": [{"message": message, "finish_reason": finish}],
+                "choices": [
+                    {"message": message, "finish_reason": "stop" if looped else finish}
+                ],
                 "usage": usage,
             }
             if response_schema is not None and response_mode == "tool_call":
@@ -792,7 +795,7 @@ class OpenAITransport:
         status = response.status_code
         hint = CACHE_BREAKPOINTS_HINT if self.cache_breakpoints and status < 500 else ""
         code = None
-        if status in (400, 422):
+        if status in (400, 422, 429):
             try:
                 body = response.json()
             except (ValueError, RecursionError):
@@ -804,7 +807,7 @@ class OpenAITransport:
             f"chat completion failed with HTTP {status}: {error_body(response)}{hint}",
             status_code=status,
             code=code if isinstance(code, str) else None,
-            retry_after=response.headers.get("retry-after"),
+            headers=response.headers,
         )
 
     def _reply(

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping
 from contextlib import aclosing
 from typing import Any, Self
 from urllib.parse import quote
@@ -64,9 +65,15 @@ class VanikError(ProviderStatusError):
         code: str,
         retriable: bool,
         retry_after: str | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> None:
-        super().__init__(message, status_code=status_code, retry_after=retry_after)
-        self.code = code
+        super().__init__(
+            message,
+            status_code=status_code,
+            retry_after=retry_after,
+            code=code,
+            headers=headers,
+        )
         self.retriable = retriable
         self.capacity_marker = (
             code
@@ -314,5 +321,5 @@ class VanikTransport(OpenAITransport):
             status_code=status,
             code=found["code"],
             retriable=found.get("retriable") is True,
-            retry_after=response.headers.get("retry-after"),
+            headers=response.headers,
         )

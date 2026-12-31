@@ -201,6 +201,8 @@ def describe() -> dict[str, Any]:
     )
     from nare.session import Status
     from nare.tools import (
+        BASH_MAX_TIMEOUT_DEFAULT,
+        BASH_TIMEOUT_DEFAULT,
         EVIDENCE_TOOLS,
         LIST_LIMIT,
         MATCH_WIDTH,
@@ -234,6 +236,16 @@ def describe() -> dict[str, Any]:
         # availability is this machine's, not the build's, so a caller reads it
         # before it asks for the sandbox.
         "bash_sandbox": _bash_sandbox_contract(),
+        "bash_max_timeout": {
+            "flag": "--bash-max-timeout",
+            "env": "NARE_BASH_MAX_TIMEOUT",
+            "policy_field": "bash_max_timeout",
+            "default": BASH_MAX_TIMEOUT_DEFAULT,
+            "call_default": BASH_TIMEOUT_DEFAULT,
+            "minimum": 1,
+            "unit": "seconds",
+            "above_maximum": "clamp",
+        },
         "navigation": {
             "tools": sorted(NAVIGATION_TOOLS),
             "max_output": MAX_TOOL_OUTPUT,
@@ -793,7 +805,7 @@ def describe() -> dict[str, Any]:
         # (non-null) only on a run that ended `error` with a null stop_reason
         # on a provider request; null after nare's own failure.
         "provider_failure": {
-            "reasons": [*get_args(TransientReason), None],
+            "reasons": [*get_args(TransientReason), "quota", None],
             "fields": list(FAILURE_FIELDS),
             "providers": ["anthropic", "bedrock", "openai", *VANIK],
             "event": "error",
