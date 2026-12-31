@@ -1655,9 +1655,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
 ]
 
+
+@dataclass(frozen=True)
+class CallApproval:
+    """An editor needs the call id before dispatch to pair a prompt with its result."""
+
+    decide: Callable[[ToolCall], Awaitable[bool]]
+
+
 # Async so a person can answer: the TUI's approver awaits a key press. A str
 # is a denial with the person's reason, which the model reads.
 Approve = Callable[[str, dict[str, Any]], bool | str | Awaitable[bool | str]]
+Approval = Approve | CallApproval
 
 
 def approve_all(tool: str, args: dict[str, Any]) -> bool:
@@ -2127,7 +2136,7 @@ def root_replaced_refusal(replaced: str) -> str:
 async def dispatch(
     call: ToolCall,
     policy: Policy,
-    approve: Approve = approve_all,
+    approve: Approval = approve_all,
     *,
     left_running: Callable[[int, str], None] | None = None,
     evidence: Callable[[Evidence], None] | None = None,
@@ -2238,6 +2247,8 @@ async def dispatch(
         # leave the transcript with a tool_use and no tool_result.
         if ruled == "allow":
             approved: object = True
+        elif isinstance(approve, CallApproval):
+            approved = approve.decide(call)
         else:
             approved = approve(call.name, call.args)
         if inspect.isawaitable(approved):

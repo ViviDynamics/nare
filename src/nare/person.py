@@ -46,7 +46,7 @@ from nare.session import (
 from nare.transport import Transport
 
 # The first word that keeps meaning a subcommand. Anything else is a task.
-SUBCOMMANDS = ("doctor", "run", "tui", "contract", "redact", "mcp")
+SUBCOMMANDS = ("acp", "doctor", "run", "tui", "contract", "redact", "mcp")
 # The person-facing commands this module answers, in Codex's spelling.
 SESSION_COMMANDS = ("sessions", "resume", "fork")
 AUTH_COMMANDS = ("auth", "login", "logout")
@@ -102,6 +102,7 @@ Start here:
   -c, -r <id>         continue the newest session here, or the one named;
                       --fork-session writes the continuation as a new one
   sessions            nare sessions: this directory's saved sessions
+  acp                 run as a local Agent Client Protocol provider for editors
   doctor              probe a model with small live requests
   auth                nare auth login|status|logout: store a key once
                       (also nare login, nare logout)

@@ -20,6 +20,8 @@ dependencies = [
 # The terminal UI. Optional so the base install, the container image and the
 # bench images stay free of it.
 tui = ["textual>=8.2,<9"]
+# Local Agent Client Protocol servers such as T3 Code launch this entry point.
+acp = ["agent-client-protocol>=1.2,<2"]
 # Claude on Amazon Bedrock. The SDK's Bedrock client signs requests through
 # botocore and decodes Bedrock's event streams with it, so the extra is what
 # that needs. The base install does not carry it.
@@ -29,7 +31,7 @@ bedrock = ["anthropic[bedrock]>=1.6"]
 nare = "nare.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff>=0.6", "mypy>=1.11", "textual>=8.2,<9", "anthropic[bedrock]>=1.6"]
+dev = ["agent-client-protocol>=1.2,<2", "pytest>=8", "pytest-asyncio>=0.24", "ruff>=0.6", "mypy>=1.11", "textual>=8.2,<9", "anthropic[bedrock]>=1.6"]
 
 # The version comes from the git tag the release workflow minted, so a wheel's
 # metadata cannot drift from the release it was built at. A caller pins that

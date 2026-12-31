@@ -84,7 +84,7 @@ from nare.session import (
 from nare.tool_outcomes import UNKNOWN_EFFECT, ToolOutcome
 from nare.tools import (
     READ_ONLY_TOOLS,
-    Approve,
+    Approval,
     Policy,
     approve_all,
     dispatch,
@@ -1900,7 +1900,7 @@ async def _summarize(
 async def step(
     s: Session,
     transport: Transport,
-    approve: Approve,
+    approve: Approval,
     policy: Policy,
     schema: dict[str, Any] | None = None,
     context_window: int = 32000,
@@ -2706,7 +2706,7 @@ async def step(
 async def _live_step(
     s: Session,
     transport: Transport,
-    approve: Approve,
+    approve: Approval,
     policy: Policy,
     schema: dict[str, Any] | None,
     window: int,
@@ -2961,7 +2961,7 @@ async def _run(
     adaptive_effort: bool = False,
     escalation: Transport | None = None,
     escalation_prices: Prices | None = None,
-    approve: Approve = approve_all,
+    approve: Approval = approve_all,
     policy: Policy | None = None,
     schema: dict[str, Any] | None = None,
     max_turns: int = MAX_TURNS_DEFAULT,
@@ -3333,7 +3333,7 @@ async def run(
     adaptive_effort: bool = False,
     escalation: Transport | None = None,
     escalation_prices: Prices | None = None,
-    approve: Approve | None = None,
+    approve: Approval | None = None,
     policy: Policy | None = None,
     schema: dict[str, Any] | None = None,
     max_turns: int = MAX_TURNS_DEFAULT,

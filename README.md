@@ -130,7 +130,7 @@ names, and `--no-deps` keeps the wheel from pulling anything the file does not
 list. `UV_PYTHON_DOWNLOADS=never` keeps uv on the base image's Python rather
 than downloading one. The release workflow installs these two files this way,
 on Python 3.12 and 3.14, before it pushes the image, and again from the
-published image after. The `tui` and `bedrock` extras are not in the file; a
+published image after. The `tui`, `acp` and `bedrock` extras are not in the file; a
 caller that needs one adds its packages with their own hashes.
 
 ## Providers
@@ -608,6 +608,31 @@ results and verifier feedback.
 
 The switch only happens after two failed checks, if a repair still fits
 the run's limits. The JSON result shows each [routing decision](docs/contract.md#adaptive-effort-and-escalation).
+
+## T3 Code
+
+T3 Code can launch Nare as a [local ACP provider](https://github.com/pingdotgg/t3code/blob/main/docs/user/providers-acp.md).
+From this checkout, install both interfaces and sign in once.
+
+    uv tool install --python 3.12 "nare[tui,acp] @ file://$PWD"
+    nare auth login --provider vanik-staging
+    command -v nare
+
+In T3 Code's provider settings choose **Run a local command**. Name it
+**Nare**, use the absolute path printed above as the executable, and set
+the arguments to `acp --provider vanik-staging`. For production, use
+`vanik` in both commands. Keep credentials in Nare. Pick Nare and
+**glm-5.3-flash** in a new thread. Start in supervised mode to review
+commands and edits. Other T3 permission modes may answer requests for you.
+
+`nare acp` speaks ACP v1 on stdio. Each editor session uses the workspace
+sent by the client and saves to `NARE_HOME/sessions/acp-<id>.json`.
+Nare supports streaming text, file links and embedded text, tool activity,
+one-time approvals, cancellation, and reload in the same workspace. Pass
+`--model-option NAME` for each additional model to offer on the same
+provider. The editor can supply stdio and HTTP MCP servers. Image and audio
+attachments, extra workspace folders and custom ACP system prompts are
+unsupported. Installing only the base package keeps the SDK optional.
 
 ## Terminal UI
 
