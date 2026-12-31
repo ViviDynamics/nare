@@ -125,8 +125,9 @@ async def test_prompt_to_done(tmp_path: Path) -> None:
         assert "> say hi" in shown(app)
         assert "all done" in shown(app)
         status = text_of(app, "#status")
-        assert "fake · turn 1/50 · 15 tok total" in status
-        assert status.endswith("done")
+        assert "fake" in text_of(app, "#workspace")
+        assert "turn 1/50" in status and "15 tok total" in status
+        assert status.startswith("done")
         assert app.query_one(Input).disabled is False
     saved = json.loads((tmp_path / "s.json").read_text())
     assert saved["status"] == "done"
@@ -732,9 +733,10 @@ async def test_the_status_bar_hints_the_keys_when_idle(tmp_path: Path) -> None:
     async with app.run_test() as pilot:
         await pilot.pause()
         assert app.run_state == "idle"
-        assert text_of(app, "#status").endswith(
-            "enter send · esc interrupt · pgup scroll · ctrl+q quit"
-        )
+        status = text_of(app, "#status")
+        assert status.startswith("ready")
+        for hint in ("F1 help", "Enter send", "Ctrl+G compose", "Ctrl+Q quit"):
+            assert hint in status
 
 
 async def test_ctrl_v_does_not_paste_a_stale_clipboard(tmp_path: Path) -> None:
@@ -934,12 +936,16 @@ async def test_attach_polling_stops_with_its_screen(tmp_path: Path) -> None:
         await asyncio.sleep(0.05)  # about fifty ticks at this interval
 
 
-async def test_the_first_line_names_model_root_and_session(tmp_path: Path) -> None:
+async def test_workspace_header_and_session_details(tmp_path: Path) -> None:
     app = make(tmp_path, FakeProvider([]))
-    async with app.run_test():
+    async with app.run_test(size=(120, 24)) as pilot:
         first = str(app.query(Static).first().content)
-    assert first.startswith("nare ")
-    assert f"fake · root {tmp_path} · session {tmp_path / 's.json'}" in first
+        assert first.startswith("nare ") and "fake" in first
+        assert tmp_path.name in first and str(tmp_path) not in first
+        await pilot.press("f1")
+        details = str(app.screen.query_one("#session-detail", Static).content)
+        assert "fake" in details and f"Workspace   {tmp_path}" in details
+        assert f"Session     {tmp_path / 's.json'}" in details
 
 
 async def test_a_session_file_inside_the_project_warns(

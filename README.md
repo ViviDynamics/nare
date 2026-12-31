@@ -644,6 +644,15 @@ session). `edit` and `write` show a diff first. `read`, `list`, `search` and `as
 
     nare tui "add a docstring to foo() in bar.py" --root .
 
+The header shows the workspace, provider and model. **F1** opens full
+paths, usage and shortcuts. With an empty prompt, **F2** drafts a review
+request and **F3** drafts a project overview. Edit either before sending.
+**↑** and **↓** recall single-line prompts
+from this session and restore the draft when you return to the bottom.
+**Ctrl-G** opens a multiline editor. Pasting multiple lines opens it too.
+Use **Ctrl-S** to send or **Esc** to keep the original draft. **Ctrl-End**
+returns to the live response while you are reading earlier messages.
+
 **Esc** or **Ctrl-C** stops the current turn without losing the session; type
 a follow-up to keep going. When nare asks a question, the answer is the next
 thing you type. **Ctrl-Q** quits and leaves the last answer and a
@@ -669,7 +678,8 @@ says so.
 
 `nare tui --resume` with no path lists the saved sessions that started in the
 current directory, newest first, with the first prompt, when each last changed,
-its status and its turns. It lists sessions from `~/.nare/sessions`, from this
+its status and its turns. Type to filter by prompt, status or session ID.
+Arrow keys move through the matches. It lists sessions from `~/.nare/sessions`, from this
 directory's folder in the store, and from the folder used before them (see below). Enter resumes one and saves back to its file;
 Esc starts nothing. `nare run --resume` needs the path and lists the candidates
 when it is missing.
