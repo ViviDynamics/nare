@@ -32,6 +32,7 @@ from nare.repetition import RepetitionWatch, degenerate, looping
 from nare.schema import DuplicateKeyError, loads_unique
 from nare.session import Message, Usage
 from nare.transport import (
+    RETRY_STATUSES,
     Delta,
     Effort,
     ModelMetadata,
@@ -42,7 +43,9 @@ from nare.transport import (
     StreamDropped,
     ToolCall,
     checked_timeout,
+    quota_message,
     reported_cost,
+    retry_delay,
     usage_cost,
 )
 
@@ -50,6 +53,41 @@ log = logging.getLogger(__name__)
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_TIMEOUT = 600.0
+
+
+_STREAM_RETRY_CODES = frozenset(str(status) for status in RETRY_STATUSES) | {
+    "overloaded_error",
+    "rate_limit_error",
+    "rate_limit_exceeded",
+    "timeout_error",
+}
+# Some proxies use the same 500 for a stalled upstream and a translation
+# failure. Accept an affirmative sentence, never a substring of "not safe".
+_SAFE_RETRY = re.compile(
+    r"(?:^|[.!?]\s+)(?:retrying is safe|(?:it is |this is )?safe to retry)"
+    r"""[.!'"]*\s*$""",
+    re.IGNORECASE,
+)
+
+
+def _retryable_frame(error: dict[str, Any]) -> bool:
+    """Decide from the frame itself. The HTTP request already succeeded."""
+    code = error.get("code")
+    if type(code) is int:
+        code = str(code)
+    kind = error.get("type")
+    message = error.get("message")
+    hints = (error.get("retriable"), error.get("retryable"))
+    if any(h is False for h in hints) or quota_message(code, kind, message):
+        return False
+    if isinstance(code, str) and code.isdecimal() and code != "500":
+        return code in _STREAM_RETRY_CODES
+    if any(isinstance(v, str) and v in _STREAM_RETRY_CODES for v in (code, kind)):
+        return True
+    return code == "500" and (
+        any(h is True for h in hints)
+        or (isinstance(message, str) and _SAFE_RETRY.search(message) is not None)
+    )
 
 
 _STOP_REASONS: dict[str, StopReason] = {
@@ -650,6 +688,9 @@ class OpenAITransport:
             forced_answer = response_schema is not None and response_mode == "tool_call"
             malformed_answer = False
             data: list[str] = []
+            retry_allowed = (
+                response.headers.get("x-should-retry", "").strip().lower() != "false"
+            )
             # The SSE event name, which a server may set for an error frame.
             event: str | None = None
             async for line in response.aiter_lines():
@@ -669,8 +710,26 @@ class OpenAITransport:
                     done = True
                     break
                 raw = json.loads(frame)
-                frame_error = self._frame_failure(frame_event, raw)
+                # Text and reasoning have already been yielded. Tool fragments
+                # stay local until a complete reply and can be discarded.
+                frame_error = self._frame_failure(
+                    frame_event,
+                    raw,
+                    can_retry=retry_allowed and not (text or reasoning),
+                )
                 if frame_error is not None:
+                    # An interim usage snapshot can be the only evidence of
+                    # billable work. It is not a final receipt.
+                    if (
+                        usage_from(usage).total_tokens
+                        or usage_from(raw.get("usage")).total_tokens
+                    ):
+                        clock.token()
+                    if isinstance(frame_error, StreamDropped):
+                        frame_error.retry_after = retry_delay(
+                            response.headers.get("retry-after"),
+                            response.headers.get("retry-after-ms"),
+                        )
                     raise frame_error
                 if raw.get("usage") is not None:
                     usage = raw["usage"]
@@ -779,13 +838,19 @@ class OpenAITransport:
         yield reply
 
     def _frame_failure(
-        self, event: str | None, raw: dict[str, Any]
+        self, event: str | None, raw: dict[str, Any], *, can_retry: bool
     ) -> Exception | None:
         """The error a stream frame carries, or None for a frame of the reply.
         `event` is the frame's SSE event name, when the server gave one."""
-        if raw.get("error"):
-            return RuntimeError(f"stream provider error: {raw['error']}")
-        return None
+        error = raw.get("error")
+        if not error:
+            if event != "error":
+                return None
+            error = raw
+        message = f"stream provider error: {error}"
+        if can_retry and isinstance(error, dict) and _retryable_frame(error):
+            return StreamDropped(message)
+        return RuntimeError(message)
 
     def _failure(self, response: httpx2.Response) -> ProviderStatusError:
         """The proxy's own reason, plus the option to turn off when the

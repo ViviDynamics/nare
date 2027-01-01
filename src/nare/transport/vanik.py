@@ -280,7 +280,7 @@ class VanikTransport(OpenAITransport):
         raise RuntimeError("stream ended without a reply")
 
     def _frame_failure(
-        self, event: str | None, raw: dict[str, Any]
+        self, event: str | None, raw: dict[str, Any], *, can_retry: bool
     ) -> Exception | None:
         """An `event: error` frame, or a frame that is an envelope rather than
         a chunk, ends the stream with Vanik's reason."""
@@ -288,7 +288,7 @@ class VanikTransport(OpenAITransport):
             raw if "choices" not in raw and isinstance(raw.get("code"), str) else None
         )
         if found is None and event != "error":
-            return super()._frame_failure(event, raw)
+            return super()._frame_failure(event, raw, can_retry=can_retry)
         if found is None:
             return VanikStreamError(
                 f"{self.provider} stream error: {json.dumps(raw)}",

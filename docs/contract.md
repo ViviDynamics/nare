@@ -3256,6 +3256,7 @@ constrained. Transient means:
 | Read, write, connect or pool timeout | `timeout` |
 | Connect error, connection reset or closed mid-response | `connection` |
 | A stream missing its completion marker or any reply missing its finish reason | `stream` |
+| openai rail, a transient error frame before the first text or reasoning delta | `stream` |
 | HTTP 429, 502, 503, 504, 524, 529 | `status` |
 | anthropic and bedrock rails: HTTP 500, which is Anthropic's `api_error` | `status` |
 | anthropic and bedrock rails: an `overloaded_error` sent mid-stream | `overloaded` |
@@ -3275,6 +3276,19 @@ Other HTTP errors are permanent by default, including 400, 401, 403, 404
 and 422. On the openai rail this also includes 500, since a proxy can use
 it for a translation failure. A completed stream missing its final usage
 also ends the run, as does an unclassified openai stream error frame.
+
+The openai rail reads both `{"error": {...}}` and SSE `event: error` frames.
+It recognizes the retryable status codes above as numbers or strings, plus
+`overloaded_error`, `rate_limit_error`, `rate_limit_exceeded` and `timeout_error`
+in the code or type. A frame with code `500` needs a recognized type, a
+true `retriable` or `retryable` flag, or an explicit assurance such as
+“Retrying is safe” at the end of the message. Billing errors and explicit
+retry vetoes stop the request. A frame code never becomes an HTTP status.
+
+Once the transport has yielded text or reasoning, an openai error frame
+ends the request so a resend cannot replay that output. The transport
+discards unfinished tool calls. Partial tool arguments or a nonzero usage
+snapshot still mark usage incomplete, so a USD budget prevents a resend.
 
 On the vanik rails Vanik's error envelope, `{"code", "message", "retriable",
 "details"}`, has the last word: a response or stream error frame that says
@@ -3353,7 +3367,7 @@ gateway failure or a connection that never opened without reading `error`:
 | Field | Meaning |
 | --- | --- |
 | `retry_after_ms` | Delay the provider requested in milliseconds, when valid, even if it exceeds the budget or the request cannot be retried |
-| `reason` | `quota` for billing or balance failures, or `status`, `timeout`, `connection`, `stream` or `overloaded`, named as the retry table above names them, or null for a failure nothing names (a response that finished but is malformed or incomplete, an error frame inside an openai-rail stream) |
+| `reason` | `quota` for billing or balance failures, or `status`, `timeout`, `connection`, `stream` or `overloaded`, named as the retry table above names them, or null for a failure nothing names (a response that finished but is malformed or incomplete, an unclassified stream error frame) |
 | `status` | The HTTP error status (400 to 599) the provider answered with, or null when no error status arrived: a timeout, a connection that never opened or closed early, a dropped stream |
 | `transient` | Whether the retry rule called the failure transient. True on a model request means the retry budget ran out (or was 0); false means it ended the run on the first attempt |
 | `constrained` | Whether the failed request was a schema-constrained answer turn (see [Schema-constrained answers](#schema-constrained-answers)), so a 400 or 422 there is likely the backend refusing the constraint or answer encoding |

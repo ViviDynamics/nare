@@ -338,6 +338,8 @@ def declared_concurrency(transport: object) -> int | None:
 class StreamDropped(RuntimeError):
     """A streamed response ended before its completion marker arrived."""
 
+    retry_after: float | None = None
+
 
 def checked_timeout(value: float | None) -> float | None:
     """A request timeout in seconds: positive and finite, or None."""
@@ -386,13 +388,18 @@ def _header(exc: BaseException, name: str) -> str | None:
 
 
 def _retry_after(exc: BaseException) -> float | None:
-    ms = _header(exc, "retry-after-ms")
+    raw = getattr(exc, "retry_after", None)
+    return retry_delay(
+        raw if isinstance(raw, str) else _header(exc, "retry-after"),
+        _header(exc, "retry-after-ms"),
+    )
+
+
+def retry_delay(seconds: str | None, ms: str | None) -> float | None:
+    """Prefer a valid millisecond hint, even on an HTTP 200 stream."""
     if ms and (delay := _delay_number(ms)) is not None:
         return delay / 1000
-    raw = getattr(exc, "retry_after", None)
-    return retry_after_seconds(
-        raw if isinstance(raw, str) else _header(exc, "retry-after")
-    )
+    return retry_after_seconds(seconds)
 
 
 def _retry_hint(exc: BaseException) -> str:
@@ -427,6 +434,11 @@ def _quota(exc: BaseException, status: int | None) -> bool:
         parts.extend(body.get(key) for key in ("code", "type", "message"))
     else:
         parts.append(str(exc))
+    return quota_message(*parts)
+
+
+def quota_message(*parts: object) -> bool:
+    """Billing signals shared by HTTP errors and in-band stream errors."""
     text = " ".join(p for p in parts if isinstance(p, str)).lower()
     text = text.replace("_", " ").replace("-", " ")
     return any(marker in text for marker in _QUOTA_MARKERS)
@@ -439,6 +451,8 @@ def transient(exc: BaseException, *, retry_500: bool = False) -> Transient | Non
         kind = _kind(current)
         if kind is not None:
             reason, status = kind
+            if isinstance(current, StreamDropped):
+                return Transient("stream", retry_after=current.retry_after)
             if reason != "status":
                 return Transient(reason)
             hint = _retry_hint(current)
