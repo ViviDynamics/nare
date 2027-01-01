@@ -531,6 +531,156 @@ async def test_a_streamed_turn_is_retried_after_its_partial_text() -> None:
     assert texts == ["on it ", "retry", "on it "]
 
 
+async def test_openai_resends_a_proxy_stall_without_replaying_a_turn() -> None:
+    requests: list[bytes] = []
+    stalled = Bytes(
+        [
+            b": keepalive\n\n",
+            sse({"choices": [{"delta": {"role": "assistant"}}]}),
+            sse(
+                {
+                    "error": {
+                        "code": "500",
+                        "type": None,
+                        "message": 'Proxy: "Idle timeout. Retrying is safe"',
+                    }
+                }
+            ),
+        ]
+    )
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request.content)
+        body = stalled if len(requests) == 1 else Bytes(openai_chunks())
+        return httpx2.Response(200, stream=body)
+
+    sleeps = Sleeps()
+    session, events = await drive(
+        _rail("openai", handler, streaming=True), RetryPolicy(retries=2, sleep=sleeps)
+    )
+    assert session.status == "done"
+    assert session.turns == 1 and session.retries == 1
+    assert stalled.closed and len(requests) == 2 and requests[0] == requests[1]
+    assert sleeps.waits == [2.0]
+    assert [(r["reason"], r["status"]) for r in retry_events(events)] == [
+        ("stream", None)
+    ]
+    assert session.usage.total_tokens == 15
+    assert [e.text for e in events if e.type == "output"] == ["hello world"]
+
+
+async def test_openai_false_error_field_does_not_interrupt_a_reply() -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        frames = [sse({"error": False, "choices": []}), *openai_chunks()]
+        return httpx2.Response(200, stream=Bytes(frames))
+
+    reply = await _rail("openai", handler, streaming=True).turn(HELLO, [])
+    assert reply.content[-1]["text"] == "hello world"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"code": 503},
+        {"code": "429", "type": "rate_limit_error"},
+        {"type": "overloaded_error"},
+        {"code": "rate_limit_exceeded"},
+        {"code": "500", "type": "timeout_error"},
+        {"code": 500, "retriable": True},
+        {"code": 500, "message": "Upstream disconnected. Safe to retry."},
+    ],
+)
+async def test_openai_stream_errors_spend_only_the_request_budget(
+    error: dict[str, Any],
+) -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=sse({"error": error}))
+
+    sleeps = Sleeps()
+    session, events = await drive(
+        _rail("openai", handler, streaming=True), RetryPolicy(retries=2, sleep=sleeps)
+    )
+    assert sleeps.waits == [2, 4]
+    assert session.status == "error" and session.turns == 0
+    assert session.retries == len(retry_events(events)) == 2
+    assert session.failure == {
+        "reason": "stream",
+        "status": None,  # The HTTP request succeeded.
+        "transient": True,
+        "attempts": 3,
+        "constrained": False,
+    }
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"code": 500},
+        {"code": "500", "message": "Translation failed. Not safe to retry."},
+        {"code": "500", "message": "Retrying is safe", "retriable": False},
+        {"code": "429", "type": "insufficient_quota"},
+        {"code": 429, "message": "Insufficient credits"},
+        {"code": 401, "message": "Retrying is safe"},
+        {"code": 503, "retryable": False},
+        {"code": [], "type": {}},
+        {"message": "unknown failure"},
+        "unknown failure",
+    ],
+)
+async def test_openai_permanent_or_unknown_frames_stop_the_stream(error: Any) -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=sse({"error": error}))
+
+    session, events = await drive(
+        _rail("openai", handler, streaming=True), RetryPolicy(sleep=Sleeps())
+    )
+    assert session.status == "error" and session.retries == 0
+    assert session.error and "stream provider error" in session.error
+    assert not retry_events(events)
+
+
+@pytest.mark.parametrize("kind", ["content", "reasoning_content"])
+async def test_openai_error_frame_never_replays_live_output(kind: str) -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        chunk = sse({"choices": [{"delta": {kind: "partial "}}]})
+        return httpx2.Response(200, content=chunk + sse({"error": {"code": "502"}}))
+
+    session, events = await drive(
+        _rail("openai", handler, streaming=True), RetryPolicy(sleep=Sleeps())
+    )
+    assert session.status == "error" and session.retries == session.turns == 0
+    assert [e.text for e in events if e.text == "partial "] == ["partial "]
+    assert session.usage.incomplete and session.usage.cost is None
+    assert [m.role for m in session.messages] == ["user"]
+
+
+@pytest.mark.parametrize(
+    ("code", "headers", "expected", "delay_ms"),
+    [
+        ("504", {}, [2.0], None),
+        ("403", {}, [], None),
+        ("503", {"x-should-retry": "false"}, [], None),
+        ("429", {"retry-after-ms": "4300", "retry-after": "90"}, [4.3], 4300),
+        ("429", {"retry-after": "90"}, [], 90000),
+    ],
+)
+async def test_openai_named_error_event_is_not_a_missing_marker(
+    code: str, headers: dict[str, str], expected: list[float], delay_ms: int | None
+) -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200, headers=headers, content=sse({"code": code}, "error")
+        )
+
+    sleeps = Sleeps()
+    session, _ = await drive(
+        _rail("openai", handler, streaming=True), RetryPolicy(retries=1, sleep=sleeps)
+    )
+    assert session.error and "stream provider error" in session.error
+    assert sleeps.waits == expected
+    assert session.failure and session.failure.get("retry_after_ms") == delay_ms
+
+
 SCHEMA = {
     "type": "object",
     "properties": {"ok": {"type": "boolean"}},

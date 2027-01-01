@@ -617,6 +617,40 @@ async def test_interrupted_stream_has_no_final_receipt(
         assert session.usage.known_cost == pytest.approx(0.000028)
 
 
+@pytest.mark.parametrize("limited", [True, False])
+@pytest.mark.parametrize("partial", [tool_delta(0, "read", '{"path":"'), OPENAI_USAGE])
+async def test_error_frame_after_hidden_output_keeps_usage_incomplete(
+    limited: bool,
+    partial: bytes,
+) -> None:
+    from nare.accounting import Prices
+    from nare.loop import RetryPolicy
+    from test_retry import Sleeps, drive
+
+    failed = Counted([partial, sse({"error": {"code": "504"}})])
+    success = Counted(
+        [openai_delta("answer", finish="stop"), OPENAI_USAGE, OPENAI_DONE]
+    )
+    replies = [failed, success]
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, stream=replies.pop(0))
+
+    session, events = await drive(
+        openai_transport(handler, streaming=True),
+        RetryPolicy(retries=1, sleep=Sleeps()),
+        prices=Prices(1, 2),
+        budget_usd=1 if limited else None,
+    )
+    assert failed.closed and session.usage.incomplete and session.usage.cost is None
+    assert not any(e.type == "tool_use" for e in events)
+    if limited:
+        assert session.retries == 0 and session.status == "error" and not success.pulled
+    else:
+        assert session.retries == 1 and session.status == "done" and success.closed
+        assert session.usage.known_cost == pytest.approx(0.000028)
+
+
 async def test_dropped_anthropic_tool_call_counts_as_unpriced_generation() -> None:
     from nare.loop import RetryPolicy
     from test_retry import Sleeps
