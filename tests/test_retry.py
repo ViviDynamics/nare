@@ -542,7 +542,7 @@ async def test_openai_resends_a_proxy_stall_without_replaying_a_turn() -> None:
                     "error": {
                         "code": "500",
                         "type": None,
-                        "message": 'Connection failed: "Idle timeout. Retrying is safe"',
+                        "message": 'Proxy: "Idle timeout. Retrying is safe"',
                     }
                 }
             ),
