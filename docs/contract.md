@@ -3239,6 +3239,28 @@ both streaming rails emit progress before finalization and survive a 0.75-second
 withheld completion with heartbeats. This is conditional traffic evidence, not
 an assurance about every model/proxy combination.
 
+## Vanik routing
+
+For `vanik` and `vanik-staging`, chat completions send `X-ELM-Direct: allow`.
+The API can respond with one HTTP 307 and an absolute HTTPS `Location`.
+Nare sends the original POST bytes to that address without the API key,
+API cookies or API signing hooks. The address carries a one-time ticket.
+Nare keeps it out of logs, events and saved sessions. Model discovery
+continues to use the API.
+
+For a private serving host CA, set `NARE_VANIK_DIRECT_CA_FILE` to a PEM
+file. In Python, the `direct_ca_file` argument to `make_transport` or
+`VanikTransport` takes precedence. The extra CA applies only to the
+serving connection. Certificate and hostname verification stay enabled.
+
+If the host connection fails before Nare sends the body, and time remains,
+Nare sends the same bytes once through the API with `X-ELM-Direct: deny`.
+The redirect and fallback use the remaining request timeout for connection
+setup. They count as routing within one model attempt, so they do not use
+the model retry budget or emit a retry event. An invalid redirect, TLS
+failure, second redirect, host response error, broken direct stream or
+failed fallback ends the call. Nare never reuses the ticket.
+
 ## Provider retries and the request timeout
 
 ```sh

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 from pathlib import Path
@@ -12,13 +11,19 @@ import pytest
 
 from nare.loop import CapacityQueue, RetryPolicy, run
 from nare.session import new_session, save
+from nare.transport import vanik_direct
 from nare.transport.vanik import STAGING_BASE_URL, VanikTransport
 from test_retry import Sleeps
-from test_vanik_transport import HELLO, KEY, answer_stream, error_frame
+from test_vanik_transport import HELLO, KEY, answer_stream, chunk, error_frame, sse
 
 API = f"{STAGING_BASE_URL}/chat/completions"
 PASS = "synthetic-single-use-pass"
 HOST = f"https://worker.example:6063/chat?ticket={PASS}&version=1"
+
+
+@pytest.fixture(autouse=True)
+def no_private_ca(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NARE_VANIK_DIRECT_CA_FILE", raising=False)
 
 
 def redirect(target: str = HOST) -> httpx2.Response:
@@ -89,6 +94,29 @@ async def test_one_https_post_keeps_bytes_and_leaves_the_key_at_the_api(
     assert PASS not in saved.read_text() + repr(events) + caplog.text
 
 
+async def test_api_signing_hooks_do_not_run_on_the_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    route = Route(redirect(), answer_stream())
+
+    async def sign(request: httpx2.Request) -> None:
+        request.headers["authorization"] = f"Bearer {KEY}"
+
+    monkeypatch.setattr(
+        vanik_direct,
+        "_host_client",
+        lambda ca: httpx2.AsyncClient(transport=httpx2.MockTransport(route)),
+    )
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(route), event_hooks={"request": [sign]}
+    ) as client:
+        rail = VanikTransport(model="m", api_key=KEY, http_client=client)
+        await rail.turn(HELLO, [])
+    api, host = route.posts
+    assert api.headers["authorization"] == f"Bearer {KEY}"
+    assert "authorization" not in host.headers
+
+
 @pytest.mark.parametrize(
     "target",
     [
@@ -100,6 +128,8 @@ async def test_one_https_post_keeps_bytes_and_leaves_the_key_at_the_api(
         f"https://user@worker.example/{PASS}",
         f"https://worker.example:{PASS}/",
         f"https://worker.example/#{PASS}",
+        f"https://[broken/{PASS}",
+        f"https://worker.example:0/{PASS}",
     ],
 )
 async def test_invalid_redirect_is_terminal_before_a_second_post(
@@ -110,6 +140,22 @@ async def test_invalid_redirect_is_terminal_before_a_second_post(
         await route.transport().turn(HELLO, [])
     assert len(route.posts) == 1
     assert PASS not in str(caught.value)
+
+
+async def test_an_ambiguous_location_is_never_followed() -> None:
+    response = httpx2.Response(307, headers=[("Location", HOST), ("Location", HOST)])
+    route = Route(response, answer_stream())
+    with pytest.raises(RuntimeError, match="redirect"):
+        await route.transport().turn(HELLO, [])
+    assert len(route.posts) == 1
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 308])
+async def test_only_a_307_can_route_chat(status: int) -> None:
+    route = Route(httpx2.Response(status, headers={"location": HOST}), answer_stream())
+    with pytest.raises(RuntimeError, match="redirect"):
+        await route.transport().turn(HELLO, [])
+    assert len(route.posts) == 1
 
 
 @pytest.mark.parametrize("failure", [httpx2.ConnectError, httpx2.ConnectTimeout])
@@ -143,6 +189,10 @@ async def test_only_connect_failure_falls_back_through_api_once(
         httpx2.ReadTimeout(HOST),
         httpx2.WriteError(HOST),
         httpx2.Response(200, content=error_frame(HOST, retriable=True)),
+        httpx2.Response(
+            200,
+            content=sse(chunk(content="partial")) + error_frame(HOST, retriable=True),
+        ),
         httpx2.Response(200, content=b": incomplete\n\n"),
     ],
 )
@@ -180,14 +230,21 @@ async def test_a_second_redirect_during_fallback_is_refused() -> None:
     assert [str(p.url) for p in route.posts] == [API, HOST, API]
 
 
-async def test_no_fallback_after_the_request_deadline() -> None:
+async def test_no_fallback_after_the_request_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     posted: list[str] = []
+    now = 0.0
+    monkeypatch.setattr(vanik_direct, "monotonic", lambda: now)
 
     async def slow_host(request: httpx2.Request) -> httpx2.Response:
+        nonlocal now
         posted.append(str(request.url))
         if len(posted) == 1:
+            now += 1
             return redirect()
-        await asyncio.sleep(0.05)
+        assert request.extensions["timeout"]["connect"] == 2
+        now += 2
         raise httpx2.ConnectTimeout(HOST)
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(slow_host)) as client:
@@ -196,7 +253,7 @@ async def test_no_fallback_after_the_request_deadline() -> None:
             staging=True,
             api_key=KEY,
             http_client=client,
-            request_timeout=0.02,
+            request_timeout=3,
         )
         with pytest.raises(RuntimeError, match="deadline"):
             await rail.turn(HELLO, [])

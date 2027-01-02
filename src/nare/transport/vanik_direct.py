@@ -5,11 +5,12 @@ from __future__ import annotations
 import logging
 import os
 import ssl
-import time
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from contextvars import ContextVar
+from time import monotonic
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx2
 
@@ -58,24 +59,38 @@ def _target(response: httpx2.Response) -> httpx2.URL:
     values = response.headers.get_list("location")
     if len(values) == 1:
         try:
-            url = httpx2.URL(values[0])
+            url = urlsplit(values[0])
             if (
                 url.scheme == "https"
-                and url.host
-                and not url.userinfo
+                and url.hostname
+                and url.port != 0
+                and url.username is None
                 and not url.fragment
+                and "\\" not in url.netloc
             ):
-                return url
+                return httpx2.URL(values[0])
         except (ValueError, httpx2.InvalidURL):
             pass
     raise DirectError("Vanik redirect requires a single absolute HTTPS URL")
 
 
 def _remaining(deadline: float) -> float:
-    remaining = deadline - time.monotonic()
+    remaining = deadline - monotonic()
     if remaining <= 0:
         raise DirectError("Vanik redirect deadline expired")
     return remaining
+
+
+def _tls_failure(exc: BaseException | None) -> bool:
+    # The connection pool re-raises with "from None", leaving the TLS
+    # exception in the context rather than the cause.
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, ssl.SSLError):
+            return True
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return False
 
 
 def _host_client(ca_file: str | os.PathLike[str] | None) -> httpx2.AsyncClient:
@@ -107,7 +122,7 @@ async def chat_stream(
         json=payload,
         timeout=timeout,
     )
-    deadline = time.monotonic() + timeout
+    deadline = monotonic() + timeout
     async with aclosing(await _send(client, request)) as initial:
         if initial.status_code != 307:
             if initial.is_redirect:
@@ -120,7 +135,13 @@ async def chat_stream(
     # bypasses client defaults (cookies, headers, query parameters and auth).
     try:
         async with AsyncExitStack() as stack:
-            if direct_client is None or ca_file:
+            # A caller-supplied client can sign or log every request in a
+            # hook, even one built from scratch and sent with auth=None.
+            if (
+                direct_client is None
+                or ca_file
+                or any(direct_client.event_hooks.values())
+            ):
                 direct_client = await stack.enter_async_context(_host_client(ca_file))
             direct = httpx2.Request(
                 "POST",
@@ -132,15 +153,10 @@ async def chat_stream(
             try:
                 response = await _send(direct_client, direct)
             except (httpx2.ConnectError, httpx2.ConnectTimeout) as exc:
-                cause: BaseException | None = exc
-                while cause is not None:
-                    if isinstance(cause, ssl.SSLError):
-                        raise DirectError(
-                            "Vanik serving host TLS certificate or handshake failed"
-                        ) from None
-                    # The connection pool re-raises with "from None", leaving
-                    # the TLS exception in the context rather than the cause.
-                    cause = cause.__cause__ or cause.__context__
+                if _tls_failure(exc):
+                    raise DirectError(
+                        "Vanik serving host TLS certificate or handshake failed"
+                    ) from None
                 # Only connection setup failed. Once any bytes might have been
                 # sent to the host, even a dropped stream must end the attempt.
                 fallback = client.build_request(
@@ -157,7 +173,7 @@ async def chat_stream(
                 response = await _send(client, fallback)
             stack.push_async_callback(response.aclose)
             if response.is_redirect:
-                raise DirectError("Vanik refused a second redirect")
+                raise DirectError("Refusing a second Vanik redirect")
             if not response.is_success:
                 status = response.status_code
                 raise DirectError(f"Vanik redirect failed with HTTP {status}", status)

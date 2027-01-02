@@ -10,6 +10,8 @@ reasoning, structured output and usage are the openai rail's. What differs:
   `429 parallel_limit_exceeded` (the key's concurrency limit) and
   `503 no_eligible_offer` (no host can serve the model now).
 - Send `max` as `xhigh` unless the model explicitly supports `max`.
+- A 307 can route a chat directly to a serving host. The one-time ticket
+  replaces the API key for that POST. See vanik_direct for fallback rules.
 - The edge cuts off a response with no first byte for 100 seconds, and only a
   stream carries keepalives, so every request is streamed on the wire. Whether
   the caller sees deltas is still --stream's choice.
