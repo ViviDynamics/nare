@@ -267,9 +267,8 @@ def context_rejection(exc: Exception) -> bool:
 # A capacity refusal: the provider turned the request away before dispatch, so
 # no model output and no charge exist. It is admission, not a failed attempt,
 # and it is queued on its own rail (loop.CapacityQueue), never spent from the
-# request retry budget. A transport declares the markers in its error text that
-# say "capacity" (its `capacity_markers`); only a status the transport names
-# (its `capacity_statuses`, 429 unless it says otherwise) carrying one qualifies.
+# request retry budget. A transport can classify its own structured response.
+# Matching a marker in text also requires a declared status (429 by default).
 CAPACITY_STATUS = 429
 
 
@@ -293,26 +292,31 @@ def capacity_refusal(
 
     `emitted` says the attempt already handed anything to the caller (a stream
     item). Once a response has started it is never queued, whatever it says.
-    `statuses` are the HTTP statuses the provider refuses for capacity with;
-    a marker under any other status is not a refusal.
+    `statuses` restricts text matching. A structured provider can explicitly
+    identify a refusal by code even when the HTTP status varies.
     """
     if emitted or not markers:
         return None
     current: BaseException | None = exc
     while current is not None:
         status = getattr(current, "status_code", None)
-        if type(status) is int and status in statuses:
-            if _retry_hint(current) == "false" or _quota(current, status):
+        if type(status) is int and 400 <= status <= 599:
+            if (
+                status in (401, 403)
+                or _retry_hint(current) == "false"
+                or _quota(current, status)
+            ):
                 return None
             if hasattr(current, "capacity_marker"):
                 marker = current.capacity_marker
                 if isinstance(marker, str) and marker in markers:
                     return Capacity(marker, _retry_after(current), status)
                 return None
-            text = str(current)
-            for marker in markers:
-                if marker in text:
-                    return Capacity(marker, _retry_after(current), status)
+            if status in statuses:
+                text = str(current)
+                for marker in markers:
+                    if marker in text:
+                        return Capacity(marker, _retry_after(current), status)
         current = current.__cause__
     return None
 

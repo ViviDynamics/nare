@@ -544,6 +544,149 @@ async def test_a_queued_503_is_waited_out_and_reported_with_its_status() -> None
     assert event.detail["capacity"]["status"] == 503
 
 
+@pytest.mark.parametrize(
+    ("response", "reason"),
+    [
+        (httpx2.Response(409, json={"code": "host_yielded"}), "host_yielded"),
+        (
+            httpx2.Response(502, json={"error": {"code": "host_yielded"}}),
+            "host_yielded",
+        ),
+        (
+            httpx2.Response(503, headers={"X-Original-Status": "504"}, text="busy"),
+            "original_status",
+        ),
+        (
+            httpx2.Response(
+                503, headers={"x-original-status": "502"}, json={"code": "upstream"}
+            ),
+            "original_status",
+        ),
+        (
+            httpx2.Response(
+                503,
+                headers={"X-Original-Status": "502"},
+                json={"code": "host_yielded", "retriable": True},
+            ),
+            "host_yielded",
+        ),
+    ],
+)
+async def test_vanik_queues_a_host_refusal_before_dispatch(
+    response: httpx2.Response, reason: str
+) -> None:
+    response.headers["Retry-After"] = "3"
+    server = Server(httpx2.Response(404), response, answer_stream())
+    session = new_session("go")
+    sleeps = Sleeps()
+    events = [
+        event
+        async for event in run(
+            session,
+            transport=vanik(server, streaming=True),
+            retry=RetryPolicy(retries=0),
+            capacity=CapacityQueue(sleep=sleeps),
+        )
+    ]
+    assert session.status == "done", session.error
+    assert sleeps.waits == [3.0]
+    assert session.capacity_refusals == 1 and session.retries == 0
+    [detail] = [e.detail["capacity"] for e in events if "capacity" in e.detail]
+    assert (detail["reason"], detail["status"]) == (reason, response.status_code)
+    first, second = [r for r in server.seen if r.method == "POST"]
+    assert first.content == second.content
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        refused(503, "host_yielded", retriable=False),
+        httpx2.Response(
+            503, json={"error": {"code": "host_yielded", "retriable": False}}
+        ),
+        httpx2.Response(
+            503,
+            json={"retriable": False, "error": {"code": "host_yielded"}},
+            headers={"X-Original-Status": "502", "x-should-retry": "true"},
+        ),
+        httpx2.Response(
+            503, headers={"X-Original-Status": "502"}, json={"retriable": False}
+        ),
+        httpx2.Response(
+            503,
+            headers={"X-Original-Status": "504", "x-should-retry": "false"},
+        ),
+        refused(401, "host_yielded", retriable=True),
+        refused(402, "host_yielded", retriable=True),
+        refused(403, "host_yielded", retriable=True),
+        httpx2.Response(
+            429, json={"code": "host_yielded", "message": "insufficient credits"}
+        ),
+    ],
+)
+async def test_a_host_signal_cannot_override_a_retry_veto(
+    response: httpx2.Response,
+) -> None:
+    sleeps = Sleeps()
+    server = Server(httpx2.Response(404), response, answer_stream())
+    session = new_session("go")
+    async for _ in run(
+        session,
+        transport=vanik(server),
+        retry=RetryPolicy(retries=1, sleep=sleeps),
+        capacity=CapacityQueue(sleep=sleeps),
+    ):
+        pass
+    assert session.status == "error"
+    assert not sleeps.waits and session.retries == session.capacity_refusals == 0
+    assert [r.method for r in server.seen] == ["GET", "POST"]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx2.Response(503, json={"message": "host_yielded"}),
+        httpx2.Response(503, json={"error": {"message": "host_yielded"}}),
+        httpx2.Response(502, headers={"X-Original-Status": "504"}),
+        httpx2.Response(503, text="X-Original-Status: 502"),
+    ],
+)
+async def test_only_structured_host_refusals_queue(response: httpx2.Response) -> None:
+    with pytest.raises(ProviderStatusError) as raised:
+        await vanik(Server(response)).turn(HELLO, [])
+    assert capacity_of(raised.value) is None
+
+
+async def test_an_unrelated_nested_error_keeps_the_normal_status_policy() -> None:
+    response = httpx2.Response(503, json={"error": {"code": "gateway_error"}})
+    transport = vanik(Server(response))
+    with pytest.raises(ProviderStatusError) as raised:
+        await transport.turn(HELLO, [])
+    assert capacity_of(raised.value) is None
+    assert transport.transient(raised.value) == Transient("status", status=503)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_with_no_queue_or_no_queue_budget_only_normal_retries_apply(
+    enabled: bool,
+) -> None:
+    response = httpx2.Response(
+        503, headers={"X-Original-Status": "502", "Retry-After": "4"}
+    )
+    server = Server(httpx2.Response(404), response, answer_stream())
+    session = new_session("go")
+    sleeps = Sleeps()
+    async for _ in run(
+        session,
+        transport=vanik(server),
+        retry=RetryPolicy(retries=1, sleep=sleeps),
+        capacity=CapacityQueue(max_wait=1, sleep=sleeps) if enabled else None,
+    ):
+        pass
+    assert session.status == "done" and sleeps.waits == [4.0]
+    assert session.retries == 1 and session.capacity_refusals == 0
+
+
 # Live -----------------------------------------------------------------------
 
 
