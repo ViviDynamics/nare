@@ -276,7 +276,8 @@ failure stops immediately with `failure.reason` set to `quota`.
 `--request-retry-seconds S` (default 60) bound it per request, and
 `--request-timeout S` (default 600) sets the HTTP timeout. Each has a
 `NARE_REQUEST_*` environment variable. Providers can request or veto a
-retry with `x-should-retry`. When a failure includes a valid retry delay,
+retry with `x-should-retry`. Nare never retries HTTP 401 or 403, even
+when the provider asks it to. When a failure includes a valid retry delay,
 `failure.retry_after_ms` reports it even if it exceeds the wait budget.
 Each retry emits a `progress` event, and `result` counts them in `retries`.
 See [provider retries](docs/contract.md#provider-retries-and-the-request-timeout).

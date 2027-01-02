@@ -3265,15 +3265,19 @@ constrained. Transient means:
 All HTTP 402 responses and any HTTP 429 indicating exhausted funds or a
 billing problem end the request immediately with `failure.reason` set to
 `quota`. Ordinary rate limits still qualify for a retry.
-`x-should-retry: false` prevents resends,
-including capacity queueing. `x-should-retry: true` allows other HTTP errors
-to be retried within the budget. It cannot override a quota failure or an
-explicit Vanik refusal.
+HTTP 401 and 403 end the request immediately. The failure keeps the
+original status and reports `transient: false`. Callers can leave retries
+enabled for temporary failures.
+
+`x-should-retry: false` prevents resends, including capacity queueing.
+`x-should-retry: true` allows other HTTP errors to be retried within the
+budget. It cannot override a 401, a 403, a quota failure or an explicit
+Vanik refusal.
 
 An explicit prompt length refusal can trigger
 [context recovery](#context-recovery) with a smaller input.
-Other HTTP errors are permanent by default, including 400, 401, 403, 404
-and 422. On the openai rail this also includes 500, since a proxy can use
+Other HTTP errors are permanent by default, including 400, 404 and 422.
+On the openai rail this also includes 500, since a proxy can use
 it for a translation failure. A completed stream missing its final usage
 also ends the run, as does an unclassified openai stream error frame.
 

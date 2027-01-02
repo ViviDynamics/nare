@@ -369,12 +369,14 @@ async def test_retriable_false_wins_over_a_retry_status() -> None:
 @pytest.mark.parametrize(
     "status, code, retriable, hint",
     [
+        (401, "invalid_api_key", True, "true"),
+        (403, "forbidden", True, "true"),
         (429, "insufficient_quota", True, "true"),
         (503, "backend_unavailable", True, "false"),
         (503, "backend_unavailable", False, "true"),
     ],
 )
-async def test_vanik_respects_quota_and_both_retry_vetoes(
+async def test_vanik_terminal_http_failures_keep_the_retry_delay(
     status: int, code: str, retriable: bool, hint: str
 ) -> None:
     from nare.transport import provider_failure
