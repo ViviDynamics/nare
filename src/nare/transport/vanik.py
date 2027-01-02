@@ -10,6 +10,8 @@ reasoning, structured output and usage are the openai rail's. What differs:
   `429 parallel_limit_exceeded` (the key's concurrency limit) and
   `503 no_eligible_offer` (no host can serve the model now).
 - Send `max` as `xhigh` unless the model explicitly supports `max`.
+- A 307 can route a chat directly to a serving host. The one-time ticket
+  replaces the API key for that POST. See vanik_direct for fallback rules.
 - The edge cuts off a response with no first byte for 100 seconds, and only a
   stream carries keepalives, so every request is streamed on the wire. Whether
   the caller sees deltas is still --stream's choice.
@@ -25,7 +27,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Mapping
-from contextlib import aclosing
+from contextlib import AbstractAsyncContextManager, aclosing
 from typing import Any, Self
 from urllib.parse import quote
 
@@ -43,6 +45,7 @@ from nare.transport import (
     transient,
 )
 from nare.transport.openai import OpenAITransport
+from nare.transport.vanik_direct import DirectError, chat_stream
 
 PRODUCTION_BASE_URL = "https://api.vanikai.com/v1"
 STAGING_BASE_URL = "https://api.vanikai.dev/v1"
@@ -134,6 +137,7 @@ class VanikTransport(OpenAITransport):
         streaming: bool = False,
         image_input: bool = False,
         request_timeout: float | None = None,
+        direct_ca_file: str | os.PathLike[str] | None = None,
     ) -> None:
         self.provider = "vanik-staging" if staging else "vanik"
         if image_input:
@@ -166,6 +170,10 @@ class VanikTransport(OpenAITransport):
         self._adaptive_effort = False
         self.requested_max_tokens = max_tokens
         self._limits: dict[str, Any] | None = None
+        self._direct_client = http_client
+        self._direct_ca_file = direct_ca_file or os.environ.get(
+            "NARE_VANIK_DIRECT_CA_FILE"
+        )
         if effort is not None:
             self.effort = EFFORTS.get(effort, effort)
 
@@ -246,6 +254,8 @@ class VanikTransport(OpenAITransport):
         error frame inside a stream is resent as a dropped stream."""
         current: BaseException | None = exc
         while current is not None:
+            if isinstance(current, DirectError):
+                return None
             if isinstance(current, VanikError | VanikStreamError):
                 if not current.retriable:
                     return None
@@ -254,6 +264,19 @@ class VanikTransport(OpenAITransport):
                 break
             current = current.__cause__
         return transient(exc)
+
+    def _stream_response(
+        self, payload: dict[str, Any]
+    ) -> AbstractAsyncContextManager[httpx2.Response]:
+        return chat_stream(
+            self._client,
+            f"{self._base_url}/chat/completions",
+            key=self._key,
+            payload=payload,
+            timeout=self.timeout,
+            direct_client=self._direct_client,
+            ca_file=self._direct_ca_file,
+        )
 
     async def turn(
         self,

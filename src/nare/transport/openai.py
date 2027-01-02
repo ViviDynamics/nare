@@ -19,7 +19,7 @@ import logging
 import os
 import re
 from collections.abc import AsyncGenerator
-from contextlib import aclosing
+from contextlib import AbstractAsyncContextManager, aclosing
 from copy import copy
 from dataclasses import replace
 from typing import Any, Self
@@ -642,6 +642,17 @@ class OpenAITransport:
             return replace(reply, stop_reason="repetition")
         return reply
 
+    def _stream_response(
+        self, payload: dict[str, Any]
+    ) -> AbstractAsyncContextManager[httpx2.Response]:
+        return self._client.stream(
+            "POST",
+            f"{self._base_url}/chat/completions",
+            headers={"authorization": f"Bearer {self._key}"},
+            json=payload,
+            timeout=self.timeout,
+        )
+
     async def stream_turn(
         self,
         messages: list[Message],
@@ -659,16 +670,7 @@ class OpenAITransport:
             "stream_options": {"include_usage": True},
         }
         clock = RequestClock()
-        async with (
-            clock.track_stream(),
-            self._client.stream(
-                "POST",
-                f"{self._base_url}/chat/completions",
-                headers={"authorization": f"Bearer {self._key}"},
-                json=payload,
-                timeout=self.timeout,
-            ) as response,
-        ):
+        async with clock.track_stream(), self._stream_response(payload) as response:
             clock.headers()
             if response.status_code >= 400:
                 await response.aread()

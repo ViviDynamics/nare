@@ -236,6 +236,17 @@ Nare honors `retriable: false` in HTTP and streaming errors. With
 `--capacity-queue`, it can wait out a retriable `429 parallel_limit_exceeded`
 or `503 no_eligible_offer` before a request starts.
 
+Vanik can route a chat to your own serving host with an HTTP 307. Nare
+follows one absolute HTTPS redirect and sends the exact request body
+without your API key. If the host cannot be reached, Nare can fall back
+to the API once. A certificate failure stops the request.
+
+If your serving host uses a private certificate authority, set
+`NARE_VANIK_DIRECT_CA_FILE` to the path of its PEM CA bundle. In Python,
+pass `direct_ca_file` to `make_transport` or `VanikTransport`. This adds
+trust only for the serving host. The API keeps its usual TLS settings.
+See [Vanik routing](docs/contract.md#vanik-routing) for the fallback rules.
+
 When available, the model resource supplies the combined context limit and
 maximum output size. Nare respects smaller limits you set. Without
 `--max-tokens`, Vanik chooses the output cap. `--effort max` maps to `xhigh`
