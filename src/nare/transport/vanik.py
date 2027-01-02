@@ -37,9 +37,11 @@ from nare.transport import (
     Effort,
     ProviderStatusError,
     Reply,
+    StreamDropped,
     Transient,
     discover_model,
     model_window,
+    quota_message,
     transient,
 )
 from nare.transport.openai import OpenAITransport
@@ -131,6 +133,7 @@ def describe(found: dict[str, Any]) -> str:
 
 
 class VanikTransport(OpenAITransport):
+    _terminal_events = frozenset({"host.draining"})
     supports_image_input = False
     capacity_markers: tuple[str, ...] = (
         "parallel_limit_exceeded",
@@ -324,8 +327,22 @@ class VanikTransport(OpenAITransport):
     def _frame_failure(
         self, event: str | None, raw: dict[str, Any], *, can_retry: bool
     ) -> Exception | None:
-        """An `event: error` frame, or a frame that is an envelope rather than
-        a chunk, ends the stream with Vanik's reason."""
+        """Recognize a draining host before accepting any part of the frame."""
+        nested = raw.get("error")
+        if (
+            event in self._terminal_events
+            or raw.get("code") == "host.draining"
+            or (isinstance(nested, dict) and nested.get("code") == "host.draining")
+        ):
+            dropped = StreamDropped(f"{self.provider} stream ended: host.draining")
+            errors = (raw, nested) if isinstance(nested, dict) else (raw,)
+            dropped.retriable = can_retry and not any(
+                e.get("retriable") is False
+                or e.get("retryable") is False
+                or quota_message(e.get("code"), e.get("type"), e.get("message"))
+                for e in errors
+            )
+            return dropped
         found = (
             raw if "choices" not in raw and isinstance(raw.get("code"), str) else None
         )

@@ -3283,6 +3283,7 @@ constrained. Transient means:
 | anthropic and bedrock rails: HTTP 500, which is Anthropic's `api_error` | `status` |
 | anthropic and bedrock rails: an `overloaded_error` sent mid-stream | `overloaded` |
 | vanik rails: an `event: error` frame mid-stream whose envelope says `retriable: true` | `stream` |
+| Vanik host draining before the first text or reasoning delta | `stream` |
 
 All HTTP 402 responses and any HTTP 429 indicating exhausted funds or a
 billing problem end the request immediately with `failure.reason` set to
@@ -3321,6 +3322,14 @@ On the vanik rails Vanik's error envelope, `{"code", "message", "retriable",
 `retriable: false` is permanent whatever its status, so a `503` that Vanik
 calls final is not resent. An answer that is not an envelope, such as an edge
 error page, follows the table.
+
+Vanik's `event: host.draining` ends the stream even without a data field.
+The same applies to a chunk with `host.draining` in `code` or `error.code`.
+Nare discards the unfinished answer and any partial tool calls. Before
+text or reasoning is streamed, the request can be resent within the usual
+retry budget. Once either has been streamed, Nare reports a stream failure
+and stops. Retry vetoes, the USD budget and the
+[one-time redirect rules](#vanik-routing) still apply.
 
 The budget is per model request, not per run, so a long run that meets a
 failure every few turns does not run out early.

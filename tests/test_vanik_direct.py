@@ -189,6 +189,8 @@ async def test_only_connect_failure_falls_back_through_api_once(
         httpx2.ReadTimeout(HOST),
         httpx2.WriteError(HOST),
         httpx2.Response(200, content=error_frame(HOST, retriable=True)),
+        httpx2.Response(200, content=b"event: host.draining\ndata: {}\n\n"),
+        httpx2.Response(200, content=error_frame("host.draining", retriable=True)),
         httpx2.Response(
             200,
             content=sse(chunk(content="partial")) + error_frame(HOST, retriable=True),
