@@ -17,4 +17,4 @@ status on HTTP 503. Keep the queue optional. Stream failures belong to #440.
 
 - [x] Reproduce both envelopes and the header with a fake API. Check delay,
   request identity, queue limits, ordinary retries and one-time redirects.
-- [ ] Advertise the new reasons in the contract and update the queue guide.
+- [x] Advertise the new reasons in the contract and update the queue guide.

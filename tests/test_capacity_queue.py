@@ -583,6 +583,8 @@ def test_the_contract_advertises_the_queue() -> None:
     vanik = [
         {"status": 429, "marker": "parallel_limit_exceeded"},
         {"status": 503, "marker": "no_eligible_offer"},
+        {"status": None, "marker": "host_yielded"},
+        {"status": 503, "marker": "original_status", "header": "X-Original-Status"},
     ]
     assert entry["refusals"] == {
         "openai": [{"status": 429, "marker": MARKER}],

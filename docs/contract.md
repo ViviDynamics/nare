@@ -3439,7 +3439,9 @@ A provider or proxy can refuse a request for capacity before it dispatches
 anything: HTTP 429 with a capacity marker, such as LiteLLM's
 `max_parallel_requests` once its deployment is full, or Vanik's `429
 parallel_limit_exceeded` (the key's concurrency limit) and `503
-no_eligible_offer` (no host can serve the model now). The model produced
+no_eligible_offer` (no host can serve the model now). Vanik can also signal
+that a host yielded or the gateway returned a 503 in place of the original
+status. The model produced
 nothing and nothing was charged, so waiting and sending the same request again
 is not a second attempt at the answer. `--capacity-queue` does exactly that.
 It is off by default, and it is not a retry: it has its own budget, `--request-retries 0`
@@ -3447,15 +3449,24 @@ keeps its meaning, and a refused request spends none of the retry budget.
 
 A refusal qualifies only when all of these hold:
 
-- the transport declares the marker. The openai rail declares
-  `max_parallel_requests`; the vanik rails declare `parallel_limit_exceeded`
-  and `no_eligible_offer`; the anthropic and bedrock rails declare none, so
-  they never queue;
-- it has a status the transport refuses for capacity with (429 on the openai
-  rail, 429 or 503 on the vanik rails) and its error text carries that marker.
-  The contract's `capacity_queue.refusals` lists each pair;
-- no response has started. On a streamed turn, nothing has reached the caller
-  yet, so a refusal after the first stream item is never queued.
+- The response matches one of the provider rules below.
+- No model output has reached the caller.
+- The response permits a resend. Authentication failures, billing failures,
+  `x-should-retry: false` and Vanik's `retriable: false` prevent queueing.
+  The [direct routing rules](#vanik-routing) still apply after a redirect.
+
+| Provider | HTTP status | Required signal | Queue reason |
+| --- | --- | --- | --- |
+| OpenAI | 429 | `max_parallel_requests` in the error text | `max_parallel_requests` |
+| Vanik | 429 | Retriable `parallel_limit_exceeded` | `parallel_limit_exceeded` |
+| Vanik | 503 | Retriable `no_eligible_offer` | `no_eligible_offer` |
+| Vanik | Any eligible error | `host_yielded` in `code` or `error.code` | `host_yielded` |
+| Vanik | 503 | `X-Original-Status` header | `original_status` |
+
+Both Vanik deployments use these rules. A recognized refusal code takes
+precedence over the header. In `capacity_queue.refusals`, a null `status`
+means the code determines the refusal. The event reports the actual HTTP
+status. Anthropic and Bedrock declare no capacity refusals.
 
 The queue uses the delay in `retry-after-ms` or `Retry-After` when provided.
 Otherwise it waits 2 seconds, doubling to 60, each scaled by a random factor in [0.5, 1). The

@@ -233,8 +233,10 @@ since the two deployments issue separate keys. Request keys in the Vanik console
 Vanik uses Chat Completions. Nare streams requests to keep the connection
 open during long turns. `--stream` controls whether you see partial replies.
 Nare honors `retriable: false` in HTTP and streaming errors. With
-`--capacity-queue`, it can wait out a retriable `429 parallel_limit_exceeded`
-or `503 no_eligible_offer` before a request starts.
+`--capacity-queue`, Nare waits for capacity when a key reaches its concurrency
+limit, no host can serve a request, a host yields (`host_yielded`), or a
+gateway returns HTTP 503 with `X-Original-Status`. See the
+[queue rules](docs/contract.md#capacity-queueing) for retry limits and delays.
 
 Vanik can route a chat to your own serving host with an HTTP 307. Nare
 follows one absolute HTTPS redirect and sends the exact request body
