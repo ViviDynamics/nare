@@ -419,6 +419,8 @@ class OpenAITransport:
     # The proxy's capacity markers (see nare.transport.capacity_refusal): a 429
     # whose body names one of these was refused before dispatch, and may queue.
     capacity_markers: tuple[str, ...] = ("max_parallel_requests",)
+    # Provider-specific events whose name alone ends a stream.
+    _terminal_events: frozenset[str] = frozenset()
     # A constrained turn carries no tools: measured on vLLM, a request with
     # both cannot call a tool, and the model invents an answer instead.
     supports_structured_output = True
@@ -702,16 +704,25 @@ class OpenAITransport:
                 if line.startswith("data:"):
                     data.append(line[5:].lstrip(" "))
                     continue
-                if line or not data:
+                if line or (not data and event not in self._terminal_events):
                     if not line:
                         event = None
                     continue
                 frame = "\n".join(data)
                 frame_event, event, data = event, None, []
-                if frame == "[DONE]":
+                if frame_event in self._terminal_events:
+                    # The name is sufficient. Read optional error metadata
+                    # when present, including a veto or usage snapshot.
+                    try:
+                        payload_data = json.loads(frame)
+                    except ValueError:
+                        payload_data = None
+                    raw = payload_data if isinstance(payload_data, dict) else {}
+                elif frame == "[DONE]":
                     done = True
                     break
-                raw = json.loads(frame)
+                else:
+                    raw = json.loads(frame)
                 # Text and reasoning have already been yielded. Tool fragments
                 # stay local until a complete reply and can be discarded.
                 frame_error = self._frame_failure(

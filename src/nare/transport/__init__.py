@@ -343,6 +343,8 @@ class StreamDropped(RuntimeError):
     """A streamed response ended before its completion marker arrived."""
 
     retry_after: float | None = None
+    # A provider can signal a drop after visible output or veto a resend.
+    retriable: bool = True
 
 
 def checked_timeout(value: float | None) -> float | None:
@@ -456,6 +458,8 @@ def transient(exc: BaseException, *, retry_500: bool = False) -> Transient | Non
         if kind is not None:
             reason, status = kind
             if isinstance(current, StreamDropped):
+                if not current.retriable:
+                    return None
                 return Transient("stream", retry_after=current.retry_after)
             if reason != "status":
                 return Transient(reason)
