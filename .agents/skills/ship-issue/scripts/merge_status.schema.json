@@ -17,6 +17,18 @@
     "verdict": { "type": "string" },
     "reason": { "type": "string" },
     "default_branch_sha": { "type": "string" },
-    "lease": { "type": "object", "required": ["held"] }
+    "lease": {
+      "type": "object",
+      "required": ["held"],
+      "properties": {
+        "held": { "type": "boolean" },
+        "holder_pr": { "type": "integer" },
+        "age_sec": { "type": "integer" },
+        "holder_state": { "type": "string", "enum": ["running", "kept"] },
+        "holder_process": { "type": "string", "enum": ["alive", "gone", "unknown"] },
+        "queue": { "type": "array" },
+        "queue_position": { "type": "integer" }
+      }
+    }
   }
 }

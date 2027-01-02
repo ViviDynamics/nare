@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# From the project root, inspect copies of ALL same-repository closing
+# issues. Supply a PR description separately. Do not print ticket contents.
+# usage: QARE_CLI=/trusted/path/qare criteria-source [--pr-body file] [issue ...]
+set -euo pipefail
+umask 077
+emit() { printf '{"source":"%s","count":%s}\n' "$1" "${2:-null}"; }
+blocked() { emit blocked; exit 1; }
+
+if [ ! -f .agents/skills/qare-author/SKILL.md ] && [ ! -f .claude/skills/qare-author/SKILL.md ]; then
+  emit not-installed
+  exit 0
+fi
+# Never search the checkout or PATH for an executable supplied by a PR.
+case "${QARE_CLI:-}" in
+  /*) [ -x "$QARE_CLI" ] || blocked ;;
+  *) emit manual; exit 0 ;;
+esac
+
+pr=
+if [ "${1:-}" = --pr-body ]; then
+  [ "$#" -ge 2 ] && [ -n "$2" ] || blocked
+  pr=$2
+  shift 2
+fi
+[ "$#" -gt 0 ] || [ -n "$pr" ] || blocked
+for file in "$@"; do
+  case "$file" in -*) blocked ;; esac
+  [ -f "$file" ] && [ -r "$file" ] || blocked
+done
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+collect() {
+  output="$tmp/$1.json"
+  source_name=$1
+  shift
+  "$QARE_CLI" issue-criteria --out "$output" "$@" >"$tmp/log" 2>"$tmp/err" || blocked
+  # A broken launcher can exit zero without invoking the CLI. An empty
+  # collection is still announced by QARE. Silence cannot authorize fallback.
+  [ -s "$tmp/log" ] || blocked
+  if [ -f "$output" ]; then
+    count=$(jq -er 'if type == "array" and length > 0 and all(.[]; (.text | type == "string" and test("[^[:space:]]"))) then length else error("invalid") end' "$output" 2>/dev/null) || blocked
+    emit "$source_name" "$count"
+    exit 0
+  fi
+  # A warning from a broken launcher is not a QARE empty result.
+  if [ "$source_name" = issues ]; then
+    expected='no linked issue states acceptance criteria, so there is nothing to check'
+  else
+    expected='QARE skipped verification. No acceptance criteria were found in the linked issues or pull request description.'
+  fi
+  [ "$(cat "$tmp/log")" = "$expected" ] || blocked
+}
+
+# A parse error stops collection. Only a successful, empty result permits
+# looking at the PR body.
+if [ "$#" -gt 0 ]; then collect issues "$@"; fi
+if [ -n "$pr" ]; then
+  [ -f "$pr" ] && [ -r "$pr" ] || blocked
+  collect pr --pr-body "$pr"
+fi
+emit missing 0

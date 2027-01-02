@@ -26,6 +26,14 @@
 # mirror the jobs above and are not counted twice; the others (a third-party app,
 # or a check reported outside Actions) gate the head like a job does.
 #
+# A run whose status is queued (or requested, pending) is not asked for its jobs: that
+# would cost one call per run per poll. Its jobs are its Actions check runs instead (the
+# ones in its check suite, from the current attempt), read from the check-runs answer
+# already fetched. A queued run can have a failed job waiting alongside unfinished jobs.
+# Use the Actions check run ID as the job ID when looking up the log. With filter=latest,
+# GitHub returns one check per name within a suite. If a newer check obscures the failure,
+# the head stays pending until a subsequent read can confirm the outcome.
+#
 # Runs of workflows listed in VIVI_CI_IGNORE_WORKFLOWS (space-separated file
 # names, each documented in repo.env as advisory) are left out and reported in
 # ignored_run_ids. Per (workflow, event) only the newest run counts; older ones
@@ -45,22 +53,40 @@ selected=$(printf '%s' "$runs" | jq -c --arg head "$head" --arg ignore "$ignore"
   def wfmatch($f): ((.path // "") | endswith("/"+$f)) or (.path // "") == $f;
   ($ignore | split(" ") | map(select(. != ""))) as $ign |
   [.workflow_runs[] | select(.head_sha==$head)
-   | {id, name, path, event, status, conclusion, run_attempt, head_sha, created_at}
+   | {id, name, path, event, status, conclusion, run_attempt, head_sha, created_at, check_suite_id, run_started_at}
    | . + {ignored: (. as $r | any($ign[]; . as $f | $r | wfmatch($f)))}]
   | (map(select(.ignored)) | map(.id)) as $ignored
   | map(select(.ignored | not) | del(.ignored)) as $kept
   | ($kept | group_by([.path, .event]) | map(max_by(.id)) | sort_by(.id)) as $latest
   | {runs:$latest, ignored:$ignored, superseded: ($kept | map(.id) - ($latest | map(.id)))}
 ') || vivi_die 2 "ci-runs: unreadable runs response for head $head"
+# --paginate: a head with more than one page of check runs must be read in full,
+# or a queued check on the last page would be invisible. jq -s joins the pages.
+checks=$(vivi_gh api --paginate "repos/$VIVI_REPO/commits/$head/check-runs?filter=latest&per_page=100") || exit $?
+actions_checks=$(printf '%s' "$checks" | jq -c -s '[ .[].check_runs[]?
+  | select((.app.slug // "") == "github-actions")
+  | {id, name, status, conclusion, started_at, completed_at, suite: (.check_suite.id // null)} ]') \
+  || vivi_die 2 "ci-runs: unreadable check-runs response for head $head"
 out='[]'
 for id in $(printf '%s' "$selected" | jq -r '.runs[].id'); do
   run=$(printf '%s' "$selected" | jq -c --argjson id "$id" '.runs[] | select(.id==$id)')
   # Jobs of runs still going are read too: a job that already failed there dooms the
   # head, and saying so now saves the rest of the run's wall clock (state failing).
-  # A run still queued has no jobs yet; skip the call (it is one per run per poll).
+  # A run still queued is not asked (the call is one per run per poll): its jobs are its
+  # Actions check runs, the ones in its check suite. A queued run can hold jobs that ran,
+  # and failed. A check that completed before this attempt began is the
+  # previous attempt's: a re-run keeps the suite, and filter=latest shows a re-run job's
+  # new check only once GitHub has made it. Without run_started_at no completed check
+  # counts: a wrong pending keeps a lease as before, a wrong failing gives a turn away.
   # A waiting run (paused for an environment approval) may already have failed jobs.
   case "$(printf '%s' "$run" | jq -r .status)" in
-    queued|requested|pending) jobs='[]' ;;
+    queued|requested|pending)
+      jobs=$(printf '%s' "$actions_checks" | jq -c --argjson run "$run" '
+          if ($run.check_suite_id // null) == null then [] else
+          [.[] | select(.suite == $run.check_suite_id)
+           | select(.status != "completed" or (($run.run_started_at // "") != "" and (.completed_at // "") >= $run.run_started_at))
+           | {id, name, status, conclusion, started_at, completed_at}] end') \
+        || vivi_die 2 "ci-runs: unreadable check runs for run $id" ;;
     *)
       jobs=$(vivi_gh api "repos/$VIVI_REPO/actions/runs/$id/jobs?per_page=100&filter=latest") || exit $?
       # Right after a re-run the latest jobs can still be the previous attempt's: a
@@ -73,9 +99,6 @@ for id in $(printf '%s' "$selected" | jq -r '.runs[].id'); do
   run=$(printf '%s' "$run" | jq -c --argjson j "$jobs" '.jobs=$j')
   out=$(printf '%s' "$out" | jq -c --argjson r "$run" '. + [$r]')
 done
-# --paginate: a head with more than one page of check runs must be read in full,
-# or a queued check on the last page would be invisible. jq -s joins the pages.
-checks=$(vivi_gh api --paginate "repos/$VIVI_REPO/commits/$head/check-runs?filter=latest&per_page=100") || exit $?
 external=$(printf '%s' "$checks" | jq -c -s '[ .[].check_runs[]?
   | select((.app.slug // "") != "github-actions")
   | {id, name, status, conclusion, check_suite_id: (.check_suite.id // 0)} ]') \

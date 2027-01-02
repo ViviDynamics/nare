@@ -38,7 +38,7 @@ else
   cp "$body_file" "$tmp"
 fi
 section=$(awk '/^#+[[:space:]]*Code review gate[[:space:]]*$/ {on=1; next} /^#/ {on=0} on {print}' "$tmp")
-recorded=$(printf '%s\n' "$section" | sed -n 's/^[-*[:space:]]*[Gg]ate:[[:space:]]*\([A-Za-z_-]*\).*/\1/p' | head -n 1 | tr '[:upper:]' '[:lower:]')
+recorded=$(printf '%s\n' "$section" | sed -n 's/^[-*[:space:]]*[Gg]ate:[[:space:]]*\([A-Za-z_-]*\).*/\1/p' | awk 'NR == 1' | tr '[:upper:]' '[:lower:]')
 emit() { jq -nc --arg pr "$pr" --arg c "$configured" --arg r "$recorded" --arg d "$decision" --argjson ok "$1" --arg why "$2" \
   '{schema:"REVIEW_GATE_RESULT", configured:$c, recorded:$r, ok:$ok} + (if $pr != "" then {pr:($pr|tonumber)} else {} end)
    + (if $d != "" then {review_decision:$d} else {} end) + (if $why != "" then {reason:$why} else {} end)'; }

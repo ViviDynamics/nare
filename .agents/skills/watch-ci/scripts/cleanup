@@ -148,7 +148,10 @@ case "$pr_state" in
   *) add reasons "PR $pr is in state $pr_state";;
 esac
 
-main_wt=$(worktrees | head -n1 | cut -f1); main_c=$(canon "$main_wt")
+# The first line is the main checkout. awk reads the whole list: head would stop after one
+# line, and with a long list (about 200 worktrees) the writer then dies of SIGPIPE and
+# pipefail ends the script with exit 141 and no output.
+main_wt=$(worktrees | awk -F'\t' 'NR == 1 { print $1 }'); main_c=$(canon "$main_wt")
 # The run's worktree: wherever the branch is checked out now, else the recorded path.
 wt=$(wt_for_branch "$branch" || true)
 [ -n "$wt" ] || wt=$(printf '%s' "$cpj" | jq -r '.worktree // .context.worktree // empty')
@@ -356,7 +359,10 @@ else add warnings "could not read origin's branches"; fi
 
 # 5. Published UI evidence (after the merge, per ui-evidence).
 if [ -n "$issue" ] && ! $keep_evidence && [ "$pr_state" != none ]; then
-  if git ls-remote origin "refs/vivi-evidence/$issue" 2>/dev/null | grep -q .; then
+  # Captured first, not piped to grep -q: grep -q stops reading at the first match and
+  # under pipefail the writer's SIGPIPE would read as "no evidence ref".
+  ev_ref=$(git ls-remote origin "refs/vivi-evidence/$issue" 2>/dev/null || true)
+  if [ -n "$ev_ref" ]; then
     if "$here/ui-evidence" unpublish "$issue" >/dev/null 2>&1; then add removed "refs/vivi-evidence/$issue"
     else add left "refs/vivi-evidence/$issue (unpublish failed)"; fi
   fi

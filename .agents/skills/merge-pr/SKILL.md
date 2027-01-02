@@ -45,6 +45,25 @@ merge. This check, at merge time, does the same job for one PR, when it is ready
   (`watch-ci --expect-head <head_sha>`), then run `merge-verified` again. With
   `--wait-min N` it watches that run itself and starts over when it is green, at most
   `VIVI_FRESH_ROUNDS` (default 3) times while the default branch keeps moving.
+  When `update-branch` reports a conflict, the PR is refused (exit 4, rebase-main),
+  unless `VIVI_GENERATED_LIST` names the repository's list of generated files and every
+  conflicting file is on it. Then `merge-verified` makes the merge locally, regenerates
+  those files with the generators the list names, pushes the merge to the PR's branch
+  (a fast-forward of the checked head), and goes on as after any update; the JSON lists
+  the files in `regenerated`. The list is read from the default branch, so a PR cannot
+  mark its own files generated. A conflict in any hand-written file, a conflicted file
+  the default branch deleted or that no generator rewrote, a generator that fails or
+  changes (or stages) an undeclared file, a fork's branch, or a head that moved is
+  refused as before, and nothing is pushed.
+  The same holds before a PR's first green run. GitHub starts no CI on a PR that
+  conflicts with the default branch (`mergeable_state: dirty`), so "CI on head ... is
+  none" would never change. When CI never started on the head, the list is declared and
+  GitHub reports the PR dirty, `merge-verified` takes the lease and resolves the conflict
+  the same way (no `update-branch`, same refusals), then exits 5, or with `--wait-min`
+  waits for CI on the new head and merges only once it is green and fresh. It judges the
+  conflict before it waits for the lease, so a hand-written conflict, a fork's branch or
+  a base other than the default branch is refused at once (exit 4, rebase-main), never
+  queued. Red, cancelled, parked or running CI is left as before.
 - **Unknown:** the tested base cannot be determined (no run recorded it, an unreadable
   commit, a merge that is not head-into-base). Refused with exit 4. Push or rebase onto
   the default branch to get a run that records it. Never merge around it.
@@ -150,9 +169,62 @@ PR stale, and two workers updating their branches at once both lose a CI cycle.
   (`git rev-parse --git-common-dir`), shared by every worktree of the clone on this
   machine. Only the holder updates a branch or merges. `merge-verified` takes it after
   the CI gate, keeps it across exit 5 and while that PR's own new run is pending, and
-  gives it up when the PR merges or is refused for anything else. A lease is broken when
-  its PR is merged or closed, or when nobody touched it for `VIVI_LEASE_TIMEOUT_MIN`
-  (default 90) minutes. Separate clones do not share it.
+  gives it up when the PR merges or is refused for anything else. Every run that finds
+  the holder's CI pending refreshes the lease's heartbeat (as the `--wait-min` watch does
+  between slices), so a holder that polls more often than the timeout keeps it while its
+  CI runs, up to `VIVI_LEASE_MAX_HOLD_MIN` (default 240, `0` for no cap) minutes after it
+  took it or last updated the branch; past that the holder gives it up, so one stuck run
+  cannot block every merge. A poll that finds no CI run at all on the head keeps the
+  lease without refreshing it, so it lapses at the timeout unless a run starts. The refusal says which
+  happened, with the time left. A lease is broken
+  when its PR is merged or closed, when nobody touched it for `VIVI_LEASE_TIMEOUT_MIN`
+  (default 90) minutes, or at once when its holder provably no longer runs on this
+  machine: the `merge-verified` holding it died without giving it back, or, for a lease
+  kept past exit 5 or a pending poll, the agent session it was kept for ended (a killed
+  worker, a crashed session). Processes are matched by pid and start time, so a reused
+  pid never counts. The session is `VIVI_LEASE_OWNER_PID` if set (`none` for no
+  session), else Claude Code's `CLAUDE_PID`, else the nearest ancestor process named
+  `claude`, `codex`, `opencode` or `gemini`. If that session ends while `merge-verified`
+  runs and a process that started it is still alive (a merge loop left running under
+  `nohup`, which runs it again in a moment), a kept lease or queue place is kept for that
+  process instead (the farthest one up, short of the session, so a wrapper such as
+  `timeout` that ends with the run does not count); with all of them gone it goes at
+  once, as before. An orchestrator that starts a new agent
+  process for each step should set `VIVI_LEASE_OWNER_PID` to its own long-lived pid (or
+  `none`), or a kept lease is broken when the step's process exits. Separate clones do
+  not share it.
+  With `--wait-min`, a holder whose own CI is pending (queued or running, a re-run
+  attempt included) or not started yet keeps the lease and waits for it, under the same
+  hold cap. A green head can merge under the freshness rule. A failed or parked run
+  releases the lease and reports the reason. While it waits on its own CI the lease is kept however
+  the command ends, a harness timeout's SIGTERM or a SIGKILL included (the lease records
+  `on_exit=keep`), so it lives while its session does and a prompt rerun resumes it. If it
+  is lost anyway, the head `merge-verified` made by updating the branch is recorded
+  beside the lease: a run on that same head inside the hold cap takes the lease back if
+  it is free, or goes first in the lease queue. The wait reads CI with one conditional
+  request for the head's runs (a 304 is not counted against the rate limit), backing off
+  from `VIVI_CI_POLL_SEC` (30) to `VIVI_CI_POLL_MAX_SEC` (120), and does the full read
+  only when the runs change or every `VIVI_CI_FULL_POLL_SEC` (300); a parked head gets
+  `VIVI_PARKED_GRACE_SEC` (600) to be approved. A waiter reads a live holder's PR state
+  from GitHub at most every two minutes.
+  If a job or run has already failed or been cancelled while other jobs still run
+  or wait, `merge-verified` exits with code 4 and `cannot_turn_green: true`. It releases
+  the lease and its place in the queue as soon as a full read confirms the failure. Queued, running and `action_required` jobs
+  are not failures. `ci-runs` reads the jobs of a run GitHub still reports `queued` from
+  the head's Actions check runs, so a failure there counts without an extra API call.
+  Waiters are served first come, first served. A green PR that finds the lease held, or
+  free while an earlier PR is still waiting, joins the lease queue beside it (in the
+  same git common dir) and keeps its place: a free lease goes only to the first PR in
+  the queue, so polling faster (`VIVI_LEASE_POLL_SEC`) never jumps it. Each attempt to
+  take the lease refreshes the PR's entry, every poll of a `--wait-min` wait or every
+  run after exit 6. An entry not refreshed for `VIVI_LEASE_QUEUE_TIMEOUT_MIN` (default
+  10) minutes expires, so a waiter that stopped never blocks the others (a killed
+  `--wait-min` wait on the same machine goes at once, as does a kept place whose session
+  ended). A PR that merges or is refused
+  leaves the queue at once, including a refusal for pending CI: a waiting PR whose CI
+  starts again rejoins at the back once it is green. `--status` shows the holder
+  (`lease.holder_pr`, `age_sec`, `holder_state` running or kept, `holder_process` alive,
+  gone or unknown) and the queue (`lease.queue`, `lease.queue_position`).
 - **`queue`.** GitHub's merge queue, once the default branch's ruleset enables it and the
   PR workflow runs on `merge_group`. Before enqueueing, `merge-verified` requires every
   workflow run on the head to be green (path-filtered `pull_request` workflows that are
@@ -187,11 +259,13 @@ Rules in lease mode:
   in to "refresh" it. `merge-verified` does both, under the lease, and re-checks right
   before each that it still holds it. Rebasing to resolve a real conflict is a code
   change (rebase-main), not an update, and needs no lease.
-- **Exit 6 means wait, not work.** Another PR holds the lease: leave your branch alone
-  and run `merge-verified` again later, or pass `--wait-min N` to wait for it.
+- **Exit 6 means wait, not work.** Another PR holds the lease, or an earlier PR is
+  first in the lease queue: leave your branch alone and run `merge-verified` again
+  within `VIVI_LEASE_QUEUE_TIMEOUT_MIN` minutes to keep your place, or pass
+  `--wait-min N` to wait for your turn.
 - **Give a lease back when you stop.** A worker that abandons a PR it holds the lease
-  for runs `$S/merge-verified <pr> --release`. Never delete another PR's lease; it
-  breaks itself when that PR merges, closes or times out.
+  for, or waits in the lease queue with, runs `$S/merge-verified <pr> --release`. Never delete another PR's lease; it
+  breaks itself when that PR merges, closes or times out, or when its holder is gone.
 
 Rules in queue mode:
 
@@ -228,16 +302,26 @@ background, or loop on exit 5 and 6 with short calls (see ci-safety §6).
   run ids, the base the green run tested cannot be determined, or `design_gate` is
   `missing`, `stale`, `failed`, `wrong_gate` or `owner_hold`). For `owner_hold`, the PR
   waits for the owner; report it and stop. Report it; do not
-  merge. `merge-verified` pins the merge to the head it checked with
+  merge. With `cannot_turn_green: true` (lease mode), a job already failed or was
+  cancelled while the rest of the CI still runs (`ci_state`, `failed_jobs`,
+  `all_cancelled`); the lease, the queue place and the claim to the front are gone
+  (`lease_given_up` says whether this PR held the lease). Classify it per ci-safety §3 (§2
+  for a cancel); a flake is retried per ci-safety §8, then `merge-verified` runs again and
+  joins the lease queue at the back. `merge-verified` pins the merge to the head it checked with
   `--match-head-commit`, so a push after the check makes the merge fail rather than
   merge untested code.
 - exit 5: not merged yet, nothing wrong. `state: updated` (lease mode): the base moved
   after the green run started, so the branch was updated with the default branch
   instead of merged, and this PR keeps the lease. `head_sha` is the new head. Watch its
   CI with `watch-ci --expect-head <head_sha>`, then run `merge-verified` again.
+  `state: waiting` (lease mode, `--wait-min`): the wait ran out while this PR, holding the
+  lease, waited for its own CI; it keeps the lease. Run it again with `--wait-min`.
   `state: queued` (queue mode): still in the merge queue; run it again to keep waiting.
   This is the normal path when the default branch is busy, not a failure.
-- exit 6: `state: waiting` (lease mode). Another PR holds the lease (`lease.holder_pr`).
+- exit 6: `state: waiting` (lease mode). Another PR holds the lease (`lease.holder_pr`),
+  or the lease is free and an earlier PR is first in the lease queue. This PR keeps its
+  place (`lease.queue_position`) while it runs `merge-verified` again within
+  `VIVI_LEASE_QUEUE_TIMEOUT_MIN` minutes.
 
 ## After the merge: clean up
 
@@ -270,7 +354,8 @@ not evidence; the read-back is.
 - "Green, so it is safe to merge with `gh pr merge` directly": green for which base? Only `merge-verified` checks that the run tested the current default branch.
 - "Exit 5 means the merge failed": it means the branch was updated (or is queued); watch the new head and merge after it.
 - "Someone holds the lease, so I'll update my branch meanwhile": that update is stale by the time the holder merges, and it costs a CI run. Leave the branch alone.
-- "The lease looks stuck, I'll delete it": it breaks itself when its PR merges, closes or times out. `--status` shows who holds it and when it expires.
+- "The lease looks stuck, I'll delete it": it breaks itself when its PR merges, closes or times out, and at once when its holder is gone. `--status` shows who holds it, for how long, whether its process is alive, and when it expires.
+- "I'll poll every few seconds to get the lease sooner": a free lease goes to the first PR in the lease queue, whoever polls first. A faster poll only costs API calls.
 - "I'll wait for the parent PR first": if this PR is green and contains the parent's
   commits, that wait is pure loss.
 - "The merge command printed success": the block says `merged` or it did not merge.

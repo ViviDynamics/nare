@@ -7,9 +7,13 @@
 #   0 merged
 #   1 not merged: the merge command failed (blocked), or (queue) the PR was dequeued
 #   3 transient API failure
-#   4 preconditions failed (reason in the JSON)
+#   4 preconditions failed (reason in the JSON). Among them (lease mode), CI on the head
+#     cannot turn green while some of it still runs: a job (or run) already failed or was
+#     cancelled (cannot_turn_green: true, ci_state, failed_jobs, lease_given_up in the JSON);
+#     the lease, the place in the lease queue and the claim to the front are given up.
 #   5 not merged YET, nothing wrong: (lease) the branch was updated onto the current
-#     default branch and waits for CI on its new head (head_sha); (queue) the PR is
+#     default branch and waits for CI on its new head (head_sha), or --wait-min ran out
+#     while the lease holder waited for its own CI (state waiting); (queue) the PR is
 #     still in the merge queue. Run merge-verified again after that.
 #   6 (lease) another PR holds the merge lease: leave this branch alone, run again later
 # exit (--status): 0 green and fresh (or the queue/no-CI path needs no freshness),
@@ -26,10 +30,71 @@
 #   lease (default) one merge at a time per repository on this machine, under a lease
 #         in the git common dir (shared by every worktree of the clone). Only the holder
 #         updates a branch or merges; everyone else exits 6, or with --wait-min waits
-#         for it. A lease is broken when its PR is merged or closed, or when it was not
-#         touched for VIVI_LEASE_TIMEOUT_MIN (default 90) minutes. The holder keeps it
-#         across exit 5 and while its own CI is pending, and gives it up on merge or on
-#         any other refusal.
+#         for it. A lease is broken when its PR is merged or closed, when it was not
+#         touched for VIVI_LEASE_TIMEOUT_MIN (default 90) minutes, or at once when its
+#         holder provably no longer runs on this host: the merge-verified
+#         holding it died without giving it back (SIGKILL, a crash), or, for a lease kept
+#         past its exit (exit 5, a pending poll, exit 3), the session it was kept for
+#         ended. A process is named by its pid and start time, so a reused pid never
+#         passes for it. The session is VIVI_LEASE_OWNER_PID (none: no session), else
+#         Claude Code's CLAUDE_PID, else the nearest ancestor process named claude, codex,
+#         opencode or gemini; with none, a kept lease lapses at the timeout. Should that
+#         session end while the run goes on, and a process that ran it still lives (a merge
+#         loop left running under nohup, which runs it again in a moment), the lease or
+#         place is kept for that process instead, the farthest one up from merge-verified,
+#         short of the session; with every one gone too it goes at once. The holder keeps it
+#         across exit 5 and while its own CI is pending: every run that finds that CI
+#         pending refreshes the heartbeat, as the --wait-min watch does between slices,
+#         so a holder polling more often than the timeout keeps it while its CI runs. That
+#         hold is capped at VIVI_LEASE_MAX_HOLD_MIN (default 240, 0 for no cap) minutes
+#         after the lease was taken or the branch last updated under it: past it, the next
+#         refresh gives the lease up instead, so one stuck run cannot block every merge;
+#         the refusal names the cap and the time left. A poll that finds no CI run at all
+#         on the head (none) keeps the lease without refreshing it, so it lapses at the
+#         timeout unless a run starts. The holder also gives it up on merge and on any
+#         other refusal.
+#         With --wait-min, a holder whose own CI is pending (queued or running, a re-run
+#         attempt included) or not started yet keeps the lease and waits for that CI, under
+#         the same hold cap. On green it continues under the freshness rule. On red or parked,
+#         it is refused naming the failure and gives the lease up; still running when the
+#         wait ends, it exits 5 and keeps it. While it waits on its own CI the lease is kept
+#         on ANY exit, a signal included (a harness timing the command out), and the lease
+#         records that (on_exit=keep), so a holder killed outright (SIGKILL) is judged by its
+#         session like a kept lease, never broken at once: a prompt rerun resumes it.
+#         A failed or cancelled job or run on the head while other jobs still run or wait
+#         (ci-runs: failing, or pending with failed_jobs or failed_runs) is refused at once,
+#         exit 4 with cannot_turn_green, and the lease, its queue place and its claim to the
+#         front are given up, whether the holder waits on its own CI (seen at the next full
+#         read) or runs again. Queued, running and action_required (parked) jobs are not
+#         failures: they keep the lease as above. merge-verified never re-runs anything: a
+#         flake is classified and retried by the caller per ci-safety, once the run is done,
+#         and the PR then joins the lease queue at the back like any other.
+#         Should the lease be lost anyway (the session ended, the timeout), the head
+#         merge-verified made by updating the branch is recorded (beside the lease, with
+#         the hold clock): a run on that same head inside the hold cap takes the lease back
+#         if it is free, or goes first in the lease queue, rather than to the back.
+#         The wait reads CI cheaply: one conditional request (If-None-Match) for the head's
+#         runs, which GitHub does not count against the rate limit when unchanged (304),
+#         backing off from VIVI_CI_POLL_SEC (default 30) to VIVI_CI_POLL_MAX_SEC (default
+#         120) while nothing changes, and the full read (ci-runs: the PR, its jobs, other
+#         apps' checks) only when the runs change or every VIVI_CI_FULL_POLL_SEC (default
+#         300). A parked head is given VIVI_PARKED_GRACE_SEC (default 600) to be approved.
+#         Waiters for a lease another PR holds read that PR's state from GitHub at most every
+#         four polls (two minutes by default) rather than on every poll.
+#         Waiters are served first come, first served. A green PR that finds the lease
+#         held, or finds it free while an earlier PR is still waiting, joins the lease
+#         queue (beside the lease, under the same guard) and keeps its place there: a
+#         free lease goes only to the first PR in the queue, however often the others
+#         poll. Every attempt to take the lease refreshes the PR's entry (each poll of a
+#         --wait-min wait, or each run after exit 6). An entry not refreshed for
+#         VIVI_LEASE_QUEUE_TIMEOUT_MIN (default 10) minutes expires, so a waiter that
+#         stopped never blocks the queue, and the entry of a --wait-min wait killed
+#         without a word on this host goes at once, as does a kept place whose session
+#         (see above) on this host ended; a PR that merges or is refused
+#         (exit 0, 1, 2 or 4, pending CI included) leaves it at once. A script that
+#         predates the queue ignores it: it may take a free lease out of turn (its
+#         PR's entry is then dropped), but nothing ever waits on it, and nobody waits
+#         on a queue entry that is not refreshed.
 #   queue GitHub's merge queue (the ruleset on the default branch must enable it, and
 #         the PR workflow must run on merge_group). A branch without one is refused at
 #         once (exit 4). Before enqueueing, every run on the head must be green and
@@ -68,9 +133,45 @@
 # script exits 5 with the new head, or with --wait-min N (or VIVI_FRESH_WAIT_MIN)
 # watches CI on that head with ci-watch for up to N minutes and starts over, at
 # most VIVI_FRESH_ROUNDS (default 3) times.
+# An update that conflicts is refused (exit 4), with one exception: when
+# VIVI_GENERATED_LIST names the repository's list of generated files and every
+# conflicting file is on it, the merge is made locally, those files are regenerated from
+# the merged sources by the generators the list names, and the merge is pushed to the
+# PR's branch as a fast-forward of the checked head. It then goes on exactly as after
+# update-branch (exit 5, or --wait-min). A conflict in any file not on the list is
+# refused as before, and nothing is pushed. See "generated-only conflicts" below.
+# The same goes for a PR that conflicts before it ever had a green run: GitHub
+# starts no CI on a PR that conflicts with its base (mergeable_state dirty), so there is
+# no green run to reach the update with. When CI never started on the head (none, or
+# pending only on a VIVI_CI_WORKFLOW that has no run), VIVI_GENERATED_LIST is set and
+# GitHub reports the PR dirty, the holder of the lease resolves the conflict the same way
+# (same list from the default branch, same refusals) without calling update-branch, and
+# goes on as after any update: exit 5, or with --wait-min it waits for CI on the new head
+# and merges only under the freshness rule. Red, parked or running CI is left as before.
+# Before it waits for the lease, it reproduces the merge locally (nothing is pushed, so no
+# lease is needed): a conflict in a hand-written file, a fork's branch or a base that is
+# not the default branch is refused at once, never queued behind another PR's merge.
 # The merge is pinned to the head it verified with --match-head-commit, so a
 # push between the check and the merge cannot slip in untested code.
 set -euo pipefail
+# Set first, so a signal at any point exits with its own status (129, 130, 143). Once
+# on_exit is the EXIT trap (below), a signal runs it with the status of whatever it
+# interrupted; these give it the signal's own, so a timed out --wait-min keeps its place in
+# the lease queue instead of reading as merged. A killed holder gives the lease up, as it
+# always did.
+#
+# Each action ends with a line holding only ")" (trap_end). bash 5.2 can run a pending
+# trap in the middle of parsing a $(...): xparse_dolparen sets the parser to expect the
+# inside of a "$(", and parse_command runs pending traps before it reads a token. The
+# trap's own text is then parsed as the inside of "$(" and must end with ")". Without
+# that line the trap fails with "trap: line 2: unexpected EOF while looking for matching
+# `)'" and the run exits 2, which on_exit reads as a refusal: a stopped wait lost its
+# place in the queue (about one signal in a thousand under load). Parsed the normal way,
+# `exit` runs before the ")" line is read, so other bash versions (3.2, 5.3) never see it.
+trap_end=$'\n)'
+exit_ready=""  # on_exit's startup guard (set where the main logic starts); never inherited
+# shellcheck disable=SC2064  # trap_end is a constant: expanding it now is the point
+{ trap "exit 129$trap_end" HUP; trap "exit 130$trap_end" INT; trap "exit 143$trap_end" TERM; }
 source "$(dirname "$0")/_lib.sh"
 vivi_load_env; vivi_require VIVI_REPO VIVI_MERGE_FLAGS VIVI_DEFAULT_BRANCH
 usage="usage: merge-verified <pr> [--wait-min N] | <pr> --status | <pr> --release"
@@ -98,8 +199,28 @@ lease_timeout_min=${VIVI_LEASE_TIMEOUT_MIN:-90}
 case "$lease_timeout_min" in ''|*[!0-9]*) vivi_die 2 "VIVI_LEASE_TIMEOUT_MIN must be a number";; esac
 # Shorter than a few heartbeats would break live holders.
 [ "$lease_timeout_min" -ge 5 ] || vivi_die 2 "VIVI_LEASE_TIMEOUT_MIN must be at least 5 (got $lease_timeout_min)"
-# The heartbeat interval while watching CI: a third of the timeout, at most 10 minutes.
-slice_max=$(( lease_timeout_min / 3 )); [ "$slice_max" -le 10 ] || slice_max=10
+lease_max_hold_min=${VIVI_LEASE_MAX_HOLD_MIN:-240}
+case "$lease_max_hold_min" in ''|*[!0-9]*) vivi_die 2 "VIVI_LEASE_MAX_HOLD_MIN must be a number (0 for no cap)";; esac
+queue_timeout_min=${VIVI_LEASE_QUEUE_TIMEOUT_MIN:-10}
+case "$queue_timeout_min" in ''|*[!0-9]*) vivi_die 2 "VIVI_LEASE_QUEUE_TIMEOUT_MIN must be a number";; esac
+# A waiter refreshes its entry once per poll: shorter than a few polls would drop live ones.
+[ "$queue_timeout_min" -ge 2 ] || vivi_die 2 "VIVI_LEASE_QUEUE_TIMEOUT_MIN must be at least 2 (got $queue_timeout_min)"
+# The poll while waiting for the lease, at most a third of the queue timeout.
+lease_poll=${VIVI_LEASE_POLL_SEC:-30}
+case "${lease_poll%%.*}" in ''|*[!0-9]*) ;; *) [ "${lease_poll%%.*}" -lt $(( queue_timeout_min * 20 )) ] || lease_poll=$(( queue_timeout_min * 20 ));; esac
+# A waiter reads a live holder's PR state from GitHub at most every four polls, two minutes
+# by default: a holder that merged or closed is rare (it gives the lease back itself).
+holder_check_sec=0
+case "${lease_poll%%.*}" in ''|*[!0-9]*) ;; *) holder_check_sec=$(( ${lease_poll%%.*} * 4 )); [ "$holder_check_sec" -le 120 ] || holder_check_sec=120;; esac
+# Waiting on this PR's own CI: the poll backs off from base to max while nothing changes;
+# the full read (ci-runs) runs when the runs change, or every ci_full_poll seconds.
+for v in VIVI_CI_POLL_SEC VIVI_CI_POLL_MAX_SEC VIVI_CI_FULL_POLL_SEC VIVI_PARKED_GRACE_SEC; do
+  eval "val=\${$v:-0}"
+  case "$val" in ''|*[!0-9]*) vivi_die 2 "$v must be a whole number of seconds (got $val)";; esac
+done
+ci_poll_base=${VIVI_CI_POLL_SEC:-30}; ci_poll_max=${VIVI_CI_POLL_MAX_SEC:-120}
+[ "$ci_poll_max" -ge "$ci_poll_base" ] || ci_poll_max=$ci_poll_base
+ci_full_poll=${VIVI_CI_FULL_POLL_SEC:-300}; parked_grace=${VIVI_PARKED_GRACE_SEC:-600}
 here=$(dirname "$0")
 view() { vivi_gh pr view "$pr" --repo "$VIVI_REPO" --json state,mergedAt,mergeCommit; }
 emit() { jq -nc --argjson pr "$pr" --arg state "$1" --arg mc "$2" --arg reason "$3" --arg head "${4:-}" --argjson extra "${5:-null}" '{schema:"MERGE_RESULT", pr:$pr, state:$state} + (if $mc!="" then {merge_commit:$mc} else {} end) + (if $head!="" then {head_sha:$head} else {} end) + (if $reason!="" then {reason:$reason} else {} end) + ($extra // {})'; }
@@ -113,31 +234,187 @@ emit() { jq -nc --argjson pr "$pr" --arg state "$1" --arg mc "$2" --arg reason "
 common=$(git rev-parse --git-common-dir 2>/dev/null) || vivi_die 2 "not inside a git repository"
 common=$(cd "$common" && pwd)
 lease="$common/vivi-merge-lease"
+queue_dir="$lease.queue"
 mine=""          # the link target of the lease this run holds
 keep_lease=""    # set when an exit should keep it (exit 5, own CI still pending)
-tmp_err=$(mktemp)
+keep_marker=""   # set when a refusal should keep this PR's update marker (its CI is pending)
+tmp_err=""      # made right after on_exit is the EXIT trap, so a signal cannot leak it
 sha_shape='^[0-9a-f]{40}$'
 on_exit() {
   local rc=$?
   rm -f "$tmp_err"
+  # A signal while it starts up, before the functions below exist and before it has taken
+  # anything: nothing to clean up, and the status is the signal's own.
+  [ -n "${exit_ready:-}" ] || exit "$rc"
+  # A regeneration's worktree and fetched refs never outlive the run.
+  if [ -n "${regen_wt:-}${regen_refs:-}" ]; then regen_cleanup; fi
   # Killed or failed inside a guarded step: drop the guard first, or the release below
   # would wait on our own guard.
-  if [ -n "$guard_held" ]; then guard_drop; fi
+  # A signal right after the pid file was created, before guard_held was set, still drops it.
+  if [ -n "$guard_held" ] || [ "$(cat "$lease.guard/pid" 2>/dev/null || true)" = "$$" ]; then guard_drop; fi
   # A transient failure keeps it too: the caller runs again and the lease times out if not.
-  if [ -n "$mine" ] && [ -z "$keep_lease" ] && [ "$rc" -ne 3 ]; then lease_release; fi
+  if [ -n "$mine" ]; then
+    if [ -z "$keep_lease" ] && [ "$rc" -ne 3 ]; then lease_release; else lease_mark_kept; fi
+  fi
+  # Merged or refused: this PR is done waiting, so it leaves the lease queue now rather
+  # than at the timeout. Waiting (6), transient (3) and a kill keep the place; it expires
+  # if the caller does not come back.
+  case "$action:$rc" in
+    merge:0|merge:1|merge:2|merge:4) queue_leave;;
+    merge:*) queue_detach;;
+  esac
+  # The update marker goes with a merge or a refusal; a wait (5, 6), a transient failure,
+  # a kill, or a refusal for CI still pending (its turn is kept) keeps it.
+  case "$action:$rc" in
+    merge:0) marker_drop;;
+    merge:1|merge:2|merge:4) [ -n "$keep_marker$keep_lease" ] || marker_drop;;
+  esac
   exit "$rc"
 }
 trap on_exit EXIT
+tmp_err=$(mktemp)
+
+# ---- who is alive --------------------------------------------------------------------
+# A process is named by its pid AND its start time, so a pid the system reused for a later
+# process never passes for the one recorded. Judged on the recording host only.
+# "This host" is the hostname plus, on Linux, the pid namespace and the boot: a container
+# or sandbox sharing the hostname (or a clone on a shared disk) sees other pids, and must
+# never judge a process it cannot see as gone.
+this_host=$(hostname 2>/dev/null || echo unknown)
+if [ -r /proc/self/stat ]; then
+  this_host="$this_host:$(readlink /proc/self/ns/pid 2>/dev/null || echo nons):$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo noboot)"
+fi
+proc_start() {  # <pid>: its start time (Linux: ticks since boot; else ps's lstart in UTC), or empty
+  local pid=$1 stat f
+  case "$pid" in ''|*[!0-9]*) return 0;; esac
+  if [ -r /proc/self/stat ]; then
+    stat=$(cat "/proc/$pid/stat" 2>/dev/null) || return 0
+    # Field 2 (the command) may hold spaces and parens: count from after its last ')'.
+    read -r -a f <<<"${stat##*) }"
+    printf '%s\n' "${f[19]:-}"; return 0
+  fi
+  { TZ=UTC LC_ALL=C ps -o lstart= -p "$pid" 2>/dev/null || true; } | awk 'NR == 1 { $1 = $1; print }'
+}
+proc_sid() {  # <pid>: its session id, on Linux only (ps on macOS reports 0 for every process)
+  local pid=$1 stat f
+  case "$pid" in ''|*[!0-9]*) return 0;; esac
+  [ -r /proc/self/stat ] || return 0
+  stat=$(cat "/proc/$pid/stat" 2>/dev/null) || return 0
+  read -r -a f <<<"${stat##*) }"
+  printf '%s\n' "${f[3]:-}"
+}
+proc_exists() {  # <pid>: 1 only when there is no such process (EPERM still means it exists)
+  local err
+  err=$(kill -0 "$1" 2>&1) && return 0
+  case "$err" in *[Nn]o\ such\ process*) return 1;; esac
+  return 0
+}
+proc_zombie() {  # <pid>: 0 when it has exited and only waits to be reaped
+  local pid=$1 stat f st
+  if [ -r /proc/self/stat ]; then
+    stat=$(cat "/proc/$pid/stat" 2>/dev/null) || return 1
+    read -r -a f <<<"${stat##*) }"
+    [ "${f[0]:-}" = Z ] || return 1
+    # A main thread that exited while other threads run shows Z too: still alive.
+    set -- "/proc/$pid/task"/*
+    [ "$#" -le 1 ]; return
+  fi
+  st=$(ps -o stat= -p "$pid" 2>/dev/null || true)
+  case "${st//[[:space:]]/}" in Z*) return 0;; esac
+  return 1
+}
+proc_check() {  # <pid> <start>: alive, gone (no such process, or the pid was reused) or unknown
+  local pid=$1 want=$2 now
+  case "$pid" in ''|*[!0-9]*) echo unknown; return 0;; esac
+  proc_exists "$pid" || { echo gone; return 0; }
+  # A zombie still answers kill -0 and keeps its start time, but it has ended and will
+  # never run merge-verified again: a killed loop stays one until its parent (often pid 1)
+  # reaps it, and a place kept for it would outlive it.
+  if proc_zombie "$pid"; then echo gone; return 0; fi
+  [ -n "$want" ] || { echo unknown; return 0; }
+  now=$(proc_start "$pid")
+  if [ -z "$now" ]; then echo unknown; elif [ "$now" = "$want" ]; then echo alive; else echo gone; fi
+}
+# The session a lease (exit 5, a pending poll, exit 3) or a queue place (exit 6) is kept for
+# once this process exits: VIVI_LEASE_OWNER_PID (none: no session), else Claude Code's
+# CLAUDE_PID, else the nearest ancestor named claude, codex, opencode or gemini. Without
+# one, a kept lease lapses only at the timeout and a kept place at the queue timeout.
+# owner_how: explicit, found, or caller (ident_recheck). callers: the processes that ran
+# this one, "pid:start" (spaces as _), from $PPID up to the session or pid 1, not past either,
+# and on Linux only those in this process's own session (sid): a tmux server or a subreaper
+# such as systemd --user above it never runs merge-verified again.
+self_start=""; owner_pid=""; owner_start=""; owner_how=""; callers=""; owner_moved=""; ident_done=""
+ident_init() {
+  local p i=0 comm my_sid recording=1
+  [ -z "$ident_done" ] || return 0
+  ident_done=1
+  self_start=$(proc_start "$$")
+  case "${VIVI_LEASE_OWNER_PID:-}" in
+    none) return 0;;
+    ''|*[!0-9]*) ;;
+    *) owner_pid=$VIVI_LEASE_OWNER_PID; owner_start=$(proc_start "$owner_pid"); owner_how=explicit; return 0;;
+  esac
+  case "${CLAUDE_PID:-}" in ''|*[!0-9]*) ;; *) ! proc_exists "$CLAUDE_PID" || owner_pid=$CLAUDE_PID;; esac
+  my_sid=$(proc_sid "$$")
+  p=$PPID
+  while [ "$i" -lt 12 ]; do
+    case "$p" in ''|*[!0-9]*) break;; esac
+    [ "$p" -gt 1 ] && [ "$p" != "$owner_pid" ] || break
+    comm=$( { ps -o comm= -p "$p" 2>/dev/null || true; } | awk 'NR == 1')
+    case "${comm##*/}" in claude|codex|opencode|gemini) [ -n "$owner_pid" ] || owner_pid=$p; break;; esac
+    # Past this session's edge it records no more callers; it walks on only to find a session.
+    if [ -n "$recording" ] && [ -n "$my_sid" ] && [ "$(proc_sid "$p")" != "$my_sid" ]; then recording=""; fi
+    if [ -n "$recording" ]; then comm=$(proc_start "$p"); callers="$callers $p:${comm// /_}"
+    elif [ -n "$owner_pid" ]; then break
+    fi
+    p=$( { ps -o ppid= -p "$p" 2>/dev/null || true; } | awk 'NR == 1 { print $1 }')
+    i=$((i + 1))
+  done
+  [ -z "$owner_pid" ] || { owner_start=$(proc_start "$owner_pid"); owner_how=found; }
+}
+# The session that was found ended while this run went on, but a process that ran it is
+# alive: a merge loop left running under nohup outlives the agent session that started it,
+# and runs merge-verified again in a moment. A lease or a place kept for the ended session
+# would be broken or dropped at once by the next waiter, so it is kept for that caller instead: the
+# farthest one still alive, so a wrapper that ends with this run (timeout, nohup) does not
+# stand in for the loop above it. Each is named by its pid and the start time it had when
+# this run began, so a reused pid never passes. With every caller gone as well (the session
+# took them along, and this run is an orphan) it keeps naming the ended session, and goes at
+# once as before. An explicit VIVI_LEASE_OWNER_PID is kept as given. Outside the guard: ps.
+ident_recheck() {
+  local c far="" start
+  [ -n "$ident_done" ] && [ "$owner_how" = found ] || return 0
+  [ "$(proc_check "$owner_pid" "$owner_start")" = gone ] || return 0
+  for c in $callers; do
+    start=${c#*:}; start=${start//_/ }
+    if [ "$(proc_check "${c%%:*}" "$start")" = alive ]; then far=$c; fi
+  done
+  [ -n "$far" ] || return 0
+  start=${far#*:}
+  owner_pid=${far%%:*}; owner_start=${start//_/ }; owner_how=caller; owner_moved=1
+}
+
 lease_target() { readlink "$lease" 2>/dev/null || true; }
 lease_field() {  # <key> [target]: a field of the lease's owner file
   local t=${2:-$(lease_target)}
   [ -n "$t" ] || return 0
-  sed -n "s/^$1=//p" "$t/owner" 2>/dev/null | head -n 1
+  # Never fails: the owner file can vanish between readlink and sed (a release or a break),
+  # and under pipefail a caller's assignment would otherwise end the script.
+  { sed -n "s/^$1=//p" "$t/owner" 2>/dev/null || true; } | awk 'NR == 1'  # awk reads it all: head would SIGPIPE sed
 }
-lease_owner_text() {  # <dir> <acquired>
-  printf 'pr=%s\nrepo=%s\nhead=%s\nworktree=%s\nhost=%s\npid=%s\nacquired=%s\nheartbeat=%s\n' \
+lease_owner_text() {  # <dir> <acquired> [hold_since]
+  # hold_since starts the hold cap's clock: the take, or the last branch update under it.
+  # state=running: this process (pid, pid_start) acts on it; lease_mark_kept says it was
+  # kept past the exit for its session (owner_pid, owner_start).
+  local since=${3:-}
+  ident_init
+  [ -n "$since" ] || since=$(sed -n 's/^hold_since=//p' "$1/owner" 2>/dev/null | awk 'NR == 1')
+  # on_exit=keep: this run keeps the lease however it ends (it waits on its own CI), so a
+  # holder killed outright is judged by its session, like a kept lease (lease_holder_gone).
+  printf 'pr=%s\nrepo=%s\nhead=%s\nworktree=%s\nhost=%s\npid=%s\npid_start=%s\nowner_pid=%s\nowner_start=%s\nstate=running\non_exit=%s\nacquired=%s\nhold_since=%s\nheartbeat=%s\n' \
     "$pr" "$VIVI_REPO" "${head:-}" "$(git rev-parse --show-toplevel 2>/dev/null || pwd)" \
-    "$(hostname 2>/dev/null || echo unknown)" "$$" "$2" "$(date +%s)" > "$1/owner.tmp" && mv "$1/owner.tmp" "$1/owner"
+    "$this_host" "$$" "$self_start" "$owner_pid" "$owner_start" "$([ -n "$keep_lease" ] && echo keep || echo release)" \
+    "$2" "${since:-$2}" "$(date +%s)" > "$1/owner.tmp" && mv "$1/owner.tmp" "$1/owner"
 }
 # Every change to the lease (take, refresh, break, give back) happens under a guard, a
 # second mkdir lock held for a few milliseconds and never across an API call. That makes
@@ -145,16 +422,19 @@ lease_owner_text() {  # <dir> <acquired>
 # The guard records its owner's pid. It is removed by someone else only when it is older
 # than 30 seconds AND that process is gone (a crash), never a live process's; a guard
 # whose age cannot be read counts as new.
+# Concurrent mkdir calls can both report success. Only the process that creates
+# the pid file holds the guard. Bash uses O_EXCL under noclobber (set -C).
 guard_held=""
 mtime() { vivi_mtime "$1"; }
-guard_take() {
+guard_take() {  # [soft]: give up with 1 instead of exit 3 (for the EXIT trap)
   local tries=0 owner start
   start=$(date +%s)
-  until mkdir "$lease.guard" 2>/dev/null; do
+  until mkdir "$lease.guard" 2>/dev/null && ( set -C; echo "$$" > "$lease.guard/pid" ) 2>/dev/null; do
     # A live process holding the guard this long is stuck (suspended, or a laptop that
     # slept mid-step). Give up as a transient failure (exit 3) rather than wait forever.
     if [ $(( $(date +%s) - start )) -ge "${VIVI_GUARD_MAX_SEC:-120}" ]; then
       echo "error: the merge lease guard $lease.guard is held by live pid $(cat "$lease.guard/pid" 2>/dev/null || echo '?'); run merge-verified again" >&2
+      [ "${1:-}" = soft ] && return 1
       exit 3
     fi
     tries=$((tries + 1))
@@ -167,38 +447,373 @@ guard_take() {
     fi
     sleep 0.2
   done
-  echo "$$" > "$lease.guard/pid" 2>/dev/null || true
   guard_held=1
 }
 guard_drop() { rm -f "$lease.guard/pid"; rmdir "$lease.guard" 2>/dev/null || true; guard_held=""; }
-lease_still_mine() { [ -n "$mine" ] && [ "$(lease_target)" = "$mine" ]; }
+# Still this run's: the link points at its directory AND the record there names this process.
+# An adopted lease keeps its directory, so the link alone cannot tell this run from a later
+# one that took the lease over; the record's pid can (only the run itself writes it).
+lease_still_mine() { [ -n "$mine" ] && [ "$(lease_target)" = "$mine" ] && [ "$(lease_field pid "$mine")" = "$$" ]; }
 # Refresh the heartbeat; 6 (and mine cleared) when the lease is no longer this run's.
+# [hold_since]: restart the hold cap's clock (after a branch update).
 lease_touch() {
   local rc=0
   [ -n "$mine" ] || return 0
+  ident_recheck
   guard_take
-  if lease_still_mine; then lease_owner_text "$mine" "$(lease_field acquired "$mine")" || rc=6; else rc=6; fi
+  if lease_still_mine && ! owner_live_other "$mine"; then lease_owner_text "$mine" "$(lease_field acquired "$mine")" "${1:-}" || rc=6; else rc=6; fi
   guard_drop
   [ "$rc" -eq 0 ] || mine=""
   return "$rc"
 }
-lease_json() {  # the lease as JSON, for --status and refusals
-  local t; t=$(lease_target)
-  if [ -z "$t" ]; then echo '{"held":false}'; return; fi
+# On an exit that keeps the lease: from now on it is alive while its session is. The
+# heartbeat is left as it is (a head with no CI run must still lapse at the timeout).
+lease_mark_kept() {
+  [ -n "$mine" ] || return 0
+  ident_recheck  # its session may have ended while it ran: kept for its caller then
+  guard_take soft || return 0
+  if lease_still_mine && [ -f "$mine/owner" ]; then
+    if [ "$owner_how" = caller ]; then  # the session it names ended: kept for the caller
+      { awk '!/^(state|owner_pid|owner_start)=/' "$mine/owner" && printf 'owner_pid=%s\nowner_start=%s\nstate=kept\n' "$owner_pid" "$owner_start"; } > "$mine/owner.tmp" && mv "$mine/owner.tmp" "$mine/owner" || true
+    else
+      { awk '!/^state=/' "$mine/owner" && echo state=kept; } > "$mine/owner.tmp" && mv "$mine/owner.tmp" "$mine/owner" || true
+    fi
+  fi
+  guard_drop
+}
+# Rewrites the owner record for THIS run (its pid and session, state=running, on_exit from
+# keep_lease) and leaves the heartbeat as it was. Called when a wait on its own CI starts
+# (on_exit=keep, so even a holder killed outright keeps the lease for its session) and when
+# it ends (on_exit=release again). A resumed lease thus never goes on naming the previous
+# run's dead pid or ended session. 6 (and mine cleared) when the lease is lost.
+lease_reown() {
+  local rc=0 beat
+  [ -n "$mine" ] || return 6
+  ident_recheck
+  guard_take
+  if lease_still_mine && [ -f "$mine/owner" ] && ! owner_live_other "$mine"; then
+    beat=$(lease_field heartbeat "$mine")
+    if lease_owner_text "$mine" "$(lease_field acquired "$mine")"; then
+      case "$beat" in
+        ''|*[!0-9]*) ;;
+        *) { awk '!/^heartbeat=/' "$mine/owner" && echo "heartbeat=$beat"; } > "$mine/owner.tmp" \
+             && mv "$mine/owner.tmp" "$mine/owner" || rc=6;;
+      esac
+    else rc=6; fi
+  else rc=6; fi
+  guard_drop
+  [ "$rc" -eq 0 ] || mine=""
+  return "$rc"
+}
+# 0 when the lease at <target> (this PR's) is acted on by a live merge-verified other than
+# this one: state running, its pid alive on this host. Two runs for one PR never both act
+# (a nohup'd wait still running when the worker runs it again): the later one leaves it.
+busy_pid=""
+owner_live_other() {  # <target>: 0 when its record says running, by a live pid that is not $$
+  local t=$1 p
+  busy_pid=""
+  [ "$(lease_field state "$t")" = running ] && [ "$(lease_field host "$t")" = "$this_host" ] || return 1
+  p=$(lease_field pid "$t")
+  [ -n "$p" ] && [ "$p" != "$$" ] || return 1
+  [ "$(proc_check "$p" "$(lease_field pid_start "$t")")" = alive ] || return 1
+  busy_pid=$p
+}
+# Taking over a record that names another pid as running: say what was judged, on stderr.
+takeover_note() {  # <target>
+  local t=$1 p st
+  [ "$(lease_field state "$t")" = running ] || return 0
+  p=$(lease_field pid "$t"); [ -n "$p" ] && [ "$p" != "$$" ] || return 0
+  st=$(lease_field pid_start "$t")
+  echo "merge-verified: PR #$pr takes over its lease record from pid $p (state running; process check: $(proc_check "$p" "$st"); recorded start '$st', now '$(proc_start "$p")'; host $([ "$(lease_field host "$t")" = "$this_host" ] && echo same || echo "differs: $(lease_field host "$t") vs $this_host"))" >&2
+}
+lease_pr_busy() {
+  [ -n "$1" ] && [ "$(lease_field pr "$1")" = "$pr" ] || return 1
+  owner_live_other "$1"
+}
+# Takes over this PR's lease at <target> from an earlier run, in one guarded step: checks no
+# live run acts on it, and writes this run's pid into it (heartbeat kept). 0 adopted, 1 a
+# live run for this PR holds it (busy_pid), 2 it is not this PR's lease (or is gone).
+lease_adopt() {
+  local t=$1 rc=0 beat
+  [ -n "$t" ] || return 2
+  ident_recheck
+  guard_take
+  if [ "$(lease_target)" != "$t" ] || [ "$(lease_field pr "$t")" != "$pr" ] || [ ! -f "$t/owner" ]; then rc=2
+  elif owner_live_other "$t"; then rc=1
+  else
+    takeover_note "$t"
+    beat=$(lease_field heartbeat "$t")
+    if lease_owner_text "$t" "$(lease_field acquired "$t")"; then
+      case "$beat" in
+        ''|*[!0-9]*) ;;
+        *) { awk '!/^heartbeat=/' "$t/owner" && echo "heartbeat=$beat"; } > "$t/owner.tmp" && mv "$t/owner.tmp" "$t/owner" || rc=2;;
+      esac
+    else rc=2; fi
+  fi
+  guard_drop
+  [ "$rc" -ne 0 ] || mine=$t
+  return "$rc"
+}
+same_pr_busy_exit() {
+  emit waiting "" "another merge-verified for this PR is running (pid $busy_pid on this host) and holds its merge lease; it was left alone. Let it finish (or stop that process), then run merge-verified again" "${head:-}" \
+    "$(jq -nc --argjson l "$(lease_json)" '{lease:$l}')"
+  exit 6
+}
+# 0 when the holder at <target> provably no longer runs on this host; sets holder_why.
+# running: its merge-verified died without giving it back (SIGKILL, a crash). kept: the
+# session it was kept for is gone. An owner file without a state (an older script), from
+# another host, or naming nobody is never judged here: the timeout still applies.
+holder_why=""
+lease_holder_gone() {
+  local t=$1 p
+  [ "$(lease_field host "$t")" = "$this_host" ] || return 1
+  case "$(lease_field state "$t")" in
+    running)
+      p=$(lease_field pid "$t")
+      [ "$(proc_check "$p" "$(lease_field pid_start "$t")")" = gone ] || return 1
+      if [ "$(lease_field on_exit "$t")" = keep ]; then
+        # It was waiting on its own CI, so it keeps the lease for its session, as on exit 5.
+        p=$(lease_field owner_pid "$t")
+        [ "$(proc_check "$p" "$(lease_field owner_start "$t")")" = gone ] || return 1
+        holder_why="its merge-verified, waiting on its own CI, is gone, and so is the session it was kept for (pid $p on this host)"
+        return 0
+      fi
+      holder_why="its merge-verified process (pid $p on this host) is gone";;
+    kept)
+      p=$(lease_field owner_pid "$t")
+      [ "$(proc_check "$p" "$(lease_field owner_start "$t")")" = gone ] || return 1
+      holder_why="the session it was kept for (pid $p on this host) is gone";;
+    *) return 1;;
+  esac
+}
+lease_holder_process() {  # <target>: alive, gone or unknown, for --status
+  local t=$1 p
+  [ "$(lease_field host "$t")" = "$this_host" ] || { echo unknown; return 0; }
+  case "$(lease_field state "$t")" in
+    running)
+      p=$(proc_check "$(lease_field pid "$t")" "$(lease_field pid_start "$t")")
+      if [ "$p" = gone ] && [ "$(lease_field on_exit "$t")" = keep ]; then
+        proc_check "$(lease_field owner_pid "$t")" "$(lease_field owner_start "$t")"
+      else echo "$p"; fi;;
+    kept) proc_check "$(lease_field owner_pid "$t")" "$(lease_field owner_start "$t")";;
+    *) echo unknown;;
+  esac
+}
+# While its own CI runs, the holder refreshes the heartbeat on every run and between watch
+# slices, up to lease_max_hold_min after it took the lease or last updated the branch;
+# past that it gives the lease up. Sets lease_note to what happened. 0 kept, 1 given up at
+# the cap, 6 lost (broken or taken over meanwhile).
+# [norefresh]: no CI run exists on the head yet; only the cap is checked and that the lease is
+# still this run's, and the heartbeat is left to lapse at the timeout unless a run starts.
+lease_note=""
+lease_keep_while_ci() {
+  local since held cap_text=""
+  lease_note="this PR lost the merge lease (it was broken or taken over); run merge-verified again once its CI is green"
+  [ -n "$mine" ] || return 6
+  since=$(lease_field hold_since "$mine")
+  case "$since" in ''|*[!0-9]*) since=$(lease_field acquired "$mine");; esac
+  case "$since" in ''|*[!0-9]*) since=$(date +%s);; esac
+  held=$(( ($(date +%s) - since) / 60 ))
+  if [ "$lease_max_hold_min" -gt 0 ] && [ "$held" -ge "$lease_max_hold_min" ] && lease_still_mine; then
+    lease_release
+    marker_drop  # the claim to the front goes too: the hold it would resume is spent
+    lease_note="this PR gave up the merge lease: it held it for $held min while its CI ran, and the cap is $lease_max_hold_min min (VIVI_LEASE_MAX_HOLD_MIN). Run merge-verified again once its CI is green; it takes the lease again then, or joins the lease queue for it"
+    return 1
+  fi
+  if [ "$lease_max_hold_min" -gt 0 ]; then cap_text="; $(( lease_max_hold_min - held )) min left of the $lease_max_hold_min min cap"; fi
+  if [ "${1:-}" = norefresh ]; then
+    lease_still_mine || { mine=""; return 6; }
+    # Its session ended meanwhile: the record names the caller from now on (the heartbeat
+    # is left as it is), so a kill outright still keeps the lease while the caller lives.
+    ident_recheck
+    if [ -n "$owner_moved" ]; then owner_moved=""; lease_reown || return 6; fi
+    lease_note="this PR keeps the merge lease, but it is not refreshed while no CI run exists on the head, so it lapses at the $lease_timeout_min min timeout unless a run starts$cap_text"
+    return 0
+  fi
+  lease_touch || return 6
+  lease_note="this PR keeps the merge lease while its CI runs (heartbeat refreshed$cap_text)"
+  return 0
+}
+lease_json() {  # the lease and its queue as JSON, for --status and refusals
+  local t q; t=$(lease_target); q=$(queue_json)
+  if [ -z "$t" ]; then
+    jq -nc --argjson q "$q" --argjson me "$pr" '{held:false} + (if $q == [] then {} else {queue:$q, queue_position:(($q | map(.pr) | index($me)) as $i | if $i == null then null else $i + 1 end)} end)'
+    return
+  fi
   jq -nc --arg p "$(lease_field pr "$t")" --arg w "$(lease_field worktree "$t")" --arg h "$(lease_field host "$t")" \
     --arg a "$(lease_field acquired "$t")" --arg b "$(lease_field heartbeat "$t")" --arg me "$pr" \
-    --argjson tm "$lease_timeout_min" --arg now "$(date +%s)" '
+    --arg st "$(lease_field state "$t")" --arg proc "$(lease_holder_process "$t")" \
+    --argjson tm "$lease_timeout_min" --arg now "$(date +%s)" --argjson q "$q" '
     {held:true, holder_pr:($p|tonumber? // null), worktree:$w, host:$h,
      acquired_at:($a|tonumber? // null), heartbeat_at:($b|tonumber? // null), mine:($p==$me),
-     expires_in_sec:((($b|tonumber? // 0) + $tm*60) - ($now|tonumber))}'
+     age_sec:(if ($a|tonumber? // null) then ($now|tonumber) - ($a|tonumber) else null end),
+     holder_state:(if $st == "" then null else $st end), holder_process:$proc,
+     expires_in_sec:((($b|tonumber? // 0) + $tm*60) - ($now|tonumber))}
+    + (if $q == [] then {} else {queue:$q, queue_position:(($q | map(.pr) | index($me|tonumber)) as $i | if $i == null then null else $i + 1 end)} end)'
 }
-# Breaks the lease at <target> when its PR is merged or closed, or it timed out. The
+# ---- lease queue ---------------------------------------------------------------------
+# First come, first served. Each waiting PR has one entry: a file in $queue_dir named
+# <sequence>.<pr>, the sequence one past the last entry's when it joined, so the names
+# sort in arrival order. Joining, refreshing, pruning and leaving happen under the lease
+# guard, as does "the lease is free and this PR is first: take it", so two waiters can
+# never both be first. An entry keeps its name (its place) while its PR refreshes it,
+# and expires queue_timeout_min after its last refresh.
+ticket_field() {  # <key> <entry file>; never fails (an entry can be dropped mid-read)
+  { sed -n "s/^$1=//p" "$2" 2>/dev/null || true; } | awk 'NR == 1'
+}
+# Under the guard: drop entries whose waiter stopped refreshing them, whose --wait-min
+# process on this host is gone without a word (killed; pid and start time, so a reused
+# pid does not keep it), whose kept place's session on this host is gone, or whose PR
+# holds the lease now (a script that predates the queue took it). [holder_pr]: the lease
+# holder's PR.
+queue_prune() {
+  local f beat who wpid why now host opid; now=$(date +%s); host=$this_host
+  for f in "$queue_dir"/[0-9]*; do
+    [ -f "$f" ] || continue
+    who=$(ticket_field pr "$f"); why=""
+    beat=$(ticket_field heartbeat "$f"); case "$beat" in ''|*[!0-9]*) beat=0;; esac
+    wpid=$(ticket_field waiting_pid "$f")
+    if [ $(( now - beat )) -ge $(( queue_timeout_min * 60 )) ]; then
+      why="not refreshed for $(( (now - beat) / 60 )) min"
+    elif [ -n "$wpid" ] && [ "$(ticket_field host "$f")" = "$host" ] \
+         && [ "$(proc_check "$wpid" "$(ticket_field waiting_start "$f")")" = gone ] && [ "$who" != "$pr" ]; then
+      why="its waiting process $wpid is gone"
+    elif [ -z "$wpid" ] && opid=$(ticket_field owner_pid "$f") && [ -n "$opid" ] && [ "$who" != "$pr" ] \
+         && [ "$(ticket_field host "$f")" = "$host" ] && [ "$(proc_check "$opid" "$(ticket_field owner_start "$f")")" = gone ]; then
+      why="the session it waits for (pid $opid) is gone"
+    elif [ -n "${1:-}" ] && [ "$who" = "$1" ]; then
+      why="its PR holds the merge lease"
+    fi
+    if [ -n "$why" ]; then
+      rm -f "$f"; echo "lease queue entry of PR #${who:-?} dropped: $why" >&2
+    fi
+  done
+}
+# Under the guard, after a prune: the PR first in the queue, or nothing.
+queue_first() {
+  local f
+  for f in "$queue_dir"/[0-9]*; do
+    [ -f "$f" ] || continue
+    ticket_field pr "$f"; return 0
+  done
+}
+# Under the guard: keep this PR's place, refreshed, or take one at the back.
+# [waiting_pid]: the process that keeps polling for it (a --wait-min wait), if any.
+# With queue_front set (a reclaim, see the update marker), the place is first in line; with
+# queue_back set (that claim ran out), it goes to the back.
+queue_front=""; queue_back=""
+queue_join() {
+  local f entry="" last=0 first="" first_seq="" seq enqueued
+  mkdir -p "$queue_dir" 2>/dev/null || vivi_die 2 "cannot write the lease queue under $common"
+  for f in "$queue_dir"/[0-9]*; do
+    [ -f "$f" ] || continue
+    last=${f##*/}; last=${last%%.*}
+    [ -n "$first" ] || { first=$f; first_seq=$last; }
+    case "$f" in
+      *".$pr") if [ -z "$entry" ]; then entry=$f; else rm -f "$f"; fi;;
+    esac
+  done
+  case "$last" in ''|*[!0-9]*) last=0;; esac
+  if [ -n "$queue_front" ] && [ -n "$entry" ] && [ "$entry" != "$first" ]; then
+    enqueued=$(ticket_field enqueued "$entry"); rm -f "$entry"; entry=""
+  fi
+  if [ -n "$queue_back" ] && [ -n "$entry" ] && [ "${entry##*/}" != "$(printf '%012d.%s' "$(( 10#$last ))" "$pr")" ]; then
+    rm -f "$entry"; entry=""
+  fi
+  if [ -z "$entry" ]; then
+    # An empty queue starts high, so a reclaim can always go in front of its first entry.
+    if [ -z "$first" ]; then seq=1000000000; else seq=$(( 10#$last + 1 )); fi
+    if [ -n "$queue_front" ] && [ -n "$first" ]; then
+      case "$first_seq" in ''|*[!0-9]*) seq=0;; *) seq=$(( 10#$first_seq )); [ "$seq" -eq 0 ] || seq=$((seq - 1));; esac
+      echo "PR #$pr goes back to the front of the lease queue: merge-verified updated its branch to this head and the hold on it is inside the cap" >&2
+    fi
+    entry=$(printf '%s/%012d.%s' "$queue_dir" "$seq" "$pr"); enqueued=${enqueued:-$(date +%s)}
+  else
+    enqueued=$(ticket_field enqueued "$entry")
+  fi
+  ident_init
+  printf 'pr=%s\nrepo=%s\nhead=%s\nworktree=%s\nhost=%s\npid=%s\nwaiting_pid=%s\nwaiting_start=%s\nowner_pid=%s\nowner_start=%s\nenqueued=%s\nheartbeat=%s\n' \
+    "$pr" "$VIVI_REPO" "${head:-}" "$(git rev-parse --show-toplevel 2>/dev/null || pwd)" \
+    "$this_host" "$$" "${1:-}" "$([ -n "${1:-}" ] && echo "$self_start")" "$owner_pid" "$owner_start" \
+    "${enqueued:-$(date +%s)}" "$(date +%s)" > "$queue_dir/.tmp.$$" \
+    && mv "$queue_dir/.tmp.$$" "$entry" || vivi_die 2 "cannot write the lease queue under $common"
+}
+queue_leave_locked() { rm -f "$queue_dir"/[0-9]*".$pr" 2>/dev/null || true; }
+queue_mine() {  # 0 when this PR has an entry (read without the guard)
+  local f
+  for f in "$queue_dir"/[0-9]*".$pr"; do [ -f "$f" ] && return 0; done
+  return 1
+}
+queue_leave() {  # from the EXIT trap: never exit 3 over it, the entry expires anyway
+  queue_mine || return 0
+  guard_take soft || return 0
+  queue_leave_locked; guard_drop
+}
+# This run stops polling but the PR keeps its place (exit 6, 3, or a kill the trap saw):
+# the entry no longer names a waiting process, and expires unless the PR runs again.
+queue_detach() {
+  queue_front=""; queue_back=""  # a kept place stays where it is
+  queue_mine || return 0
+  ident_recheck  # its session may have ended while it waited: kept for its caller then
+  guard_take soft || return 0
+  if queue_mine; then queue_join; fi
+  guard_drop
+}
+# The queue as a JSON array, first in line first; expired entries are left out.
+queue_json() {
+  local f now; now=$(date +%s)
+  for f in "$queue_dir"/[0-9]*; do
+    [ -f "$f" ] || continue
+    printf '%s %s %s\n' "$(ticket_field pr "$f")" "$(ticket_field enqueued "$f")" "$(ticket_field heartbeat "$f")"
+  done | jq -Rnc --argjson tm "$queue_timeout_min" --argjson now "$now" '
+    [inputs | split(" ") | {pr:(.[0]|tonumber? // null), enqueued_at:(.[1]|tonumber? // null), heartbeat_at:(.[2]|tonumber? // null)}
+     | . + {expires_in_sec:(((.heartbeat_at // 0) + $tm*60) - $now)} | select(.expires_in_sec > 0)]'
+}
+# "this PR is number N in the lease queue (after #a, #b)" for messages, or nothing.
+queue_text() {
+  printf '%s' "$1" | jq -r --argjson me "$pr" '
+    (.queue // []) as $q | ($q | map(.pr) | index($me)) as $i
+    | if $i == null then empty
+      else "this PR is number \($i + 1) in the lease queue" + (if $i > 0 then " (after #\($q[0:$i] | map(.pr | tostring) | join(", #")))" else "" end) end'
+}
+# ---- update marker -------------------------------------------------------------------
+# When merge-verified updates a PR's branch under the lease it records the new head and the
+# hold clock in $lease.updates/<pr>. That PR was at the front: should it lose the lease
+# while CI on that head runs (its session ended, a timeout), a later run on the SAME head,
+# inside the hold cap counted from the update, goes back to the front (lease_acquire)
+# instead of to the back of the queue. A merge or a refusal removes it; a push (a new
+# head) or the cap makes it inert.
+marker_dir="$lease.updates"
+marker_since=""
+marker_write() {  # <head> <hold_since>
+  mkdir -p "$marker_dir" 2>/dev/null || return 0
+  printf 'pr=%s\nhead=%s\nhold_since=%s\nupdated=%s\n' "$pr" "$1" "$2" "$(date +%s)" > "$marker_dir/.tmp.$$" \
+    && mv "$marker_dir/.tmp.$$" "$marker_dir/$pr" 2>/dev/null || rm -f "$marker_dir/.tmp.$$" 2>/dev/null || true
+}
+marker_drop() { rm -f "$marker_dir/$pr" 2>/dev/null || true; }
+# 0 when this PR's marker names its current head ($head) and the hold it started is inside
+# the cap (with no cap: inside the lease timeout); sets marker_since.
+marker_valid() {
+  local f="$marker_dir/$pr" mhead since limit
+  marker_since=""
+  [ -f "$f" ] && [ -n "${head:-}" ] || return 1
+  mhead=$(ticket_field head "$f"); since=$(ticket_field hold_since "$f")
+  [ "$mhead" = "$head" ] || return 1
+  case "$since" in ''|*[!0-9]*) return 1;; esac
+  limit=$lease_max_hold_min; [ "$limit" -gt 0 ] || limit=$lease_timeout_min
+  [ $(( $(date +%s) - since )) -lt $(( limit * 60 )) ] || return 1
+  marker_since=$since
+}
+# Breaks the lease at <target> when its PR is merged or closed, when it timed out, or at
+# once when its holder provably no longer runs on this host (lease_holder_gone). The
 # judgment (which may read GitHub) happens outside the guard; the break happens inside
-# it, and only if the link still points at <target> with the heartbeat that was judged.
-# A holder that refreshed its heartbeat meanwhile, or a new lease, is left alone.
+# it, and only if the link still points at <target> with the heartbeat, state and pid
+# that were judged. A holder that refreshed or resumed meanwhile, or a new lease, is left
+# alone.
 lease_break_if_stale() {
-  local t=$1 holder beat judged_beat now state why=""
+  local t=$1 holder beat judged_beat judged_state judged_pid now state why=""
   holder=$(lease_field pr "$t"); beat=$(lease_field heartbeat "$t"); judged_beat=$beat; now=$(date +%s)
+  judged_state=$(lease_field state "$t"); judged_pid=$(lease_field pid "$t")
   if [ ! -f "$t/owner" ]; then
     # A link to nothing: the holder's directory is gone (cleaned up, or a crash).
     why="its owner record is missing"
@@ -206,58 +821,104 @@ lease_break_if_stale() {
     case "$beat" in ''|*[!0-9]*) beat=0;; esac
     if [ $((now - beat)) -ge $((lease_timeout_min * 60)) ]; then
       why="not touched for $(( (now - beat) / 60 )) min"
+    elif lease_holder_gone "$t"; then
+      why=$holder_why
     elif [ -n "$holder" ]; then
-      state=$(vivi_gh pr view "$holder" --repo "$VIVI_REPO" --json state --jq .state 2>/dev/null) || state=""
-      case "$state" in MERGED|CLOSED) why="its PR #$holder is $state";; esac
+      # Read from GitHub at most every holder_check_sec for the same lease: a waiter polls
+      # often, and a holder whose PR merged or closed normally gives the lease back itself.
+      if [ "$t" != "$holder_checked_t" ] || [ $(( now - holder_checked_at )) -ge "$holder_check_sec" ]; then
+        holder_checked_t=$t; holder_checked_at=$now
+        state=$(vivi_gh pr view "$holder" --repo "$VIVI_REPO" --json state --jq .state 2>/dev/null) || state=""
+        case "$state" in MERGED|CLOSED) why="its PR #$holder is $state";; esac
+      fi
     else
       why="it names no PR"
     fi
   fi
   [ -n "$why" ] || return 1
   guard_take
-  if [ "$(lease_target)" = "$t" ] && [ "$(lease_field heartbeat "$t")" = "$judged_beat" ]; then
+  if [ "$(lease_target)" = "$t" ] && [ "$(lease_field heartbeat "$t")" = "$judged_beat" ] \
+     && [ "$(lease_field state "$t")" = "$judged_state" ] && [ "$(lease_field pid "$t")" = "$judged_pid" ]; then
     rm -f "$lease"; rm -rf "$t"
     echo "merge lease of PR #${holder:-?} broken: $why" >&2
   fi
   guard_drop
   return 0
 }
-# 0 acquired (or already ours), 6 held by another PR after waiting up to wait_min.
+# 0 acquired (or already ours), 6 held by another PR, or free while an earlier PR is
+# first in the lease queue, after waiting up to wait_min. Until it gets the lease, every
+# pass keeps this PR's place in the queue and refreshes it.
+holder_checked_t=""; holder_checked_at=0
+# [claim]: called only because of the claim to the front (the pending wait); when the claim
+# runs out during the wait, return 8 instead of waiting on as an ordinary PR.
 lease_acquire() {
-  local deadline t d rc
-  if [ -n "$mine" ]; then lease_touch; return $?; fi
+  local deadline t d rc first reclaim_since="" claimed="" mode=${1:-}
+  ident_init  # before any guard: it may run ps a dozen times
+  # Already ours: refresh it. Lost meanwhile: wait in the queue like everyone else.
+  if [ -n "$mine" ] && lease_touch; then return 0; fi
+  # merge-verified updated this PR's branch to this very head and the hold is inside the
+  # cap: it was at the front, so it goes back there, and keeps the hold clock it had.
   deadline=$(( $(date +%s) + wait_min * 60 ))
   while :; do
+    # Checked on every pass: a claim that runs past the cap during the wait ends there.
+    queue_back=""
+    if marker_valid; then reclaim_since=$marker_since; queue_front=1; claimed=1
+    else
+      reclaim_since=""; queue_front=""
+      if [ -n "$claimed" ]; then
+        # The claim ran out (the hold cap) while it waited: its place at the front goes.
+        claimed=""
+        echo "PR #$pr's claim to the front of the lease queue ran out at the hold cap ($lease_max_hold_min min) while it waited" >&2
+        if [ "$mode" = claim ]; then marker_drop; return 8; fi
+        queue_back=1
+      fi
+    fi
+    ident_recheck  # a lease taken or resumed below names a live session or caller
     guard_take
     t=$(lease_target)
-    if [ -z "$t" ] && [ ! -e "$lease" ]; then
+    if [ -z "$t" ] && [ -e "$lease" ]; then
+      guard_drop
+      # Something that is not a lease link sits at the path: never delete it blindly.
+      vivi_die 2 "$lease exists but is not a merge lease link; remove it by hand after checking no merge is running"
+    fi
+    if [ -n "$t" ] && [ "$(lease_field pr "$t")" = "$pr" ]; then
+      # Another live run for this PR acts on it (checked under the guard): leave it alone.
+      if owner_live_other "$t"; then guard_drop; queue_front=""; same_pr_busy_exit; fi
+      # This PR's lease from an earlier run (exit 5): resume it.
+      takeover_note "$t"
+      mine=$t; rc=0; lease_owner_text "$mine" "$(lease_field acquired "$mine")" || rc=6
+      queue_leave_locked
+      guard_drop; [ "$rc" -eq 0 ] || mine=""; return "$rc"
+    fi
+    queue_prune "$([ -n "$t" ] && lease_field pr "$t")"
+    first=$(queue_first)
+    if [ -z "$t" ] && { [ -z "$first" ] || [ "$first" = "$pr" ] || [ -n "$reclaim_since" ]; }; then
+      # Free, and nobody waited longer (or this PR is taking back its own turn): take it.
       d="$lease.d.$$.$(date +%s).$RANDOM"
-      if mkdir "$d" && lease_owner_text "$d" "$(date +%s)" && ln -sn "$d" "$lease" 2>/dev/null; then
-        mine=$d; guard_drop; return 0
+      if mkdir "$d" && lease_owner_text "$d" "$(date +%s)" "$reclaim_since" && ln -sn "$d" "$lease" 2>/dev/null; then
+        mine=$d; queue_leave_locked; guard_drop
+        [ -z "$reclaim_since" ] || echo "PR #$pr took the merge lease back: merge-verified had updated its branch to ${head:0:8} under the lease, and the hold on it began $(( ($(date +%s) - reclaim_since) / 60 )) min ago (cap $lease_max_hold_min min)" >&2
+        return 0
       fi
       rm -rf "$d"; guard_drop
       vivi_die 2 "cannot write the merge lease under $common"
     fi
-    if [ -n "$t" ] && [ "$(lease_field pr "$t")" = "$pr" ]; then
-      # This PR's lease from an earlier run (exit 5): resume it.
-      mine=$t; rc=0; lease_owner_text "$mine" "$(lease_field acquired "$mine")" || rc=6
-      guard_drop; [ "$rc" -eq 0 ] || mine=""; return "$rc"
-    fi
+    if [ "$wait_min" -gt 0 ]; then queue_join "$$"; else queue_join; fi
     guard_drop
-    if [ -z "$t" ]; then
-      # Something that is not a lease link sits at the path: never delete it blindly.
-      vivi_die 2 "$lease exists but is not a merge lease link; remove it by hand after checking no merge is running"
-    fi
-    if lease_break_if_stale "$t"; then continue; fi
+    if [ -n "$t" ] && lease_break_if_stale "$t"; then continue; fi
     if [ "$(date +%s)" -ge "$deadline" ]; then return 6; fi
-    echo "merge lease held by PR #$(lease_field pr "$t"); waiting" >&2
-    vivi_sleep "${VIVI_LEASE_POLL_SEC:-30}"
+    if [ -n "$t" ]; then
+      echo "merge lease held by PR #$(lease_field pr "$t"); waiting ($(queue_text "$(lease_json)"))" >&2
+    else
+      echo "merge lease free, but PR #$first is first in the lease queue; waiting ($(queue_text "$(lease_json)"))" >&2
+    fi
+    vivi_sleep "$lease_poll"
   done
 }
-lease_release() {
+lease_release() {  # [any]: --release gives up this PR's lease whichever run wrote it
   [ -n "$mine" ] || return 0
   guard_take
-  if lease_still_mine; then rm -f "$lease" || true; rm -rf "$mine" || true; fi
+  if lease_still_mine || { [ "${1:-}" = any ] && [ "$(lease_target)" = "$mine" ]; }; then rm -f "$lease" || true; rm -rf "$mine" || true; fi
   guard_drop
   mine=""
 }
@@ -344,6 +1005,292 @@ tested_base() {
   else
     echo "stale $main the run tested ${head:0:8} merged into ${base:0:8}; $VIVI_DEFAULT_BRANCH is now ${main:0:8}"
   fi
+}
+
+# ---- generated-only conflicts --------------------------------------------------------
+# When update-branch reports a conflict and VIVI_GENERATED_LIST names the repository's
+# declared list of generated files, the conflict is reproduced locally. If every
+# conflicting file is on that list, those files are regenerated from the merged sources
+# with the generator the list names for them, and the merge is committed and pushed to
+# the PR's branch: the same update update-branch would have made, plus the regenerated
+# files. Any conflict in a file not on the list (a hand-written file) is refused as
+# before, and nothing is pushed. The list is read from the default branch, never from the
+# PR, so a PR cannot declare its own hand-written files generated.
+#
+# The list: "#" starts a comment line, blank lines are skipped. A line
+# "generator: <command>" starts a group; each path after it is a file that command writes,
+# or a directory it writes everything under. Paths are repository relative. The command
+# runs with bash from the top of the merged tree.
+regen_wt=""; regen_refs=""; regen_files=""; regen_cmds=""; pushed_head=""
+regen_lead=""  # how a refusal starts; empty: "$why, and the branch conflicts with it"
+regen_cleanup() {
+  if [ -n "$regen_wt" ]; then
+    rm -f "$regen_wt.log"
+    git worktree remove --force "$regen_wt" >/dev/null 2>&1 || rm -rf "$regen_wt"
+    git worktree prune >/dev/null 2>&1 || true
+    regen_wt=""
+  fi
+  if [ -n "$regen_refs" ]; then
+    for r in $regen_refs; do git update-ref -d "$r" >/dev/null 2>&1 || true; done
+    regen_refs=""
+  fi
+}
+regen_refuse() {  # <why the conflict could not be regenerated>: exit 4, nothing pushed
+  regen_cleanup
+  emit preconditions_failed "" "${regen_lead:-$why, and the branch conflicts with it}; $1. Nothing was pushed: rebase onto $VIVI_DEFAULT_BRANCH and push" "$head"; exit 4
+}
+regen_remote() {  # the remote of this clone that is $VIVI_REPO
+  local r url want
+  want=$(printf '%s' "$VIVI_REPO" | tr '[:upper:]' '[:lower:]')
+  for r in $(git remote 2>/dev/null); do
+    url=$(git remote get-url "$r" 2>/dev/null | tr '[:upper:]' '[:lower:]') || continue
+    url=${url%/}; url=${url%.git}
+    case "$url" in *[:/]"$want") echo "$r"; return 0;; esac
+  done
+  return 1
+}
+regen_covers() {  # <path> <entry>: 0 when the entry is that file or a directory above it
+  local e=${2%/}
+  [ "$1" = "$e" ] || case "$1" in "$e"/*) return 0;; *) return 1;; esac
+}
+# Reads the list in $regen_list into regen_gen (one command per group) and regen_paths
+# (lines "<group> <path>"). Prints why it is not a valid list, and fails, when it is not.
+regen_parse() {
+  local line n=0 p
+  regen_gen=(); regen_paths=""
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    case "$line" in ''|'#'*) continue;; esac
+    case "$line" in
+      generator:*)
+        p=$(printf '%s' "${line#generator:}" | sed 's/^[[:space:]]*//')
+        [ -n "$p" ] || { echo "a generator line names no command"; return 1; }
+        regen_gen[n]=$p; n=$((n + 1));;
+      *)
+        [ "$n" -gt 0 ] || { echo "the path $line comes before any generator line"; return 1; }
+        case "/${line%/}/" in
+          *//*|*/../*|*/./*) echo "the path $line is not a plain repository-relative path"; return 1;;
+        esac
+        case "$line" in /*|*' '*) echo "the path $line is not a plain repository-relative path"; return 1;; esac
+        regen_paths="$regen_paths$((n - 1)) $line
+";;
+    esac
+  done <<<"$regen_list"
+  [ "$n" -gt 0 ] || { echo "it declares no generator"; return 1; }
+}
+regen_group_of() {  # <path>: the group of the first entry covering it, or fail
+  local g p
+  while read -r g p; do
+    [ -n "$p" ] || continue
+    if regen_covers "$1" "$p"; then echo "$g"; return 0; fi
+  done <<<"$regen_paths"
+  return 1
+}
+# Called when update-branch reported a conflict, or for a dirty PR. Returns 0 with
+# pushed_head set, or refuses (exit 4), or exit 6 when the lease was lost. Needs head, why.
+# [check]: only reproduce the merge and judge the conflict (needs no lease, pushes
+# nothing): 0 when it could be regenerated, else the same refusal as a full run.
+regenerate_conflict() {
+  local mode=${1:-} view headref cross baseref remote base fetched f g groups="" handwritten="" out log rc
+  local conflicted changed outside="" msg cmd i before_tree before_head stray unwritten="" unplaced="" final_tree
+  regen_cmds=""
+  # Unattended: git fails rather than waits for a password, a passphrase or a signature,
+  # which would hold the lease until it times out.
+  export GIT_TERMINAL_PROMPT=0
+  if [ -z "${GIT_SSH_COMMAND:-}${GIT_SSH:-}" ] && [ -z "$(git config --get core.sshCommand 2>/dev/null || true)" ]; then
+    export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=30"
+  fi
+  view=$(vivi_gh pr view "$pr" --repo "$VIVI_REPO" --json headRefName,isCrossRepository,baseRefName 2>"$tmp_err") || {
+    rc=$?; [ "$rc" -eq 3 ] && exit 3
+    regen_refuse "the PR's branch could not be read ($(head -n1 "$tmp_err"))"; }
+  headref=$(printf '%s' "$view" | jq -r '.headRefName // empty' 2>/dev/null || true)
+  cross=$(printf '%s' "$view" | jq -r '.isCrossRepository // false' 2>/dev/null || echo unknown)
+  [ -n "$headref" ] || regen_refuse "the PR's branch could not be read"
+  [ "$cross" = false ] || regen_refuse "the PR's branch is in a fork, which merge-verified does not push to"
+  # The merge made here is of the default branch: a PR based elsewhere would get it pushed.
+  baseref=$(printf '%s' "$view" | jq -r '.baseRefName // empty' 2>/dev/null || true)
+  [ "$baseref" = "$VIVI_DEFAULT_BRANCH" ] || \
+    regen_refuse "the PR's base is ${baseref:-unknown}, not $VIVI_DEFAULT_BRANCH, so merging $VIVI_DEFAULT_BRANCH into it is not the update it needs"
+  remote=$(regen_remote) || regen_refuse "no remote of this clone is $VIVI_REPO, so the conflict could not be reproduced"
+  [ "$mode" = check ] || lease_require
+  regen_refs="refs/vivi-merge-verified/$pr/head refs/vivi-merge-verified/$pr/base"
+  out=$(git fetch -q --no-tags "$remote" "+refs/heads/$headref:refs/vivi-merge-verified/$pr/head" \
+        "+refs/heads/$VIVI_DEFAULT_BRANCH:refs/vivi-merge-verified/$pr/base" 2>&1) || \
+    regen_refuse "fetching it to reproduce the conflict failed ($(printf '%s' "$out" | tail -n 1))"
+  fetched=$(git rev-parse "refs/vivi-merge-verified/$pr/head" 2>/dev/null || true)
+  [ "$fetched" = "$head" ] || {
+    regen_cleanup
+    emit preconditions_failed "" "$why, and the head moved while $([ "$mode" = check ] && echo "its conflict was checked" || echo "updating it"): run merge-verified again" "$head"; exit 4; }
+  base=$(git rev-parse "refs/vivi-merge-verified/$pr/base" 2>/dev/null || true)
+  [[ "$base" =~ $sha_shape ]] || regen_refuse "the fetched $VIVI_DEFAULT_BRANCH could not be read"
+  regen_list=$(git show "$base:$VIVI_GENERATED_LIST" 2>/dev/null) || \
+    regen_refuse "VIVI_GENERATED_LIST names $VIVI_GENERATED_LIST, which $VIVI_DEFAULT_BRANCH does not have"
+  out=$(regen_parse) || regen_refuse "the generated-file list $VIVI_GENERATED_LIST is not valid: $out"
+  regen_parse
+  regen_wt=$(mktemp -d "${TMPDIR:-/tmp}/vivi-regenerate.XXXXXX") || regen_refuse "no temporary directory could be made to merge in"
+  out=$(git -c core.hooksPath=/dev/null worktree add -q --detach "$regen_wt" "$head" 2>&1) || regen_refuse "a worktree to merge in could not be made ($(printf '%s' "$out" | tail -n 1))"
+  # No hooks, and no recorded resolutions (rr-cache is shared by every worktree): only
+  # git's own merge decides what conflicts.
+  out=$(git -C "$regen_wt" -c core.hooksPath=/dev/null -c rerere.enabled=false merge --no-ff --no-edit \
+        -m "Merge branch '$VIVI_DEFAULT_BRANCH' into $headref" "$base" 2>&1) && \
+    regen_refuse "GitHub reports a conflict, but a local merge of ${base:0:8} has none, so nothing was regenerated"
+  conflicted=$(git -C "$regen_wt" diff --name-only --diff-filter=U) || regen_refuse "the conflicted files could not be listed"
+  [ -n "$conflicted" ] || regen_refuse "the local merge failed without a conflict ($(printf '%s' "$out" | tail -n 1))"
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    if g=$(regen_group_of "$f"); then
+      case " $groups " in *" $g "*) ;; *) groups="$groups $g";; esac
+    else
+      handwritten="$handwritten${handwritten:+, }$f"
+    fi
+  done <<<"$conflicted"
+  [ -z "$handwritten" ] || regen_refuse "the conflict is in hand-written files ($handwritten), which only a person resolves"
+  # Each conflicted file must be one $VIVI_DEFAULT_BRANCH has: one it deleted while the PR
+  # changed it, or a path~<side> copy git made for a file/directory conflict, is not a
+  # generated file to rebuild, and dropping it would lose the PR's change.
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    if ! git cat-file -e "$base:$f" 2>/dev/null || [ -z "$(git -C "$regen_wt" ls-files -u -- "$f" | awk '$3 == 3')" ]; then
+      unplaced="$unplaced${unplaced:+, }$f"
+    fi
+  done <<<"$conflicted"
+  [ -z "$unplaced" ] || regen_refuse "the conflict is in files $VIVI_DEFAULT_BRANCH does not have as they are ($unplaced): deleted there, or moved for a file/directory clash, which only a person resolves"
+  # A check stops here: the generators run, and anything is pushed, only under the lease.
+  if [ "$mode" = check ]; then regen_cleanup; return 0; fi
+  # Each conflicted generated file starts from the default branch's side (its last
+  # generated state, no conflict markers), then its generator rewrites it.
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    { git -C "$regen_wt" -c core.hooksPath=/dev/null checkout -q --theirs -- "$f" && git -C "$regen_wt" add -- "$f"; } || regen_refuse "the conflicted generated file $f could not be reset to $VIVI_DEFAULT_BRANCH's side"
+  done <<<"$conflicted"
+  # Anything left untracked by the merge is something git could not place: refuse.
+  stray=$(git -C "$regen_wt" ls-files -o --exclude-standard | tr '\n' ' ' | sed 's/ *$//')
+  [ -z "$stray" ] || regen_refuse "the merge left files git could not place ($stray), which only a person resolves"
+  # Every conflicted file a generator must rewrite: mark it with a 1970 timestamp, so one
+  # it leaves alone (not really generated, such as a hand-made file in a generated
+  # directory) is found afterwards rather than silently taken from $VIVI_DEFAULT_BRANCH.
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    if [ -e "$regen_wt/$f" ] || [ -L "$regen_wt/$f" ]; then
+      touch -h -t 197001010000 "$regen_wt/$f" 2>/dev/null || regen_refuse "the conflicted generated file $f could not be marked"
+    fi
+  done <<<"$conflicted"
+  before_tree=$(git -C "$regen_wt" write-tree) || regen_refuse "the merged tree could not be read"
+  before_head=$(git -C "$regen_wt" rev-parse HEAD) || regen_refuse "the merge's HEAD could not be read"
+  log="$regen_wt.log"
+  for g in $groups; do
+    cmd=${regen_gen[g]}
+    echo "merge-verified: $([ -n "${dirty:-}" ] && echo "the PR conflicts with $VIVI_DEFAULT_BRANCH" || echo "the update conflicts") only in generated files; regenerating with: $cmd" >&2
+    rc=0; (cd "$regen_wt" && bash -c "$cmd") >"$log" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      out=$(tail -n 3 "$log" | tr '\n' ' '); rm -f "$log"
+      regen_refuse "the conflict is only in generated files, but regenerating them with \"$cmd\" failed (exit $rc: $out)"
+    fi
+    regen_cmds="$regen_cmds${regen_cmds:+; }$cmd"
+  done
+  rm -f "$log"
+  [ "$(git -C "$regen_wt" rev-parse HEAD)" = "$before_head" ] || \
+    regen_refuse "the conflict is only in generated files, but a generator moved HEAD (it committed), which merge-verified does not push"
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    if [ -e "$regen_wt/$f" ] && [ -z "$(find "$regen_wt/$f" -newermt '1970-01-02' 2>/dev/null)" ]; then
+      unwritten="$unwritten${unwritten:+, }$f"
+    fi
+  done <<<"$conflicted"
+  [ -z "$unwritten" ] || regen_refuse "the conflict is in files on the generated list that no generator rewrote ($unwritten), so they are not generated and only a person resolves them"
+  # A generator may change only the files the list declares as generated. Compared with
+  # the merged tree as it stood before they ran, so a generator that stages its own
+  # changes cannot hide them.
+  changed=$( { git -C "$regen_wt" diff --no-renames --name-only "$before_tree"; git -C "$regen_wt" ls-files -o --exclude-standard; } | sort -u)
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    regen_group_of "$f" >/dev/null || outside="$outside${outside:+, }$f"
+  done <<<"$changed"
+  [ -z "$outside" ] || regen_refuse "the conflict is only in generated files, but regenerating them also changed files the list does not declare generated ($outside)"
+  # Stage everything the run generators declare (a file they now write, or stopped writing).
+  while read -r i f; do
+    [ -n "$f" ] || continue
+    case " $groups " in *" $i "*) ;; *) continue;; esac
+    f=${f%/}
+    if [ -e "$regen_wt/$f" ] || [ -n "$(git -C "$regen_wt" ls-files -- "$f")" ]; then
+      git -C "$regen_wt" add -A -- "$f" || regen_refuse "the regenerated $f could not be staged"
+    fi
+  done <<<"$regen_paths"
+  # What will be committed, from the index itself: a generator that staged a change (a
+  # git mv out of a hand-written path, a change undone in the working tree afterwards)
+  # is judged by what it staged, not by what the working tree shows.
+  final_tree=$(git -C "$regen_wt" write-tree) || regen_refuse "the regenerated tree could not be read"
+  outside=""
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    regen_group_of "$f" >/dev/null || outside="$outside${outside:+, }$f"
+  done <<<"$(git -C "$regen_wt" diff-tree -r --no-renames --name-only "$before_tree" "$final_tree")"
+  [ -z "$outside" ] || regen_refuse "the conflict is only in generated files, but the regenerated merge would also change files the list does not declare generated ($outside)"
+  regen_files=$(printf '%s' "$conflicted" | sed '/^$/d')
+  msg="Merge branch '$VIVI_DEFAULT_BRANCH' into $headref
+
+$([ -n "${dirty:-}" ] && echo "The PR conflicted with $VIVI_DEFAULT_BRANCH" || echo "The update conflicted") only in generated files. merge-verified regenerated them from
+the merged sources with: $regen_cmds
+
+Regenerated:
+$(printf '%s\n' "$regen_files" | sed 's/^/- /')"
+  out=$(git -C "$regen_wt" -c core.hooksPath=/dev/null -c commit.gpgsign=false commit -q --no-verify -m "$msg" 2>&1) || \
+    regen_refuse "the regenerated merge could not be committed ($(printf '%s' "$out" | tail -n 1))"
+  pushed_head=$(git -C "$regen_wt" rev-parse HEAD) || regen_refuse "the regenerated merge could not be read"
+  # A push is a fast-forward of the checked head, so it is refused if anyone pushed since.
+  lease_require
+  out=$(git -C "$regen_wt" push -q --no-verify --force-with-lease="refs/heads/$headref:$head" "$remote" "HEAD:refs/heads/$headref" 2>&1) || {
+    pushed_head=""
+    regen_refuse "the conflict is only in generated files, but pushing the regenerated merge failed ($(printf '%s' "$out" | tail -n 1)); a push is refused when the head moved since it was checked"; }
+  regen_cleanup
+}
+
+# ---- a PR that conflicts before its first green run ------------------------------------
+# 0 when CI never started on the head: no run at all, or pending only because the required
+# workflow (VIVI_CI_WORKFLOW) has no run, with nothing else still going. That is what a PR
+# GitHub will not run CI on looks like. Red, cancelled, parked or running CI is never this,
+# nor is a check from another app that failed or is still running (ci-runs says none for a
+# head with no Actions run whatever its other checks say).
+ci_never_started() {
+  printf '%s' "$ci" | jq -e '(.state == "none" or (.state == "pending" and .missing_workflow != null
+      and ((.in_progress_run_ids // []) | length) == 0
+      and ([.runs[]? | .jobs[]? | select(.status != "completed" or .conclusion == null)] | length) == 0))
+    and ((.pending_checks // []) | length) == 0 and ((.parked_runs // []) | length) == 0
+    and ((.failed_jobs // []) | length) == 0 and ((.failed_runs // []) | length) == 0' >/dev/null 2>&1
+}
+# 0 when CI on the head can no longer turn green while some of it still runs or waits: a
+# job or run already failed (ci-runs: failing) or was cancelled (pending, with failed_jobs
+# or failed_runs: ci-safety §2 says a cancel is no evidence of a bug, but the run it is in
+# cannot conclude success without a re-run). A queued or running job, and a job at
+# action_required (parked, approved in a moment perhaps), are not failures.
+ci_cannot_turn_green() {
+  printf '%s' "$ci" | jq -e '.state == "failing" or (.state == "pending"
+      and (((.failed_jobs // []) | length) > 0 or ((.failed_runs // []) | length) > 0))' >/dev/null 2>&1
+}
+# Refuses a head whose CI cannot turn green (exit 4): the lease, the place in the lease
+# queue and the claim to the front all go (on_exit), so the next PR merges now rather than
+# when the doomed run ends. Needs head, ci, detail.
+doomed_exit() {
+  local given=false
+  [ -z "$mine" ] || given=true
+  keep_lease=""; keep_marker=""
+  emit preconditions_failed "" "CI on head $head cannot turn green: a job already failed or was cancelled while the rest of it still runs${detail:+ ($detail)}; $([ "$given" = true ] && echo "this PR gave up the merge lease, its place in the lease queue and its claim to the front, so the next PR goes now" || echo "this PR held no merge lease; it leaves the lease queue and gives up any claim to the front"). Classify the failure per ci-safety (a cancelled job is not evidence of a bug); to retry a flake, wait for the run to finish (ci-watch --until-complete), retry it with verified-rerun, then run merge-verified again: it joins the lease queue at the back" "$head" \
+    "$(printf '%s' "$ci" | jq -c --argjson g "$given" '{ci_state:.state, cannot_turn_green:true, lease_given_up:$g,
+       all_cancelled:(.all_cancelled // false), failed_jobs:(.failed_jobs // []), failed_runs:(.failed_runs // [])}')"
+  exit 4
+}
+# GitHub's mergeable_state for the PR into mergeable_state, read again while GitHub is
+# still computing it (unknown); empty when it cannot be read. Exit 3 on a transient failure.
+mergeable_state=""
+read_mergeable_state() {
+  local i
+  mergeable_state=""
+  for i in 1 2 3; do
+    mergeable_state=$(vivi_gh api "repos/$VIVI_REPO/pulls/$pr" --jq '.mergeable_state // ""' 2>"$tmp_err") || {
+      code=$?; [ "$code" -eq 3 ] && exit 3; mergeable_state=""; return 0; }
+    [ "$mergeable_state" = unknown ] || return 0
+    [ "$i" -eq 3 ] || vivi_sleep 5
+  done
 }
 
 # ---- merge queue ---------------------------------------------------------------------
@@ -459,7 +1406,8 @@ design_preconditions() {
   [ -n "$out" ] || out=$(head -n 1 "$tmp_err" | jq -Rc '{error:.}')
   reason=$(printf '%s' "$out" | tail -n 1 | jq -r '.reason // .error // .state // empty' 2>/dev/null || true)
   # A lease this PR still holds from an earlier run is given up with the refusal.
-  t=$(lease_target); if [ "$merge_mode" = lease ] && [ -n "$t" ] && [ "$(lease_field pr "$t")" = "$pr" ]; then mine=$t; fi
+  # This PR's lease from an earlier run: adopted in one guarded step, never beside a live run.
+  if [ "$merge_mode" = lease ]; then code=0; lease_adopt "$(lease_target)" || code=$?; [ "$code" -ne 1 ] || same_pr_busy_exit; fi
   emit preconditions_failed "" "design-gate refused the PR, so it was not merged${reason:+: $reason}" "$head" \
     "$(printf '%s' "$out" | tail -n 1 | jq -c '{design_gate:(.state // "error")}' 2>/dev/null || echo null)"
   exit 4
@@ -492,10 +1440,142 @@ queue_enqueue() {  # the verified head is in $head
 }
 
 
+# ---- waiting on this PR's own CI -----------------------------------------------------
+# The holder waits for CI on its head without spending the shared token's rate limit: a
+# conditional request for the head's runs (If-None-Match with the last ETag) answers 304
+# while nothing changed, which GitHub does not count against the limit, and the full read
+# (ci-runs: one GraphQL read of the PR, the runs, each running run's jobs and other apps'
+# check runs) runs only when the runs changed, when the runs cannot explain what is still
+# pending, or every ci_full_poll seconds (a job that already failed, a pushed head).
+probe_status=""; probe_etag=""; probe_total=0; probe_open=0
+ci_probe() {  # <head> [etag]: probe_status 200 (probe_total, probe_open, probe_etag), 304, or empty
+  local out body counts args
+  probe_status=""
+  args=(api -i "repos/$VIVI_REPO/actions/runs?head_sha=$1&per_page=100")
+  [ -z "${2:-}" ] || args+=(-H "If-None-Match: $2")
+  # One attempt: a rate limit or an outage falls back to the full read, which retries.
+  out=$(VIVI_RETRY_MAX=1 vivi_gh "${args[@]}" 2>&1) || true
+  out=$(printf '%s\n' "$out" | tr -d '\r')
+  # A here-string: awk stops at the status line, and a writer still sending a large body
+  # into a pipe would die of SIGPIPE.
+  probe_status=$(awk '/^HTTP\/[0-9.]+ [0-9][0-9][0-9]/ { print $2; exit }' <<<"$out")
+  case "$probe_status" in
+    304) return 0;;
+    200) ;;
+    *) probe_status=""; return 0;;
+  esac
+  probe_etag=$(printf '%s\n' "$out" | sed -n 's/^[Ee][Tt][Aa][Gg]:[[:space:]]*//p' | awk 'NR == 1')
+  body=$(printf '%s\n' "$out" | awk 'f { print } /^$/ { f = 1 }')
+  # The runs ci-runs counts: on this head, not an ignored workflow, newest per workflow and event.
+  counts=$(printf '%s' "$body" | jq -r --arg h "$1" --arg ignore "${VIVI_CI_IGNORE_WORKFLOWS:-}" '
+    def wfmatch($f): ((.path // "") | endswith("/"+$f)) or (.path // "") == $f;
+    ($ignore | split(" ") | map(select(. != ""))) as $ign
+    | [.workflow_runs[]? | select(.head_sha == $h) | select(. as $r | any($ign[]; . as $f | $r | wfmatch($f)) | not)]
+    | group_by([.path, .event]) | map(max_by(.id))
+    | "\(length) \(map(select(.status != "completed")) | length)"' 2>/dev/null) || counts=""
+  case "$counts" in
+    *[0-9]\ [0-9]*) probe_total=${counts%% *}; probe_open=${counts#* };;
+    *) probe_status="";;
+  esac
+}
+# <head> <end epoch> [state when it started: pending or none]. Keeps the lease while CI on
+# <head> runs (heartbeat only while a run exists; the hold cap is checked on every poll).
+# 0: CI on it is no longer running (green, red, parked past its grace) or the head moved:
+#    the caller reads it again from the top, where red is refused naming the failure.
+# 3: transient. 4: still running at <end>. 7: the lease was given up at the cap.
+# 6: the lease was lost. lease_note says what happened to the lease.
+# What the lease says now, for a run that lost it: who it names, and whether that run lives.
+lease_now_text() {
+  local t p
+  t=$(lease_target)
+  [ -n "$t" ] || { printf '; no lease is held now'; return 0; }
+  p=$(lease_field pid "$t")
+  printf '; the lease now names PR #%s, pid %s (%s), state %s' "$(lease_field pr "$t")" "${p:-?}" \
+    "$(proc_check "$p" "$(lease_field pid_start "$t")")" "$(lease_field state "$t")"
+}
+wait_watched=""; wait_polls=0; wait_full_reads=0
+own_ci_wait() {
+  local h=$1 end=$2 seen=${3:-pending} etag="" interval=$ci_poll_base next_full=0 need_full="" now k full st code parked_since="" left changed read_ci read_once=""
+  keep_lease=1
+  lease_reown || { lease_note="this PR lost the merge lease (it was broken or taken over$(lease_now_text)); run merge-verified again once its CI is green"; return 6; }
+  # The caller has just read CI on this head: the first full read can wait its turn.
+  if [ "$(printf '%s' "${ci:-}" | jq -r '.head_sha // empty' 2>/dev/null || true)" = "$h" ]; then
+    next_full=$(( $(date +%s) + ci_full_poll ))
+    [ "$(printf '%s' "$ci" | jq -r 'if .state == "pending" and ((.in_progress_run_ids // []) | length) == 0 then "y" else "" end' 2>/dev/null || true)" != y ] || need_full=1
+  fi
+  while :; do
+    k=0
+    if [ "$seen" = none ]; then lease_keep_while_ci norefresh || k=$?; else lease_keep_while_ci || k=$?; fi
+    case "$k" in 0) ;; 1) return 7;; *) lease_note="this PR lost the merge lease (it was broken or taken over$(lease_now_text)); run merge-verified again once its CI is green"; return 6;; esac
+    wait_watched=1
+    now=$(date +%s)
+    # Past the end: give the answer from a read made in this wait (one, if none was).
+    if [ "$now" -ge "$end" ] && [ -n "$read_once" ]; then return 4; fi
+    full=""; changed=""
+    if [ -n "$need_full" ] || [ "$now" -ge "$next_full" ] || [ "$now" -ge "$end" ]; then full=1; fi
+    if [ -z "$full" ]; then
+      ci_probe "$h" "$etag"
+      wait_polls=$((wait_polls + 1))
+      case "$probe_status" in
+        304) ;;
+        200)
+          [ "$probe_etag" = "$etag" ] || changed=1
+          etag=$probe_etag
+          # A run finished (it may have failed while others still run): read it all.
+          # Every run still going: nothing to decide until one finishes.
+          if [ -n "$changed" ] && [ "$probe_open" -lt "$probe_total" ]; then full=1
+          elif [ "$probe_total" -gt 0 ] && [ "$probe_open" -gt 0 ]; then seen=pending
+          elif [ -n "$changed" ]; then full=1; fi;;
+        *) full=1;;
+      esac
+    fi
+    if [ -n "$full" ]; then
+      code=0; read_ci=$("$here/ci-runs" "$pr" 2>"$tmp_err") || code=$?
+      wait_full_reads=$((wait_full_reads + 1)); read_once=1
+      if [ "$code" -eq 0 ]; then
+        ci=$read_ci
+        next_full=$(( now + ci_full_poll )); need_full=""
+        st=$(printf '%s' "$ci" | jq -r '.state // empty' 2>/dev/null || true)
+        # A pushed head: start over from the top, which reads it as it is now.
+        [ "$(printf '%s' "$ci" | jq -r '.head_sha // empty' 2>/dev/null || true)" = "$h" ] || return 0
+        case "$st" in
+          pending)
+            # A job already cancelled while the rest runs (a failure reads failing): it
+            # cannot turn green, so stop; the read from the top gives the turn up.
+            if ci_cannot_turn_green; then return 0; fi
+            if ci_never_started; then seen=none; else seen=pending; fi
+            # Nothing the runs list shows is still going (a queued job of a completed run,
+            # another app's check, a required workflow with no run): only the full read
+            # can tell when that ends.
+            [ "$(printf '%s' "$ci" | jq '(.in_progress_run_ids // []) | length' 2>/dev/null || echo 0)" -gt 0 ] || need_full=1;;
+          none) seen=none;;
+          parked)
+            # The retrigger sweep may still approve it: wait out the grace, as ci-watch does.
+            [ -n "$parked_since" ] || parked_since=$now
+            [ $(( now - parked_since )) -lt "$parked_grace" ] || return 0
+            seen=pending; need_full=1;;
+          *) return 0;;
+        esac
+      elif [ "$code" -ne 3 ]; then
+        return 0  # an error that is not transient: the read from the top reports it
+      fi
+    fi
+    # Back off while nothing changes; start again from the shortest poll after a change.
+    if [ -n "$changed" ]; then interval=$ci_poll_base
+    else interval=$(( interval + (interval / 2 > 0 ? interval / 2 : 1) )); [ "$interval" -le "$ci_poll_max" ] || interval=$ci_poll_max; fi
+    [ "$interval" -ge 1 ] || interval=1
+    left=$(( end - $(date +%s) )); [ "$left" -ge 1 ] || left=1
+    [ "$interval" -le "$left" ] || interval=$left
+    vivi_sleep "$interval"
+  done
+}
+
 # ---- which mode ----------------------------------------------------------------------
 # queue needs a merge queue on the default branch; auto uses it when there is one and the
 # lease otherwise. A queue that is not there is found out here, before anything is read
 # or changed, so queue mode never waits on a queue that does not exist.
+# Every function on_exit calls exists from here on, and so does every variable it reads.
+exit_ready=1
 queue_state=""
 if [ "$action" != release ] && [ "$merge_mode" != lease ]; then
   queue_state=$(queue_enabled)
@@ -512,13 +1592,17 @@ fi
 
 # ---- --release -----------------------------------------------------------------------
 if [ "$action" = release ]; then
+  # A PR that stops waiting gives up its place in the lease queue too, and its claim to the
+  # front (the update marker).
+  left=false; if queue_mine; then queue_leave; left=true; fi
+  marker_drop
   t=$(lease_target)
-  if [ -z "$t" ]; then jq -nc --argjson pr "$pr" '{schema:"MERGE_LEASE", pr:$pr, released:false, reason:"no lease is held"}'; exit 0; fi
+  if [ -z "$t" ]; then jq -nc --argjson pr "$pr" --argjson left "$left" '{schema:"MERGE_LEASE", pr:$pr, released:false, left_queue:$left, reason:"no lease is held"}'; exit 0; fi
   if [ "$(lease_field pr "$t")" != "$pr" ]; then
-    jq -nc --argjson pr "$pr" --argjson l "$(lease_json)" '{schema:"MERGE_LEASE", pr:$pr, released:false, reason:"the lease is held by another PR; it is never released by anyone else", lease:$l}'; exit 1
+    jq -nc --argjson pr "$pr" --argjson left "$left" --argjson l "$(lease_json)" '{schema:"MERGE_LEASE", pr:$pr, released:false, left_queue:$left, reason:"the lease is held by another PR; it is never released by anyone else", lease:$l}'; exit 1
   fi
-  mine=$t; lease_release
-  jq -nc --argjson pr "$pr" '{schema:"MERGE_LEASE", pr:$pr, released:true}'; exit 0
+  mine=$t; lease_release any
+  jq -nc --argjson pr "$pr" --argjson left "$left" '{schema:"MERGE_LEASE", pr:$pr, released:true, left_queue:$left}'; exit 0
 fi
 
 # Reads the PR and CI on its head into before_state, ci, ci_state, head, no_ci.
@@ -605,7 +1689,26 @@ if [ "$merge_mode" = queue ] && [ "$queue_state" != yes ]; then
     "$(jq -nc --arg q "$queue_state" '{queue_enabled:$q}')"
   exit 4
 fi
+# lease_acquire did not get the lease: say where this PR stands, and exit 6.
+lease_wait_exit() {
+  local l place who
+  l=$(lease_json); place=$(queue_text "$l")
+  if [ "$(printf '%s' "$l" | jq -r .held)" = true ]; then
+    who="PR #$(printf '%s' "$l" | jq -r '.holder_pr // "?"') holds the merge lease for $VIVI_REPO on this machine"
+  elif [ "$(printf '%s' "$l" | jq -r '.queue_position // empty')" = 1 ]; then
+    who="the merge lease for $VIVI_REPO on this machine came free as this wait ended, and this PR is next: run merge-verified again now"
+  else
+    who="the merge lease for $VIVI_REPO on this machine is free, but an earlier PR is first in the lease queue"
+  fi
+  emit waiting "" "$who; ${place:-this PR is in the lease queue}, and keeps its place while it runs merge-verified again within $queue_timeout_min min (VIVI_LEASE_QUEUE_TIMEOUT_MIN). Leave this branch alone (no update, no rebase) and run merge-verified again, or pass --wait-min" "$head" \
+    "$(jq -nc --argjson l "$l" '{lease:$l}')"
+  exit 6
+}
+# One deadline for every wait on this PR's own CI in this run (with --wait-min).
+ci_wait_end=$(( $(date +%s) + wait_min * 60 ))
 round=0
+# Who this process and its session are: ps runs here, never while holding the guard.
+if [ "$merge_mode" = lease ]; then ident_init; fi
 while :; do
   round=$((round + 1))
   read_pr_and_ci
@@ -615,14 +1718,72 @@ while :; do
   if [ "$before_state" != "OPEN" ]; then
     emit preconditions_failed "" "PR is $before_state, not OPEN"; exit 4
   fi
-  if [ "$ci_state" != "green" ]; then
+  # A PR that conflicts before its first green run gets no CI from GitHub at all: when the
+  # conflict may be generated-only, it goes on to take the lease and resolve it below.
+  dirty=""
+  if [ "$ci_state" != "green" ] && [ "$merge_mode" = lease ] && [ -n "${VIVI_GENERATED_LIST:-}" ] && ci_never_started; then
+    read_mergeable_state
+    [ "$mergeable_state" != dirty ] || dirty=1
+  fi
+  dirty_why="CI on head $head is $ci_state: the PR conflicts with $VIVI_DEFAULT_BRANCH (GitHub reports it dirty), so GitHub starts no CI on it"
+  if [ "$ci_state" != "green" ] && [ -z "$dirty" ]; then
     detail=$(ci_detail)
+    doomed=""; if [ "$merge_mode" = lease ] && ci_cannot_turn_green; then doomed=1; fi
     # The lease holder waiting on its own new run keeps the lease; red or parked CI
     # needs a fix push, so it is given up for the next PR.
     # This PR's lease, from an earlier run: read the link once, then judge that target.
-    t=$(lease_target); if [ "$merge_mode" = lease ] && [ -n "$t" ] && [ "$(lease_field pr "$t")" = "$pr" ]; then mine=$t; fi
-    case "$ci_state" in pending|none) [ -z "$mine" ] || keep_lease=1;; esac
-    emit preconditions_failed "" "CI on head $head is $ci_state, not green${detail:+: $detail}$([ -n "$keep_lease" ] && echo "; this PR keeps the merge lease while its CI runs")" "$head"; exit 4
+    # This PR's lease from an earlier run: adopted in one guarded step, never beside a live run.
+    if [ "$merge_mode" = lease ]; then code=0; lease_adopt "$(lease_target)" || code=$?; [ "$code" -ne 1 ] || same_pr_busy_exit; fi
+    # WAIT FOR IT, WITH ITS TURN. With --wait-min, the holder (or a PR whose branch
+    # merge-verified itself updated to this head, inside the hold cap: lease_acquire puts it
+    # back at the front) keeps the lease and waits for its own CI, rather than refusing and
+    # going to the back of the queue. Red or parked is refused below, from the
+    # top, naming the failure; the hold cap bounds a CI that never finishes.
+    # CI that cannot turn green (a job failed or was cancelled while the rest still runs):
+    # never waited for, and the turn goes at once.
+    [ -z "$doomed" ] || doomed_exit
+    if [ "$merge_mode" = lease ] && [ "$wait_min" -gt 0 ] && [ -z "$no_ci" ] \
+       && { [ "$ci_state" = pending ] || [ "$ci_state" = none ]; } && { [ -n "$mine" ] || marker_valid; }; then
+      if [ -z "$mine" ]; then
+        code=0; lease_acquire claim || code=$?
+        if [ "$code" -eq 8 ]; then
+          emit preconditions_failed "" "CI on head $head is $ci_state, not green${detail:+: $detail}; this PR's claim to the front of the lease queue ran out at the hold cap ($lease_max_hold_min min, VIVI_LEASE_MAX_HOLD_MIN) while it waited, so it did not take the lease. Run merge-verified again once its CI is green" "$head"
+          exit 4
+        fi
+        [ "$code" -eq 0 ] || lease_wait_exit
+      fi
+      wait_start=$(date +%s); seen=pending
+      if [ "$ci_state" = none ] || ci_never_started; then seen=none; fi
+      code=0; own_ci_wait "$head" "$ci_wait_end" "$seen" || code=$?
+      # The wait's last full read, for the messages below.
+      ci_state=$(printf '%s' "$ci" | jq -r '.state // empty' 2>/dev/null || echo "$ci_state"); detail=$(ci_detail)
+      case "$code" in
+        0) keep_lease=""; lease_reown || true; round=$((round - 1)); continue;;
+        3) exit 3;;
+        4) keep_lease=1
+           emit waiting "" "CI on head $head is still running after $(( ($(date +%s) - wait_start) / 60 )) min of waiting (--wait-min $wait_min)${detail:+: $detail}; $lease_note. Run merge-verified again with --wait-min to keep waiting: it resumes this PR's turn" "$head" \
+             "$(jq -nc --argjson l "$(lease_json)" '{lease:$l}')"
+           exit 5;;
+        7) emit preconditions_failed "" "CI on head $head is $ci_state, not green${detail:+: $detail}; $lease_note" "$head"; exit 4;;
+        *) keep_marker=1
+           emit preconditions_failed "" "CI on head $head is $ci_state, not green${detail:+: $detail}; $lease_note" "$head"; exit 4;;
+      esac
+    fi
+    # Its turn is kept while its CI is pending: the update marker stays (see lease_acquire).
+    case "$ci_state" in pending|none) keep_marker=1;; esac
+    # Refresh it now: a holder that polls is not abandoned, however long its CI takes.
+    note=""
+    # No run at all (none) may never start, so it keeps the link without refreshing it.
+    if [ -n "$mine" ]; then
+      case "$ci_state" in
+        pending) lease_keep_while_ci && keep_lease=1; note="; $lease_note";;
+        none) keep_lease=1
+              beat=$(lease_field heartbeat "$mine" || true); case "$beat" in ''|*[!0-9]*) beat=0;; esac
+              left=$(( (beat + lease_timeout_min * 60 - $(date +%s)) / 60 )); [ "$left" -ge 0 ] || left=0
+              note="; this PR still holds the merge lease, but it is not refreshed while no CI run exists on the head: it lapses in $left min unless a run starts";;
+      esac
+    fi
+    emit preconditions_failed "" "CI on head $head is $ci_state, not green${detail:+: $detail}$note" "$head"; exit 4
   fi
 
   # THE DESIGN GATE, in both modes: a PR that touches UI paths needs a passed independent
@@ -640,24 +1801,39 @@ while :; do
     queue_preconditions; queue_enqueue
   fi
 
+  # A dirty PR whose conflict cannot be regenerated (a hand-written file, a fork, another
+  # base) is refused now, with rebase advice, rather than queued for a lease it cannot use.
+  if [ -n "$dirty" ]; then
+    # A lease this PR kept from an earlier run (exit 5) is given up with a refusal here,
+    # like any other refusal; lease_acquire resumes it otherwise.
+    # This PR's lease from an earlier run: adopted in one guarded step, never beside a live run.
+    if [ "$merge_mode" = lease ]; then code=0; lease_adopt "$(lease_target)" || code=$?; [ "$code" -ne 1 ] || same_pr_busy_exit; fi
+    why=$dirty_why; regen_lead=$dirty_why
+    regenerate_conflict check; regen_lead=""
+  fi
+
   # Only the lease holder may update a branch or merge.
   code=0; lease_acquire || code=$?
-  if [ "$code" -ne 0 ]; then
-    emit waiting "" "PR #$(lease_field pr) holds the merge lease for $VIVI_REPO on this machine; leave this branch alone (no update, no rebase) and run merge-verified again later, or pass --wait-min" "$head" \
-      "$(jq -nc --argjson l "$(lease_json)" '{lease:$l}')"
-    exit 6
-  fi
+  [ "$code" -eq 0 ] || lease_wait_exit
 
   # GREEN FOR WHICH BASE? Without a sweep that merges every new default branch into
   # every open PR (which cancels their CI on every merge), this check is what keeps a PR
   # from landing green against a base that moved after its run started.
-  if [ -z "$no_ci" ] && [ "$freshness_mode" != off ]; then
-    freshness=$(tested_base) || { code=$?; [ "$code" -eq 3 ] && exit 3; freshness="unknown - the freshness check failed"; }
-    verdict=${freshness%% *}; rest=${freshness#* }; checked_main=${rest%% *}; why=${rest#* }
+  if [ -n "$dirty" ] || { [ -z "$no_ci" ] && [ "$freshness_mode" != off ]; }; then
+    if [ -n "$dirty" ]; then
+      # Nothing to check freshness on: no run exists, and none will until the conflict goes.
+      verdict=dirty; checked_main=""; why=$dirty_why
+    else
+      freshness=$(tested_base) || { code=$?; [ "$code" -eq 3 ] && exit 3; freshness="unknown - the freshness check failed"; }
+      verdict=${freshness%% *}; rest=${freshness#* }; checked_main=${rest%% *}; why=${rest#* }
+    fi
     case "$verdict" in
       fresh) ;;
-      stale)
+      stale|dirty)
         if [ "$round" -gt "$rounds" ]; then
+          if [ "$verdict" = dirty ]; then
+            emit preconditions_failed "" "$why, and VIVI_FRESH_ROUNDS ($rounds) allows no more updates: nothing was pushed. Rebase onto $VIVI_DEFAULT_BRANCH and push" "$head"; exit 4
+          fi
           emit preconditions_failed "" "base moved again after $rounds update(s): $why" "$head"; exit 4
         fi
         # One update, pinned to the head checked above. A push since then makes GitHub
@@ -665,50 +1841,75 @@ while :; do
         lease_require
         # One attempt: vivi_gh's retries could outlast the heartbeat just refreshed. A
         # transient failure is exit 3, and the caller runs again under the lease.
-        out=$(VIVI_RETRY_MAX=1 vivi_gh api --method PUT "repos/$VIVI_REPO/pulls/$pr/update-branch" \
-              -f expected_head_sha="$head" 2>&1) || {
-          code=$?
+        updated=""; code=0
+        if [ "$verdict" = dirty ]; then
+          # update-branch cannot update a conflicting branch: resolve it locally, under the
+          # same rules as a conflicting update (it refuses, or sets pushed_head).
+          regen_lead=$why
+          regenerate_conflict; updated=1; regen_lead=""
+        else
+          out=$(VIVI_RETRY_MAX=1 vivi_gh api --method PUT "repos/$VIVI_REPO/pulls/$pr/update-branch" \
+                -f expected_head_sha="$head" 2>&1) && updated=1 || code=$?
+        fi
+        if [ -z "$updated" ]; then
           [ "$code" -eq 3 ] && exit 3
           case "$out" in
-            *[Mm]erge\ conflict*) emit preconditions_failed "" "$why, and the branch conflicts with it: rebase onto $VIVI_DEFAULT_BRANCH and push" "$head"; exit 4;;
+            *[Mm]erge\ conflict*)
+              # A conflict only in declared generated files is regenerated and pushed;
+              # anything else, or no declared list, is refused as before.
+              if [ -z "${VIVI_GENERATED_LIST:-}" ]; then
+                emit preconditions_failed "" "$why, and the branch conflicts with it: rebase onto $VIVI_DEFAULT_BRANCH and push" "$head"; exit 4
+              fi
+              regenerate_conflict;;
             *"expected head sha"*) emit preconditions_failed "" "$why, and the head moved while updating it: run merge-verified again" "$head"; exit 4;;
             *"no new commits"*|*[Uu]p[\ -]to[\ -]date*) emit preconditions_failed "" "$why, but GitHub says the branch already contains it: run merge-verified again" "$head"; exit 4;;
+            *) emit blocked "" "$why; update-branch failed: $(printf '%s' "$out" | tail -n 3)" "$head"; exit 1;;
           esac
-          emit blocked "" "$why; update-branch failed: $(printf '%s' "$out" | tail -n 3)" "$head"; exit 1
-        }
+        fi
+        # The update is made: from here on this PR's turn is kept however the run ends (a
+        # kill while it waits for GitHub to show the new head included).
+        keep_lease=1; lease_reown || true
+        regen_extra=null
+        if [ -n "$pushed_head" ]; then
+          why="$why; $([ "$verdict" = dirty ] && echo "the conflict is only" || echo "the update conflicted only") in generated files, so merge-verified regenerated them from the merged sources ($regen_cmds) and pushed the merge"
+          regen_extra=$(printf '%s\n' "$regen_files" | jq -R . | jq -sc '{regenerated: .}')
+        fi
         # update-branch answers 202 before the merge commit exists; wait for the head
         # to actually change rather than read the old one and call it new.
         new_head=""
         for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24; do
           now=$(vivi_gh pr view "$pr" --repo "$VIVI_REPO" --json headRefOid --jq .headRefOid 2>/dev/null) || now=""
-          if [[ "$now" =~ $sha_shape ]] && [ "$now" != "$head" ]; then new_head=$now; break; fi
+          if [[ "$now" =~ $sha_shape ]] && [ "$now" != "$head" ] && { [ -z "$pushed_head" ] || [ "$now" = "$pushed_head" ]; }; then new_head=$now; break; fi
           vivi_sleep 5
         done
         if [ -z "$new_head" ]; then
-          emit blocked "" "$why; update-branch was accepted but no new head appeared" "$head"; exit 1
+          keep_lease=""
+          emit blocked "" "$why; $([ -n "$pushed_head" ] && echo "the regenerated merge ${pushed_head:0:8} was pushed but GitHub does not show it as the head yet" || echo "update-branch was accepted but no new head appeared")" "$head" "$regen_extra"; exit 1
         fi
+        pushed_head=""
         head=$new_head
-        if lease_touch; then held_msg="This PR keeps the merge lease"; else held_msg="This PR lost the merge lease meanwhile and will wait for it again"; fi
+        upd_at=$(date +%s)
+        if [ -n "$mine" ] && lease_touch "$upd_at"; then held_msg="This PR keeps the merge lease"; else held_msg="This PR lost the merge lease meanwhile and will wait for it again"; fi
+        # The head merge-verified made, and when the hold on it began: a later run on this
+        # head goes back to the front should the lease be lost meanwhile (lease_acquire).
+        marker_write "$new_head" "$upd_at"
         if [ "$wait_min" -eq 0 ]; then
           keep_lease=1
-          emit updated "" "$why; updated the branch to ${new_head:0:8}. $held_msg: watch CI on that head (watch-ci --expect-head $new_head), then run merge-verified again" "$new_head"; exit 5
+          emit updated "" "$why; updated the branch to ${new_head:0:8}. $held_msg: watch CI on that head (watch-ci --expect-head $new_head), then run merge-verified again" "$new_head" "$regen_extra"; exit 5
         fi
-        # Watch in slices of at most 10 minutes and refresh the heartbeat between them,
-        # so a long wait never looks abandoned to the other workers.
-        watch_code=4; watch_end=$(( $(date +%s) + wait_min * 60 ))
-        while [ "$watch_code" -eq 4 ] && [ "$(date +%s)" -lt "$watch_end" ]; do
-          slice=$(( (watch_end - $(date +%s) + 59) / 60 )); [ "$slice" -le "$slice_max" ] || slice=$slice_max
-          watch_code=0
-          "$here/ci-watch" "$pr" --expect-head "$new_head" --timeout-min "$slice" >"$tmp_err" 2>/dev/null || watch_code=$?
-          lease_touch || break
-        done
-        case "$watch_code" in
-          0) ;;
+        # Wait for CI on the new head under the lease (own_ci_wait: cheap conditional reads,
+        # the heartbeat refreshed and the hold cap checked on every poll). The lease is kept
+        # however this run ends meanwhile, a kill included, so a rerun resumes it.
+        watch_start=$(date +%s); watch_end=$(( watch_start + wait_min * 60 )); wait_watched=""
+        code=0; own_ci_wait "$new_head" "$watch_end" pending || code=$?
+        case "$code" in
+          # CI on it finished (or the head moved): read it again from the top, which merges
+          # it under the freshness rule or refuses it naming the failure.
+          0) keep_lease=""; lease_reown || true ;;
           3) exit 3 ;;
-          4) keep_lease=1
-             if [ -n "$mine" ]; then held_msg="This PR keeps the merge lease"; else held_msg="This PR lost the merge lease meanwhile"; fi
-             emit updated "" "$why; updated the branch to ${new_head:0:8}, and CI on it was still running after ${wait_min} min. $held_msg: watch it (watch-ci --expect-head $new_head), then run merge-verified again" "$new_head"; exit 5 ;;
-          *) emit preconditions_failed "" "$why; updated the branch to ${new_head:0:8}, and CI on it is not green (ci-watch exit $watch_code: 1 failed, 5 parked). Read it with watch-ci before merging" "$new_head"; exit 4 ;;
+          *) keep_lease=1
+             if [ -n "$wait_watched" ]; then watch_text="CI on it had not finished after $(( ($(date +%s) - watch_start) / 60 )) min"; else watch_text="CI on it was not watched"; fi
+             emit updated "" "$why; updated the branch to ${new_head:0:8}, and $watch_text; $lease_note. Watch it (watch-ci --expect-head $new_head), then run merge-verified again" "$new_head" "$regen_extra"; exit 5 ;;
         esac
         continue ;;
       *)

@@ -42,8 +42,10 @@ when its run is stale, under the merge lease. Rebase only for `CONFLICTING`, or 
    - Tests: keep both sides where possible.
    - Generated files and lockfiles: take `$B`'s version, then re-run the generator
      named in `VIVI_TEST_COMMANDS_FILE` or the house rules. Never hand-merge them.
-   - Numbered migrations: never renumber the default branch's; renumber yours after
-     the highest one now on `$B`.
+   - Migrations: never renumber or rename the default branch's. Yours must sort after
+     the highest version now on `$B`: take the next version the way the house rules
+     say (with timestamp versions, a fresh timestamp from the repository's helper,
+     never a hand-picked number), and update what names the old version.
    - `git add <file>`, `git rebase --continue`, repeat.
    If a resolution is ambiguous or risky, `git rebase --abort` and stop with the
    conflicted file list. An unattended caller treats that as a stop condition.

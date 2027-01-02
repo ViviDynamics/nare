@@ -154,6 +154,17 @@ other PR, so merges are serialized (merge-pr, "One merge at a time"):
 - Lease mode: never update a branch from the default branch, and never merge, without
   the merge lease; `merge-verified` takes it. Never update a branch whose green run is
   still fresh (`merge-verified <pr> --status` exits 0): that only buys another CI run.
+- Lease mode, a head that cannot turn green: a job or run already failed, or was
+  cancelled, while the rest still runs. `merge-verified` gives up the lease, its lease
+  queue place and its claim to the front at once (exit 4, `cannot_turn_green: true`),
+  rather than hold every other merge until the doomed run ends. It never re-runs
+  anything, so the retry rules above are unchanged and the release spends no retry
+  budget. Classify each failed job (§2: a cancel is not evidence; §3: infra or a
+  first-time known flake gets one verified retry, a second occurrence on the same PR is
+  never a flake). To retry, wait for the run to finish (`ci-watch --until-complete`; a
+  run in progress cannot be re-run, and `verified-rerun` refuses it with exit 4), run
+  `verified-rerun`, then run `merge-verified` again: the PR joins the lease queue at the
+  back, like any PR whose CI went red. A real failure is fixed on the branch.
 - Queue mode (`queue`, or `auto` with a queue on the default branch): before enqueueing,
   every workflow run on the PR head must be green, the path-filtered ones outside the
   queue included. The merge queue then runs the PR workflow on `merge_group` against
