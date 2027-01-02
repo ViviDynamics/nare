@@ -17,4 +17,4 @@ existing dropped-stream policy. HTTP capacity refusals belong to #439.
 
 - [x] Reproduce both signals before and after output and discard incomplete
   answers and tool calls. Check retry limits and direct requests.
-- [ ] Document when a draining host can trigger a new request.
+- [x] Document when a draining host can trigger a new request.
