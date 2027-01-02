@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import ssl
 import time
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
@@ -76,6 +78,17 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
+def _host_client(ca_file: str | os.PathLike[str] | None) -> httpx2.AsyncClient:
+    if not ca_file:
+        return httpx2.AsyncClient(trust_env=False)
+    context = ssl.create_default_context()
+    try:
+        context.load_verify_locations(cafile=ca_file)
+    except (OSError, ValueError):
+        raise DirectError("Could not load the Vanik serving host CA file") from None
+    return httpx2.AsyncClient(verify=context, trust_env=False)
+
+
 @asynccontextmanager
 async def chat_stream(
     client: httpx2.AsyncClient,
@@ -85,6 +98,7 @@ async def chat_stream(
     payload: dict[str, Any],
     timeout: float,
     direct_client: httpx2.AsyncClient | None,
+    ca_file: str | os.PathLike[str] | None,
 ) -> AsyncIterator[httpx2.Response]:
     request = client.build_request(
         "POST",
@@ -106,10 +120,8 @@ async def chat_stream(
     # bypasses client defaults (cookies, headers, query parameters and auth).
     try:
         async with AsyncExitStack() as stack:
-            if direct_client is None:
-                direct_client = await stack.enter_async_context(
-                    httpx2.AsyncClient(trust_env=False)
-                )
+            if direct_client is None or ca_file:
+                direct_client = await stack.enter_async_context(_host_client(ca_file))
             direct = httpx2.Request(
                 "POST",
                 target,
@@ -119,7 +131,16 @@ async def chat_stream(
             )
             try:
                 response = await _send(direct_client, direct)
-            except (httpx2.ConnectError, httpx2.ConnectTimeout):
+            except (httpx2.ConnectError, httpx2.ConnectTimeout) as exc:
+                cause: BaseException | None = exc
+                while cause is not None:
+                    if isinstance(cause, ssl.SSLError):
+                        raise DirectError(
+                            "Vanik serving host TLS certificate or handshake failed"
+                        ) from None
+                    # The connection pool re-raises with "from None", leaving
+                    # the TLS exception in the context rather than the cause.
+                    cause = cause.__cause__ or cause.__context__
                 # Only connection setup failed. Once any bytes might have been
                 # sent to the host, even a dropped stream must end the attempt.
                 fallback = client.build_request(

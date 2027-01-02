@@ -21,6 +21,6 @@ signals have separate retry semantics and are outside this change.
 
 - [x] Test the one-hop wire contract, address validation, direct failures
   and connection fallback using a fake transport.
-- [ ] Support private CA trust for the serving host and verify it on loopback.
+- [x] Support private CA trust for the serving host and verify it on loopback.
 - [ ] Check the event stream, saved session and HTTP logs for ticket exposure.
   Document the routing rules and CA setting.

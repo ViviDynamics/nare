@@ -644,6 +644,7 @@ def make_transport(
     replay: str | os.PathLike[str] | None = None,
     request_timeout: float | None = None,
     region: str | None = None,
+    direct_ca_file: str | os.PathLike[str] | None = None,
 ) -> Transport:
     """Build a transport from configuration.
 
@@ -663,6 +664,7 @@ def make_transport(
     `vanik` is the openai arm for the Vanik AI inference API, and
     `vanik-staging` the same arm pointed at its staging deployment. Each has
     its own key. `base_url`, when given, overrides the endpoint.
+    `direct_ca_file` adds a CA only for the redirected serving host.
 
     `fake` replays the JSON script at `replay` and talks to nothing, which is
     how a caller tests its integration with no key and no network. The
@@ -672,6 +674,8 @@ def make_transport(
         raise ValueError("replay requires the fake provider")
     if region is not None and kind != "bedrock":
         raise ValueError(f"--region applies only to --provider bedrock, not {kind}")
+    if direct_ca_file is not None and kind not in ("vanik", "vanik-staging"):
+        raise ValueError("direct_ca_file requires a Vanik provider")
     match kind:
         case "bedrock":
             if proxy_num_retries is not None:
@@ -747,6 +751,7 @@ def make_transport(
             return VanikTransport(
                 model=model,
                 staging=kind == "vanik-staging",
+                direct_ca_file=direct_ca_file,
                 base_url=base_url,
                 api_key=api_key,
                 temperature=temperature,

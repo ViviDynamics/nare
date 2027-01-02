@@ -135,6 +135,7 @@ class VanikTransport(OpenAITransport):
         streaming: bool = False,
         image_input: bool = False,
         request_timeout: float | None = None,
+        direct_ca_file: str | os.PathLike[str] | None = None,
     ) -> None:
         self.provider = "vanik-staging" if staging else "vanik"
         if image_input:
@@ -168,6 +169,9 @@ class VanikTransport(OpenAITransport):
         self.requested_max_tokens = max_tokens
         self._limits: dict[str, Any] | None = None
         self._direct_client = http_client
+        self._direct_ca_file = direct_ca_file or os.environ.get(
+            "NARE_VANIK_DIRECT_CA_FILE"
+        )
         if effort is not None:
             self.effort = EFFORTS.get(effort, effort)
 
@@ -269,6 +273,7 @@ class VanikTransport(OpenAITransport):
             payload=payload,
             timeout=self.timeout,
             direct_client=self._direct_client,
+            ca_file=self._direct_ca_file,
         )
 
     async def turn(
