@@ -39,7 +39,7 @@ class Route:
 
     def __call__(self, request: httpx2.Request) -> httpx2.Response:
         if request.method == "GET":
-            assert "x-elm-direct" not in request.headers
+            assert vanik_direct.DIRECT_HEADER not in request.headers
             return httpx2.Response(200, json={"id": "m", "context_window": 32000})
         self.posts.append(request)
         reply = self.replies.pop(0)
@@ -76,16 +76,14 @@ async def test_one_https_post_keeps_bytes_and_leaves_the_key_at_the_api(
     assert session.status == "done", session.error
     api, host = route.posts
     assert str(api.url) == API and str(host.url) == HOST
-    assert api.headers["x-elm-direct"] == "allow"
+    assert api.headers[vanik_direct.DIRECT_HEADER] == "allow"
     assert api.headers["authorization"] == f"Bearer {KEY}"
     assert api.method == host.method == "POST"
     assert api.content == host.content
     assert json.loads(host.content)["stream"] is True
     assert host.headers["content-type"] == "application/json"
-    assert (
-        not {"authorization", "x-api-key", "x-elm-direct", "cookie"}
-        & host.headers.keys()
-    )
+    assert vanik_direct.DIRECT_HEADER not in host.headers
+    assert not {"authorization", "x-api-key", "cookie"} & host.headers.keys()
     assert KEY not in str(host.headers)
     assert [e.text for e in events if e.type == "output"] == ["hello"]
     assert session.retries == 0
@@ -171,7 +169,7 @@ async def test_only_connect_failure_falls_back_through_api_once(
     assert str(direct.url) == HOST
     assert first.content == direct.content == fallback.content
     assert fallback.headers["authorization"] == first.headers["authorization"]
-    assert fallback.headers["x-elm-direct"] == "deny"
+    assert fallback.headers[vanik_direct.DIRECT_HEADER] == "deny"
     assert PASS not in caplog.text
 
 

@@ -14,6 +14,8 @@ from urllib.parse import urlsplit
 
 import httpx2
 
+DIRECT_HEADER = "X-ELM-Direct"
+
 
 class DirectError(RuntimeError):
     """A direct attempt ended. The retry and capacity loops must not replay it."""
@@ -118,7 +120,7 @@ async def chat_stream(
     request = client.build_request(
         "POST",
         url,
-        headers={"authorization": f"Bearer {key}", "X-ELM-Direct": "allow"},
+        headers={"authorization": f"Bearer {key}", DIRECT_HEADER: "allow"},
         json=payload,
         timeout=timeout,
     )
@@ -166,7 +168,7 @@ async def chat_stream(
                     headers={
                         "authorization": f"Bearer {key}",
                         "content-type": "application/json",
-                        "X-ELM-Direct": "deny",
+                        DIRECT_HEADER: "deny",
                     },
                     timeout=_remaining(deadline),
                 )

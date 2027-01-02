@@ -3241,7 +3241,7 @@ an assurance about every model/proxy combination.
 
 ## Vanik routing
 
-For `vanik` and `vanik-staging`, chat completions send `X-ELM-Direct: allow`.
+Chat completions on `vanik` and `vanik-staging` opt in to direct routing.
 The API can respond with one HTTP 307 and an absolute HTTPS `Location`.
 Nare sends the original POST bytes to that address without the API key,
 API cookies or API signing hooks. The address carries a one-time ticket.
@@ -3254,7 +3254,7 @@ file. In Python, the `direct_ca_file` argument to `make_transport` or
 serving connection. Certificate and hostname verification stay enabled.
 
 If the host connection fails before Nare sends the body, and time remains,
-Nare sends the same bytes once through the API with `X-ELM-Direct: deny`.
+Nare sends the same bytes once through the API with direct routing disabled.
 The redirect and fallback use the remaining request timeout for connection
 setup. They count as routing within one model attempt, so they do not use
 the model retry budget or emit a retry event. An invalid redirect, TLS

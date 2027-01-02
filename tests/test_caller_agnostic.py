@@ -84,6 +84,12 @@ def hits(root: Path) -> list[str]:
         except UnicodeDecodeError:
             continue
         for number, line in enumerate(text.splitlines(), start=1):
+            # The provider requires this exact HTTP field on the wire.
+            if (
+                path == root / "src/nare/transport/vanik_direct.py"
+                and line == 'DIRECT_HEADER = "X-ELM-Direct"'
+            ):
+                continue
             for name in names_in(line):
                 found.append(f"{path.relative_to(root)}:{number}: {name}")
     return found
@@ -129,6 +135,18 @@ def test_a_name_planted_in_src_fails_the_guard(tmp_path: Path) -> None:
     (tmp_path / "docs" / "plans").mkdir(parents=True)
     (tmp_path / "docs" / "plans" / "old.md").write_text("Conductor\n", "utf-8")
     assert hits(tmp_path) == ["src/nare/loop.py:1: conductor"]
+
+
+def test_only_the_vanik_header_declaration_is_a_wire_identifier(tmp_path: Path) -> None:
+    folder = tmp_path / "src" / "nare" / "transport"
+    folder.mkdir(parents=True)
+    wire = 'DIRECT_HEADER = "X-ELM-Direct"'
+    (folder / "vanik_direct.py").write_text(f"{wire}\n# ELM\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text(wire + "\n", encoding="utf-8")
+    assert sorted(hits(tmp_path)) == [
+        "README.md:1: ELM",
+        "src/nare/transport/vanik_direct.py:2: ELM",
+    ]
 
 
 def test_no_caller_is_named_in_the_source_docs_tests_or_benchmarks() -> None:
