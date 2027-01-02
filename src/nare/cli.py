@@ -1028,9 +1028,9 @@ def add_run_flags(parser: argparse.ArgumentParser) -> None:
         "--capacity-queue",
         action="store_true",
         default=capacity_queue_from_env(os.environ),
-        help="wait out a provider capacity refusal (HTTP 429 with a capacity "
-        "marker, sent before any response) and resend the same request, "
-        "instead of failing it; not a retry, and off by default "
+        help="wait for capacity on a provider refusal such as HTTP 429 with "
+        "a capacity marker or Vanik's host_yielded, then resend the same "
+        "request without spending a retry. Off by default "
         "(env: NARE_CAPACITY_QUEUE)",
     )
     parser.add_argument(

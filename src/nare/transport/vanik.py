@@ -138,7 +138,8 @@ class VanikTransport(OpenAITransport):
         "host_yielded",
         "original_status",
     )
-    capacity_statuses: tuple[int, ...] = (429, 503)
+    # Only structured refusals qualify. host_yielded has no fixed HTTP status.
+    capacity_statuses = None
 
     def __init__(
         self,
