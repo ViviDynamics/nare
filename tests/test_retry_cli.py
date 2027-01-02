@@ -198,7 +198,7 @@ def test_the_contract_advertises_retries_and_the_timeout() -> None:
     }
 
 
-# A loopback provider whose first answer comes later than the request timeout.
+# A loopback provider that can delay or refuse a request.
 
 ANSWERS = {
     "openai": {
@@ -231,8 +231,11 @@ def slow_once() -> Iterator[tuple[str, dict[str, Any]]]:
             state["bodies"].append(body)
             anthropic = self.path.endswith("/messages")
             try:
-                if state["status"] is not None:
-                    self.send_response(state["status"])
+                status = state.pop("first_status", state["status"])
+                if status is not None:
+                    self.send_response(status)
+                    if state.get("hint"):
+                        self.send_header("x-should-retry", state["hint"])
                     self.send_header("content-type", "application/json")
                     self.end_headers()
                     self.wfile.write(b'{"error": {"message": "key not allowed"}}')
@@ -323,19 +326,55 @@ def test_a_slow_request_times_out_and_is_resent(
     assert state["bodies"][0] == state["bodies"][1]
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("status", [401, 403])
 @pytest.mark.parametrize("provider", ["openai", "anthropic"])
 def test_a_refused_key_is_not_resent(
-    slow_once: tuple[str, dict[str, Any]], provider: str
+    slow_once: tuple[str, dict[str, Any]], provider: str, status: int, stream: bool
 ) -> None:
     url, state = slow_once
-    state["status"] = 401
-    proc = cli(provider, url)
+    state.update(status=status, hint="true")
+    proc = cli(
+        provider, url, "--request-retries", "1", *(["--stream"] if stream else [])
+    )
     assert proc.returncode == 1, proc.stderr
-    result = rows(proc.stdout)[-1]
+    emitted = rows(proc.stdout)
+    result = emitted[-1]
+    assert len(state["bodies"]) == 1
+    assert json.loads(state["bodies"][0]).get("stream", False) is stream
+    assert not any("retry" in r.get("detail", {}) for r in emitted)
+    assert not any(r["type"] == "output" for r in emitted)
     assert result["status"] == "error"
     assert result["stop_reason"] is None
     assert result["retries"] == 0
-    assert len(state["bodies"]) == 1
+    assert result["failure"] == {
+        "reason": "status",
+        "status": status,
+        "transient": False,
+        "constrained": False,
+        "attempts": 1,
+    }
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_temporary_refusal_still_recovers(
+    slow_once: tuple[str, dict[str, Any]], stream: bool
+) -> None:
+    url, state = slow_once
+    state["first_status"] = 503
+    proc = cli(
+        "openai", url, "--request-retries", "1", *(["--stream"] if stream else [])
+    )
+    assert proc.returncode == 0, proc.stderr
+    emitted = rows(proc.stdout)
+    assert len(state["bodies"]) == 2
+    assert state["bodies"][0] == state["bodies"][1]
+    assert json.loads(state["bodies"][0]).get("stream", False) is stream
+    retries = [r["detail"]["retry"] for r in emitted if "retry" in r.get("detail", {})]
+    assert [r["status"] for r in retries] == [503]
+    assert [r["text"] for r in emitted if r["type"] == "output"] == ["hello world"]
+    assert emitted[-1]["status"] == "done"
+    assert emitted[-1]["retries"] == 1
 
 
 def test_a_library_turn_sends_the_timeout() -> None:

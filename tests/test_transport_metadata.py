@@ -625,6 +625,8 @@ async def test_streamed_usage_cost_needs_a_litellm_response() -> None:
 @pytest.mark.parametrize(
     "status, headers, attempts",
     [
+        (401, {"x-should-retry": "true"}, 1),
+        (403, {"x-should-retry": "true"}, 1),
         (503, {"x-should-retry": "false"}, 1),
         (409, {"x-should-retry": "true"}, 2),
         (429, {"retry-after-ms": "1001"}, 1),

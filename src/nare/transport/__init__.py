@@ -456,7 +456,7 @@ def transient(exc: BaseException, *, retry_500: bool = False) -> Transient | Non
             if reason != "status":
                 return Transient(reason)
             hint = _retry_hint(current)
-            if hint == "false" or _quota(current, status):
+            if status in (401, 403) or hint == "false" or _quota(current, status):
                 return None
             if (
                 hint == "true"
