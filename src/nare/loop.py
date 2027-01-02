@@ -1234,7 +1234,7 @@ async def _with_retries(
     """
     classify = getattr(transport, "transient", None) or transient
     markers: tuple[str, ...] = getattr(transport, "capacity_markers", ())
-    statuses: tuple[int, ...] = getattr(
+    statuses: tuple[int, ...] | None = getattr(
         transport, "capacity_statuses", (CAPACITY_STATUS,)
     )
     limiter = capacity.limiter if capacity is not None else None

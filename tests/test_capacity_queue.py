@@ -147,6 +147,16 @@ def test_a_429_with_the_marker_qualifies() -> None:
     assert capacity_refusal(refusal(), MARKERS, emitted=False) == Capacity(MARKER)
 
 
+def test_an_explicit_marker_respects_the_transport_status_filter() -> None:
+    error = ProviderStatusError("busy", status_code=409)
+    error.capacity_marker = MARKER
+    assert capacity_refusal(error, MARKERS, emitted=False) is None
+    assert capacity_refusal(error, MARKERS, statuses=(409,), emitted=False) == Capacity(
+        MARKER, status=409
+    )
+    assert capacity_refusal(refusal(), MARKERS, statuses=None, emitted=False) is None
+
+
 def test_retry_after_is_read_from_the_refusal() -> None:
     found = capacity_refusal(refusal(retry_after="7"), MARKERS, emitted=False)
     assert found == Capacity(MARKER, retry_after=7.0)
@@ -571,6 +581,15 @@ def test_an_invalid_capacity_option_exits_two(argv: list[str]) -> None:
     assert main(["run", "--yes", "--jsonl", *argv, "go"], transport=Marked([])) == 2
 
 
+def test_queue_help_covers_vanik_host_refusals(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as done:
+        build_parser().parse_args(["run", "--help"])
+    assert done.value.code == 0
+    assert "host_yielded" in capsys.readouterr().out
+
+
 def test_the_contract_advertises_the_queue() -> None:
     entry = describe()["capacity_queue"]
     assert entry["flags"] == {
@@ -583,6 +602,8 @@ def test_the_contract_advertises_the_queue() -> None:
     vanik = [
         {"status": 429, "marker": "parallel_limit_exceeded"},
         {"status": 503, "marker": "no_eligible_offer"},
+        {"status": None, "marker": "host_yielded"},
+        {"status": 503, "marker": "original_status", "header": "X-Original-Status"},
     ]
     assert entry["refusals"] == {
         "openai": [{"status": 429, "marker": MARKER}],

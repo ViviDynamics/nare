@@ -3,12 +3,10 @@
 Vanik serves OpenAI Chat Completions, so the request, streaming, tool calls,
 reasoning, structured output and usage are the openai rail's. What differs:
 
-- Errors are a flat envelope, `{"code", "message", "retriable", "details"}`,
-  not `{"error": {...}}`. In a stream an error is an `event: error` frame with
-  that envelope and no `[DONE]` after it. `retriable: false` is never resent.
-- Two refusals happen before dispatch and may queue under --capacity-queue:
-  `429 parallel_limit_exceeded` (the key's concurrency limit) and
-  `503 no_eligible_offer` (no host can serve the model now).
+- HTTP errors may carry the envelope at the top level or under `error`.
+  An explicit `retriable: false` vetoes a resend.
+- The capacity queue covers concurrency limits, unavailable offers, a host
+  yielding and a gateway reporting the original status on a 503.
 - Send `max` as `xhigh` unless the model explicitly supports `max`.
 - A 307 can route a chat directly to a serving host. The one-time ticket
   replaces the API key for that POST. See vanik_direct for fallback rules.
@@ -78,13 +76,13 @@ class VanikError(ProviderStatusError):
             headers=headers,
         )
         self.retriable = retriable
-        self.capacity_marker = (
-            code
-            if retriable
-            and (status_code, code)
+        self.capacity_marker = None
+        if retriable and (
+            code == "host_yielded"
+            or (status_code, code)
             in {(429, "parallel_limit_exceeded"), (503, "no_eligible_offer")}
-            else None
-        )
+        ):
+            self.capacity_marker = code
 
 
 class VanikStreamError(RuntimeError):
@@ -100,10 +98,25 @@ def envelope(text: str) -> dict[str, Any] | None:
     """Vanik's error envelope, or None when `text` is not one."""
     try:
         data = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
-    if isinstance(data, dict) and isinstance(data.get("code"), str):
+    if not isinstance(data, dict):
+        return None
+    nested = data.get("error")
+    if isinstance(nested, dict):
+        veto = data.get("retriable") is False or nested.get("retriable") is False
+        if not isinstance(data.get("code"), str):
+            # Other nested errors can come from a proxy. Without a Vanik
+            # signal, let the shared HTTP policy classify those as before.
+            if not veto and nested.get("code") != "host_yielded":
+                return None
+            data = nested
+        if veto:
+            data["retriable"] = False
+    if isinstance(data.get("code"), str):
         return data
+    if data.get("retriable") is False:
+        return {**data, "code": "unknown"}
     return None
 
 
@@ -119,8 +132,14 @@ def describe(found: dict[str, Any]) -> str:
 
 class VanikTransport(OpenAITransport):
     supports_image_input = False
-    capacity_markers: tuple[str, ...] = ("parallel_limit_exceeded", "no_eligible_offer")
-    capacity_statuses: tuple[int, ...] = (429, 503)
+    capacity_markers: tuple[str, ...] = (
+        "parallel_limit_exceeded",
+        "no_eligible_offer",
+        "host_yielded",
+        "original_status",
+    )
+    # Only structured refusals qualify. host_yielded has no fixed HTTP status.
+    capacity_statuses = None
 
     def __init__(
         self,
@@ -325,13 +344,14 @@ class VanikTransport(OpenAITransport):
         )
 
     def _failure(self, response: httpx2.Response) -> ProviderStatusError:
+        status = response.status_code
+        original = status == 503 and "x-original-status" in response.headers
         found = envelope(response.text)
         if found is None:
             # Not Vanik's own answer: an edge error page, such as a 524.
             error = super()._failure(response)
-            error.capacity_marker = None
+            error.capacity_marker = "original_status" if original else None
             return error
-        status = response.status_code
         message = (
             f"{self.provider} chat completion failed with HTTP {status} "
             f"{describe(found)}"
@@ -339,10 +359,15 @@ class VanikTransport(OpenAITransport):
         trace = response.headers.get("x-trace-id")
         if trace:
             message += f" [trace {trace}]"
-        return VanikError(
+        # The two host signals stand on their own unless explicitly vetoed.
+        default_retry = original or found["code"] == "host_yielded"
+        error = VanikError(
             message,
             status_code=status,
             code=found["code"],
-            retriable=found.get("retriable") is True,
+            retriable=found.get("retriable", default_retry) is True,
             headers=response.headers,
         )
+        if original and error.retriable and error.capacity_marker is None:
+            error.capacity_marker = "original_status"
+        return error

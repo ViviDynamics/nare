@@ -179,6 +179,8 @@ async def test_only_connect_failure_falls_back_through_api_once(
         redirect(),
         httpx2.Response(403, text=HOST),
         httpx2.Response(409, text=HOST),
+        httpx2.Response(409, json={"code": "host_yielded"}),
+        httpx2.Response(503, headers={"X-Original-Status": "502"}),
         httpx2.Response(
             503,
             headers={"x-should-retry": "true"},
