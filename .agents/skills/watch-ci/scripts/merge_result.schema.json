@@ -15,6 +15,13 @@
     "queue": { "type": "object" },
     "dequeue_reason": { "type": "string" },
     "merge_group_run": { "type": "object" },
-    "design_gate": { "type": "string" }
+    "design_gate": { "type": "string" },
+    "regenerated": { "type": "array", "items": { "type": "string" } },
+    "cannot_turn_green": { "type": "boolean", "description": "Lease mode, exit 4: a job or run on the head already failed or was cancelled while the rest still runs, so the lease, the lease queue place and the claim to the front were given up." },
+    "ci_state": { "type": "string", "enum": ["failing", "pending"] },
+    "lease_given_up": { "type": "boolean" },
+    "all_cancelled": { "type": "boolean" },
+    "failed_jobs": { "type": "array", "items": { "type": "object", "required": ["run_id", "job_id", "job", "conclusion"] } },
+    "failed_runs": { "type": "array", "items": { "type": "object", "required": ["run_id", "conclusion"] } }
   }
 }

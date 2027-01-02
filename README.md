@@ -928,7 +928,7 @@ Agent workflow skills for this repo live in [`.agents/skills/`](.agents/skills/)
 (`.claude/skills` and `.opencode/skill` point at the same copies): `conventions`,
 `ci-safety`, `watch-ci`, `merge-pr`, `ship-issue`, `rebase-main`, `copilot-review`,
 and `watch-ci-main`. They were adapted from the org's internal skill set at tag
-`2026.11.13` and are maintained here, tuned to nare. Their settings are in the
+`2027.01.2` and are maintained here, tuned to nare. Their settings are in the
 committed `repo.env.example`, so a fresh clone needs no setup; an optional, gitignored
 `repo.env` holds only your own `VIVI_ASSIGNEE` and `VIVI_GH_TOKEN_FILE`. To check the
 wiring:

@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # Run the local test commands the diff touches, before a push, and record the result.
-# usage: preflight [--jobs N] <issue>  run and record; exit 0 pass|nothing, 1 fail, 4 dirty tree
+# usage: preflight [--jobs N] [--cold] <issue>  run and record; exit 0 pass|nothing, 1 fail,
+#                                               3 another run of this issue is under way,
+#                                               4 dirty tree, 130 interrupted
 #        preflight --check <issue>     exit 0 when the recorded run passed for HEAD, else 1
+#        preflight --plan [--jobs N] [--cold] <issue>
+#                                      print what a run would do (rows, batches, which
+#                                      passes it would reuse and why); runs nothing, writes
+#                                      nothing
 # --jobs N runs up to N matching rows at once and records every result (no early stop).
 # Use it only when the table's rows are independent: rows that share a database, ports
 # or a build directory must run one at a time (the default, --jobs 1).
@@ -10,16 +16,39 @@
 #   | Area | Command |         (two columns: always runs)
 # in table order, stopping at the first failure. {files} in a command expands to the
 # changed files that matched the row. In a glob, * also matches across directories.
+#
+# Same-commit resume. Every finished row is kept, one file per result, in
+# <git common dir>/vivi-state/preflight/<issue>/results/, with its exit status, duration,
+# command, matched files and the run's fingerprint: HEAD, its tree, the merge base, the
+# untracked files, the selected rows, the tool versions and the fingerprinted settings
+# (environment values only as digests; secret-looking names are refused). A later run
+# reuses a row's pass only when the latest result for that row under the same
+# fingerprint is a completed exit 0. A later failure, an interrupted row or an
+# unreadable result makes the row run again. Rows whose command matches
+# VIVI_PREFLIGHT_PREREQUISITES (package installs by default) change state outside git
+# that later rows read: they are never reused and always run alone in their batch.
+# Only this script publishes a row's result, after the row's batch ended with no signal
+# and with HEAD and the tracked files as they were at the start: a batch that saw a
+# change is recorded as tree_changed, never reused, and fails the run. A batch during
+# which the untracked files changed is recorded as inputs_changed: never reused, but the
+# run goes on, since rows write outputs (a file a row leaves makes the next run's
+# fingerprint differ, so it reuses nothing rather than too much).
+# The recorded result is "running" until the run ends, and "pass" only when every
+# selected row passed in this run or was reused. --cold ignores stored results.
+# A failure's last 40 lines are kept with secret-named environment values and common
+# token shapes replaced by [redacted].
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 source "$here/_lib.sh"
 vivi_load_env; vivi_require VIVI_DEFAULT_BRANCH
 
-check=false; jobs=1; issue=""
-usage="usage: preflight [--jobs N] <issue> | --check <issue>"
+check=false; plan=false; cold=false; jobs=1; issue=""
+usage="usage: preflight [--jobs N] [--cold] <issue> | --check <issue> | --plan [--jobs N] [--cold] <issue>"
 while [ $# -gt 0 ]; do
   case "$1" in
     --check) check=true; shift;;
+    --plan) plan=true; shift;;
+    --cold) cold=true; shift;;
     --jobs) jobs=${2:-}; shift 2 || shift
             case "$jobs" in ''|*[!0-9]*|0) vivi_die 2 "--jobs wants a positive number";; esac;;
     -*) vivi_die 2 "$usage";;
@@ -29,6 +58,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$issue" ] || vivi_die 2 "$usage"
+if $check && $plan; then vivi_die 2 "$usage"; fi
 cd "$VIVI_ROOT"
 head_sha=$(git rev-parse HEAD)
 
@@ -41,7 +71,17 @@ if $check; then
     jq -nc --arg r "$rec_head" --arg h "$head_sha" '{ok:false, reason:"stale: preflight ran for \($r), HEAD is \($h)"}'; exit 1
   fi
   case "$rec_state" in
-    pass|nothing) jq -nc --arg s "$rec_state" '{ok:true, state:$s}'; exit 0 ;;
+    pass|nothing)
+      # A pass must show its coverage: every command it lists passed, and a record that
+      # counts its selection lists every selected command (reused ones included).
+      gap=$(printf '%s' "$rec" | jq -r '
+        if ((.commands // []) | type) != "array" then "the record lists no commands"
+        elif ([(.commands // [])[] | select(.exit != 0)] | length) > 0 then "a recorded command did not pass"
+        elif (.coverage != null) and ((.coverage.selected // -1) != ((.commands // []) | length)) then "the record does not cover every selected command"
+        elif (.coverage != null) and ((.coverage.not_run // 0) != 0) then "the record does not cover every selected command"
+        else "" end' 2>/dev/null) || gap="the record is not readable"
+      if [ -n "$gap" ]; then jq -nc --arg g "$gap" '{ok:false, reason:$g}'; exit 1; fi
+      jq -nc --arg s "$rec_state" '{ok:true, state:$s}'; exit 0 ;;
     *) jq -nc --arg s "$rec_state" '{ok:false, reason:"preflight state is \($s)"}'; exit 1 ;;
   esac
 fi
@@ -56,11 +96,24 @@ git rev-parse -q --verify "$base_ref^{commit}" >/dev/null || vivi_die 2 "$base_r
 base_sha=$(git merge-base HEAD "$base_ref")
 changed=$(git diff --name-only "$base_sha" HEAD)
 
+# Package installs rebuild folders (node_modules, site-packages) that later rows read.
+opts='([[:space:]]+-{1,2}[[:alnum:]-]+([[:space:]=]+[^-[:space:]][^[:space:]]*)?)*[[:space:]]+'
+# npm and pnpm subcommands with every alias npm accepts (npm help ci, install, update, uninstall).
+npm_sub='ci|clean-install|ic|install-clean|isntall-clean|install|i|in|ins|inst|insta|instal|isnt|isnta|isntal|isntall|add|install-test|it|install-ci-test|cit|clean-install-test|sit|update|up|upgrade|udpate|uninstall|unlink|remove|rm|r|un'
+default_prereq="(^|[^[:alnum:]_-])(npm${opts}(${npm_sub})|pnpm${opts}(install|i|add|update|up|remove|rm|install-test|it)|yarn (install|add)|bundle install|pip3? install|uv (sync|pip install)|poetry install)([^[:alnum:]_-]|\$)"
+prereq_re=${VIVI_PREFLIGHT_PREREQUISITES-$default_prereq}
+if [ -n "$prereq_re" ]; then
+  rc=0; grep -Eq -- "$prereq_re" </dev/null 2>/dev/null || rc=$?
+  [ "$rc" -le 1 ] || vivi_die 2 "VIVI_PREFLIGHT_PREREQUISITES is not an extended regular expression: $prereq_re"
+fi
+
 trim() { local s=$1; s=${s#"${s%%[![:space:]]*}"}; s=${s%"${s##*[![:space:]]}"}; printf '%s' "$s"; }
 is_separator() { case "$1" in *[!\|\ :-]*) return 1;; *) return 0;; esac; }
+sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi; }
 
 rows=$(mktemp)
-trap 'rm -f "$rows"' EXIT
+todo=$(mktemp -d)
+trap 'rm -f "$rows"; rm -rf "$todo"' EXIT
 # A table line is held until the next line decides it: a separator makes it a header.
 prev=""
 while IFS= read -r line || [ -n "$line" ]; do
@@ -82,9 +135,6 @@ clean_env() {
   env ${unset_args[@]+"${unset_args[@]}"} "$@"
 }
 
-results='[]'; state=nothing; failed='null'; started=$(date +%s)
-todo=$(mktemp -d)
-trap 'rm -f "$rows"; rm -rf "$todo"' EXIT
 n=0
 while IFS= read -r line; do
   body=${line#|}; body=${body%|}
@@ -120,53 +170,434 @@ while IFS= read -r line; do
   run=${cmd//\{files\}/${files# }}
   n=$((n + 1))
   printf '%s' "$area" > "$todo/$n.area"; printf '%s' "$run" > "$todo/$n.cmd"
+  printf '%s\n' "$matched" | grep -v '^$' > "$todo/$n.inputs" || true
+  printf '%s\n%s' "$area" "$run" | sha256 | cut -c1-16 > "$todo/$n.key"
+  prereq=false
+  if [ -n "$prereq_re" ] && grep -Eq -- "$prereq_re" <<<"$run"; then prereq=true; fi
+  echo "$prereq" > "$todo/$n.prereq"
+  # Area and command are one table line's cells: never a newline, so one line each.
+  printf '%s\037%s\037%s\037%s\037%s\n' "$n" "$(cat "$todo/$n.key")" "$prereq" "$area" "$run" >> "$todo/rowlist"
 done < "$rows"
+: >> "$todo/rowlist"
 
-# One row: output, exit code and duration into $todo/<i>.*
-run_row() {
-  local i=$1 t0 code=0
-  t0=$(date +%s)
-  clean_env bash -c "$(cat "$todo/$i.cmd")" > "$todo/$i.out" 2>&1 </dev/null || code=$?
-  echo "$code" > "$todo/$i.exit"; echo $(( $(date +%s) - t0 )) > "$todo/$i.dur"
-}
-i=1
-while [ "$i" -le "$n" ]; do
-  if [ "$jobs" -le 1 ]; then
-    run_row "$i"; last=$i
+# ---- The run's fingerprint: what a pass proves, so what must match to reuse one.
+first_line() { local out; out=$("$@" 2>&1 </dev/null) || true; printf '%s' "${out%%$'\n'*}"; }
+# Probed at once (each costs a process start or more), then read back in a fixed order.
+mkdir "$todo/tools"
+tools="bash git jq go node npm python3 ruby docker"
+for t in ${VIVI_PREFLIGHT_TOOLCHAIN:-}; do
+  case "$t" in *[!A-Za-z0-9._+-]*) vivi_die 2 "VIVI_PREFLIGHT_TOOLCHAIN names a tool, not a command: $t";; esac
+  case " $tools " in *" $t "*) ;; *) tools="$tools $t";; esac
+done
+probes=""
+for t in $tools; do
+  (
+    if ! command -v "$t" >/dev/null 2>&1; then v=absent
+    # GOTOOLCHAIN=local: report the installed go, never download one to answer.
+    elif [ "$t" = go ]; then v=$(GOTOOLCHAIN=local first_line go version)
+    else v=$(first_line "$t" --version); fi
+    printf '%s' "$v" > "$todo/tools/$t"
+  ) &
+  probes="$probes $!"
+done
+for p in $probes; do wait "$p" || true; done
+toolchain=$(for t in $tools; do printf '%s\t%s\n' "$t" "$(cat "$todo/tools/$t" 2>/dev/null || echo unreadable)"; done \
+  | jq -R -s -c --arg u "$(uname -sm)" '[split("\n")[] | select(length > 0) | (index("\t")) as $t | {key:.[0:$t], value:.[$t+1:]}] | from_entries | .uname = $u')
+# Environment that selects a toolchain or a target; values are kept only as digests.
+env_names="PATH CI GOTOOLCHAIN GOFLAGS GOOS GOARCH CGO_ENABLED NODE_OPTIONS NODE_ENV VIRTUAL_ENV PYTHONPATH RAILS_ENV BUNDLE_GEMFILE DOCKER_HOST DOCKER_CONTEXT ${VIVI_PREFLIGHT_ENV:-}"
+env_lines=""; env_refused='[]'
+shopt -s nocasematch
+for v in $env_names; do
+  case "$v" in *[!A-Za-z0-9_]*) vivi_die 2 "VIVI_PREFLIGHT_ENV names a variable: $v";; esac
+  case "$v" in
+    *TOKEN*|*SECRET*|*PASSWORD*|*PASSWD*|*KEY*|*CREDENTIAL*|*AUTH*|*COOKIE*|*SESSION*)
+      env_refused=$(printf '%s' "$env_refused" | jq -c --arg k "$v" '. + [$k] | unique'); continue;;
+  esac
+  if eval "[ -n \"\${$v+x}\" ]"; then
+    d="sha256:$(eval "printf 'set:%s' \"\$$v\"" | sha256)"
   else
-    # A batch of up to $jobs rows at once; bash 3.2 has no wait -n.
-    last=$(( i + jobs - 1 )); [ "$last" -le "$n" ] || last=$n
-    j=$i; while [ "$j" -le "$last" ]; do run_row "$j" & j=$((j + 1)); done
-    wait
+    d=unset
   fi
-  j=$i
-  while [ "$j" -le "$last" ]; do
+  env_lines="$env_lines$v"$'\t'"$d"$'\n'
+done
+shopt -u nocasematch
+envs=$(printf '%s' "$env_lines" | jq -R -s -c '[split("\n")[] | select(length > 0) | (index("\t")) as $t | {key:.[0:$t], value:.[$t+1:]}] | from_entries')
+# Untracked files that are not ignored can be fixtures a row reads: any change in their
+# names or contents is a different input. An unreadable one can never be matched.
+untracked_state() {  # prints "<count> <digest>"
+  local list count hashes
+  list=$(git ls-files --others --exclude-standard)
+  count=$(printf '%s' "$list" | grep -c . || true)
+  if [ -z "$list" ]; then echo "0 none"; return; fi
+  if hashes=$(printf '%s\n' "$list" | git hash-object --no-filters --stdin-paths 2>/dev/null) \
+     && [ "$(printf '%s\n' "$hashes" | grep -c .)" = "$count" ]; then
+    echo "$count sha256:$(paste <(printf '%s\n' "$list") <(printf '%s\n' "$hashes") | sha256)"
+  else
+    echo "$count unreadable:$(date +%s)-$$-$RANDOM"
+  fi
+}
+# What a row's result must have been produced against: HEAD and no tracked change.
+tree_state() { printf '%s %s' "$(git rev-parse HEAD)" "$(git status --porcelain --untracked-files=no | sha256)"; }
+start_untracked=$(untracked_state)
+untracked_count=${start_untracked%% *}; untracked_digest=${start_untracked#* }
+start_state="$head_sha $(printf '' | sha256)"
+selection=$(i=1; while [ "$i" -le "$n" ]; do cat "$todo/$i.key"; echo; i=$((i + 1)); done)
+selection_digest="sha256:$(printf '%s' "$selection" | sha256)"
+fingerprint=$(jq -cS -n \
+  --arg head "$head_sha" --arg tree "$(git rev-parse 'HEAD^{tree}')" \
+  --arg base_ref "$base_ref" --arg base "$base_sha" \
+  --arg ud "$untracked_digest" --argjson uc "$untracked_count" \
+  --arg sd "$selection_digest" --argjson sn "$n" \
+  --argjson tools "$toolchain" --argjson env "$envs" \
+  --arg file "${VIVI_TEST_COMMANDS_FILE:-.agents/test-commands.md}" --arg pre "$prereq_re" \
+  --arg branch "$VIVI_DEFAULT_BRANCH" \
+  '{version:1, head_sha:$head, tree_sha:$tree, base_ref:$base_ref, base_sha:$base,
+    untracked:{count:$uc, digest:$ud}, selection:{count:$sn, digest:$sd},
+    toolchain:$tools, environment:$env,
+    settings:{test_commands_file:$file, prerequisites:$pre, default_branch:$branch}}')
+fp_digest="sha256:$(printf '%s' "$fingerprint" | sha256)"
+
+# ---- Stored results of this issue.
+store="$(vivi_state_dir)/preflight/$issue"
+results_dir="$store/results"; running_dir="$store/running"
+
+# Every stored result as one line, "R<TAB>file<TAB>json", and every marker of a row that
+# never finished as "M<TAB>file<TAB>json" (a run reads markers as interrupted rows even
+# before it converts them, so --plan agrees with the run). A file that does not parse
+# still names its row (the key is in the file name), so it can fail closed.
+stored_results() {
+  local kind dir
+  for kind in R M; do
+    if [ "$kind" = R ]; then dir=$results_dir; else dir=$running_dir; fi
+    [ -d "$dir" ] || continue
+    find "$dir" -maxdepth 1 -type f -name '*.json' ! -empty \
+      -exec awk -v k="$kind" '{ n = split(FILENAME, p, "/"); print k "\t" p[n] "\t" $0 }' {} + 2>/dev/null || true
+    # awk prints nothing for an empty file: name it, with no body, so it is unreadable.
+    find "$dir" -maxdepth 1 -type f -name '*.json' -empty 2>/dev/null | sed "s#.*/#$kind	#; s/\$/	/" || true
+  done
+}
+# The stored results as JSON: [{kind, file, run, key, doc}], doc null when unreadable.
+stored_json='[split("\n")[] | select(length > 0)
+     | (index("\t")) as $t1 | .[0:$t1] as $kind | .[$t1+1:] as $rest
+     | ($rest | index("\t")) as $t2 | $rest[0:$t2] as $file | $rest[$t2+1:] as $body
+     | ($file | capture("^(?<run>[0-9]+)-(?<idx>[0-9]+)-(?<key>[0-9a-f]+)\\.json$")? // null) as $m
+     | select($m != null)
+     | {kind:$kind, file:$file, run:$m.run, key:$m.key, doc:($body | fromjson? // null)}]
+    | ([.[] | select(.kind == "R") | .file]) as $published
+    | [.[] | select(.kind == "R" or ((.file as $f | $published | index([$f])) == null))
+       | if .kind == "M" and .doc != null then .doc += {status:"interrupted", exit:null} else . end]'
+
+# A row's decision: reuse (and from which result) or run (and why).
+decide() {  # prints one JSON line per row
+  local rowlist
+  rowlist=$(jq -R -s -c '[split("\n")[] | select(length > 0) | split("\u001f")
+    | {index:(.[0] | tonumber), key:.[1], prerequisite:(.[2] == "true"), area:.[3], command:(.[4:] | join("\u001f"))}]' "$todo/rowlist")
+  stored_results | jq -R -s -c --argjson rows "$rowlist" --arg fp "$fp_digest" --argjson cold "$cold" "$stored_json"' as $all
+    | $rows[] as $r
+    | [$all[] | select(.key == $r.key)] as $mine
+    | ([$mine[] | select(.doc != null and .doc.fingerprint_digest == $fp and .doc.area == $r.area and .doc.command == $r.command)]
+       | sort_by(.run) | last) as $latest
+    | if $cold then $r + {decision:"run", reason:"cold"}
+      elif $r.prerequisite then $r + {decision:"run", reason:"prerequisite"}
+      # An unreadable result newer than the latest readable one (or with none) may be a
+      # failure: fail closed.
+      elif ([$mine[] | select(.doc == null and ($latest == null or .run > $latest.run))] | length) > 0
+        then $r + {decision:"run", reason:"unreadable result"}
+      elif $latest == null then
+        (if ($mine | length) > 0 then $r + {decision:"run", reason:"stale: no result under this fingerprint"}
+         else $r + {decision:"run", reason:"no result"} end)
+      elif $latest.doc.status == "interrupted" then $r + {decision:"run", reason:"interrupted", last_run:$latest.run}
+      elif $latest.doc.status == "tree_changed" then $r + {decision:"run", reason:"the tree changed while it ran", last_run:$latest.run}
+      elif $latest.doc.status == "inputs_changed" then $r + {decision:"run", reason:"the untracked files changed while it ran", last_run:$latest.run}
+      elif $latest.doc.status != "completed" then $r + {decision:"run", reason:"unknown status", last_run:$latest.run}
+      elif $latest.doc.exit != 0 then $r + {decision:"run", reason:"failed", last_run:$latest.run}
+      else $r + {decision:"reuse", from_run:$latest.run, duration_sec:($latest.doc.duration_sec // 0)} end'
+}
+
+# Which fingerprint parts moved since the last run that recorded one (for diagnosis).
+fingerprint_changes() {
+  stored_results | jq -R -s -c --argjson cur "$fingerprint" "$stored_json"'
+    | [.[] | .doc | select(. != null and .fingerprint != null)] | sort_by(.run) | last
+    | if . == null then [] else .fingerprint as $old
+      | [($cur | keys[]) as $k | select($cur[$k] != $old[$k]) | $k] end'
+}
+
+# Batches: up to $jobs rows at once, in table order; a prerequisite runs alone, so no row
+# reads what it rebuilds while it rebuilds it.
+batches() {  # stdin: indexes to run, one per line; prints one batch per line
+  local cur="" size=0 i
+  while IFS= read -r i; do
+    [ -n "$i" ] || continue
+    if [ "$(cat "$todo/$i.prereq")" = true ]; then
+      [ -n "$cur" ] && echo "$cur"; cur=""; size=0
+      echo "$i"; continue
+    fi
+    cur="${cur:+$cur }$i"; size=$((size + 1))
+    if [ "$size" -ge "$jobs" ]; then echo "$cur"; cur=""; size=0; fi
+  done
+  [ -n "$cur" ] && echo "$cur"
+  return 0
+}
+
+if $plan; then
+  decisions=$(decide)
+  to_run=$(printf '%s\n' "$decisions" | jq -r 'select(.decision == "run") | .index')
+  batch_list=$(printf '%s\n' "$to_run" | batches)
+  jq -nc --argjson issue "$issue" --arg h "$head_sha" --arg b "$base_sha" --argjson jobs "$jobs" \
+    --argjson cold "$cold" --arg fp "$fp_digest" --argjson fingerprint "$fingerprint" \
+    --argjson rows "$(printf '%s\n' "$decisions" | jq -sc .)" \
+    --argjson batches "$(printf '%s\n' "$batch_list" | jq -R -s -c '[split("\n")[] | select(length > 0) | [split(" ")[] | tonumber]]')" \
+    --argjson changes "$(fingerprint_changes)" --argjson refused "$env_refused" \
+    '{schema:"PREFLIGHT_PLAN", issue:$issue, head_sha:$h, base_sha:$b, jobs:$jobs, cold:$cold,
+      fingerprint_digest:$fp, fingerprint:$fingerprint, fingerprint_changed:$changes, env_refused:$refused,
+      rows:$rows, batches:$batches,
+      reuse:{rows:([$rows[] | select(.decision == "reuse")] | length),
+             duration_sec:([$rows[] | select(.decision == "reuse") | .duration_sec] | add // 0)}}'
+  exit 0
+fi
+
+# ---- One run of this issue at a time: results and markers assume it.
+mkdir -p "$results_dir" "$running_dir"
+lock="$store/run.lock"
+until mkdir "$lock" 2>/dev/null; do
+  owner=$(cat "$lock/pid" 2>/dev/null || true)
+  if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null; then
+    jq -nc --arg p "$owner" '{schema:"PREFLIGHT_RESULT", state:"refused", reason:"another preflight of this issue is running (pid \($p))"}'; exit 3
+  fi
+  if [ -z "$owner" ] && [ $(( $(date +%s) - $(vivi_mtime "$lock") )) -lt 10 ]; then sleep 0.2; continue; fi
+  # Its owner is gone. Take the lock out of the way in one rename, so two runs that both
+  # saw the dead owner cannot both remove it; then make sure it was the dead one's.
+  stale="$store/run.lock.stale.$$"
+  mv "$lock" "$stale" 2>/dev/null || continue
+  stale_owner=$(cat "$stale/pid" 2>/dev/null || true)
+  rm -f "${stale:?}/pid"; rmdir "$stale" 2>/dev/null || true
+  if [ "$stale_owner" != "$owner" ]; then
+    # A live run's fresh lock: give it back, or refuse if that is no longer possible.
+    mkdir "$lock" 2>/dev/null && printf '%s\n' "$stale_owner" > "$lock/pid"
+    jq -nc '{schema:"PREFLIGHT_RESULT", state:"refused", reason:"another preflight of this issue took the lock at the same moment"}'; exit 3
+  fi
+done
+echo "$$" > "$lock/pid"
+release_lock() { [ "$(cat "$lock/pid" 2>/dev/null || true)" = "$$" ] && { rm -f "$lock/pid"; rmdir "$lock" 2>/dev/null || true; }; return 0; }
+trap 'release_lock; rm -f "$rows"; rm -rf "$todo"' EXIT
+
+# A marker with no result is a row a killed run never finished: it becomes an
+# interrupted result, so the row runs again and the history says why.
+convert_markers() {
+  local m name
+  for m in "$running_dir"/*.json; do
+    [ -e "$m" ] || continue
+    name=$(basename "$m")
+    if [ ! -e "$results_dir/$name" ]; then
+      t=$(mktemp "$results_dir/.tmp.XXXXXX")
+      if jq -c '. + {status:"interrupted", exit:null, finished_at:(now | todate)}' "$m" > "$t" 2>/dev/null && [ -s "$t" ]; then
+        mv "$t" "$results_dir/$name"
+      else
+        rm -f "$t"
+      fi
+    fi
+    rm -f "$m"
+  done
+}
+convert_markers
+# Decided under the lock, after the markers became results.
+decisions=$(decide)
+to_run=$(printf '%s\n' "$decisions" | jq -r 'select(.decision == "run") | .index')
+batch_list=$(printf '%s\n' "$to_run" | batches)
+
+# Run ids order the results ("latest wins"): past the counter and past every stored run,
+# so a lost counter cannot put a new result behind an old one.
+seq=$(cat "$store/seq" 2>/dev/null || echo 0); case "$seq" in ''|*[!0-9]*) seq=0;; esac
+seen=$(find "$results_dir" "$running_dir" -maxdepth 1 -type f -name '[0-9]*-*.json' 2>/dev/null \
+  | sed 's#.*/##; s/-.*//' | sort | tail -n 1)
+case "$seen" in ''|*[!0-9]*) seen=0;; esac
+[ "$((10#$seen))" -le "$((10#$seq))" ] || seq=$seen
+seq=$((10#$seq + 1)); printf '%s\n' "$seq" > "$store/seq.tmp" && mv "$store/seq.tmp" "$store/seq"
+run_id=$(printf '%08d' "$seq")
+started=$(date +%s)
+record() { "$here/state" set "$issue" preflight "$1" >/dev/null; }
+record "$(jq -nc --argjson issue "$issue" --arg h "$head_sha" --arg b "$base_sha" --arg r "$run_id" \
+  '{schema:"PREFLIGHT_RESULT", issue:$issue, head_sha:$h, base_sha:$b, state:"running", run:$r, started_at:(now | todate)}')"
+
+# A failure's output, with secret-named environment values and common token shapes out.
+redact_jq='reduce ($ENV | to_entries[]
+    | select(.key | test("TOKEN|SECRET|PASSWORD|PASSWD|KEY|CREDENTIAL|AUTH|COOKIE|SESSION"; "i"))
+    | .value | select(length >= 6)) as $v (.; split($v) | join("[redacted]"))
+  | gsub("(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|(sk|rk)_(live|test)_[A-Za-z0-9]{10,}|xox[abpr]-[A-Za-z0-9-]{10,})"; "[redacted]")'
+log_tail() { tail -n 40 "$1" | jq -R -s "$redact_jq"; }
+
+# One row: a marker first, then output, exit code and duration into $todo/<i>.*, and
+# the result staged as $todo/<i>.result. Only the main loop publishes it, after the
+# batch; a row never writes to results/ itself, so a run that is gone records nothing.
+run_row() {
+  local i=$1 t0 code=0 marker status
+  marker="$running_dir/$(row_file "$i")"
+  jq -nc --arg run "$run_id" --argjson issue "$issue" --argjson i "$i" --arg k "$(cat "$todo/$i.key")" \
+    --rawfile a "$todo/$i.area" --rawfile c "$todo/$i.cmd" --argjson p "$(cat "$todo/$i.prereq")" \
+    --rawfile inputs "$todo/$i.inputs" --argjson fp "$fingerprint" --arg fd "$fp_digest" --argjson jobs "$jobs" \
+    '{schema:"PREFLIGHT_ROW_RESULT", version:1, run:$run, issue:$issue, index:$i, key:$k, area:$a, command:$c,
+      prerequisite:$p, inputs:{count:([$inputs | split("\n")[] | select(length > 0)] | length),
+      files:([$inputs | split("\n")[] | select(length > 0)][0:500])},
+      jobs:$jobs, fingerprint_digest:$fd, fingerprint:$fp, status:"running", started_at:(now | todate)}' > "$marker"
+  t0=$(date +%s)
+  # A background job of a non-interactive shell starts with SIGINT and SIGQUIT ignored,
+  # and bash cannot undo that for its children; perl can, so a row sees the signals a
+  # foreground command would.
+  if [ -n "$reset_signals" ]; then
+    clean_env perl -e '$SIG{INT} = $SIG{QUIT} = "DEFAULT"; exec { $ARGV[0] } @ARGV or die "exec: $!\n"' \
+      bash -c "$(cat "$todo/$i.cmd")" > "$todo/$i.out" 2>&1 </dev/null || code=$?
+  else
+    clean_env bash -c "$(cat "$todo/$i.cmd")" > "$todo/$i.out" 2>&1 </dev/null || code=$?
+  fi
+  echo "$code" > "$todo/$i.exit"; echo $(( $(date +%s) - t0 )) > "$todo/$i.dur"
+  # A row that died of HUP, INT or TERM was interrupted, whatever it printed.
+  case "$code" in 129|130|143) status=interrupted;; *) status=completed;; esac
+  jq -c --argjson e "$code" --argjson d "$(cat "$todo/$i.dur")" --arg s "$status" \
+    --argjson tail "$(if [ "$code" -ne 0 ]; then log_tail "$todo/$i.out"; else echo null; fi)" \
+    '. + {status:$s, exit:$e, duration_sec:$d, finished_at:(now | todate)}
+       + (if $e != 0 then {log_tail:$tail} else {} end)' "$marker" > "$todo/$i.result.tmp" \
+    && mv "$todo/$i.result.tmp" "$todo/$i.result"
+}
+row_file() { printf '%s-%04d-%s.json' "$run_id" "$1" "$(cat "$todo/$1.key")"; }
+# Publishes a staged row result (status replaced when given), then drops its marker.
+publish() {  # index [status]
+  local i=$1 name t
+  name=$(row_file "$i")
+  [ -s "$todo/$i.result" ] || return 0
+  t=$(mktemp "$results_dir/.tmp.XXXXXX")
+  if [ -n "${2:-}" ]; then
+    jq -c --arg s "$2" '.status = $s' "$todo/$i.result" > "$t"
+  else
+    cp "$todo/$i.result" "$t"
+  fi
+  mv "$t" "$results_dir/$name"
+  rm -f "${running_dir:?}/${name:?}"
+}
+reset_signals=""; command -v perl >/dev/null 2>&1 && reset_signals=perl
+
+# Interrupted (HUP, INT or TERM): stop the rows, keep what they are as interrupted results,
+# and record the run as interrupted, never as a pass.
+live=""
+# A row's whole process tree, parents first: a parent stopped first cannot record its
+# child's death as a finished row.
+children() {
+  if command -v pgrep >/dev/null 2>&1; then pgrep -P "$1" 2>/dev/null || true
+  else ps -A -o pid= -o ppid= 2>/dev/null | awk -v p="$1" '$2 == p { print $1 }' || true; fi
+}
+tree() { local c; echo "$1"; for c in $(children "$1"); do tree "$c"; done; }
+kill_tree() { local p; for p in $(tree "$1"); do kill -TERM "$p" 2>/dev/null || true; done; }
+on_signal() {
+  trap '' HUP INT TERM
+  local p
+  for p in $live; do kill_tree "$p"; done
+  for p in $live; do wait "$p" 2>/dev/null || true; done
+  # Every row of the batch is interrupted, whatever it exited with: a row that handles
+  # INT and exits 0 was still cut short. Staged results are never published.
+  convert_markers
+  record "$(jq -nc --argjson issue "$issue" --arg h "$head_sha" --arg b "$base_sha" --arg r "$run_id" \
+    '{schema:"PREFLIGHT_RESULT", issue:$issue, head_sha:$h, base_sha:$b, state:"interrupted", run:$r}')"
+  jq -nc --arg r "$run_id" '{schema:"PREFLIGHT_RESULT", state:"interrupted", run:$r}'
+  exit 130
+}
+trap on_signal HUP INT TERM
+
+results='[]'; state=nothing; failed='null'; ran=0; reused=0; saved=0
+# Reused passes count as covered in table order; a row that runs is added when it ends.
+while IFS= read -r d; do
+  [ -n "$d" ] || continue
+  [ "$(printf '%s' "$d" | jq -r .decision)" = reuse ] || continue
+  printf '%s' "$d" > "$todo/$(printf '%s' "$d" | jq -r .index).reused"
+done <<< "$decisions"
+
+# Rows run in the background and are waited for, so a signal reaches the trap at once.
+before_untracked=$start_untracked
+while IFS= read -r batch; do
+  [ -n "$batch" ] || continue
+  live=""
+  for j in $batch; do run_row "$j" & live="$live $!"; done
+  for p in $live; do wait "$p" || true; done
+  live=""
+  # Results count only for the tree the run started on, and for the untracked files the
+  # batch started with.
+  now_state=$(tree_state)
+  tree_moved=false; [ "$now_state" = "$start_state" ] || tree_moved=true
+  after_untracked=$(untracked_state)
+  inputs_moved=false; [ "$after_untracked" = "$before_untracked" ] || inputs_moved=true
+  before_untracked=$after_untracked
+  for j in $batch; do
+    # No exit file: the row's own bookkeeping failed, which is never a pass.
+    [ -s "$todo/$j.exit" ] || echo 125 > "$todo/$j.exit"
+    [ -s "$todo/$j.dur" ] || echo 0 > "$todo/$j.dur"
+    [ -f "$todo/$j.out" ] || : > "$todo/$j.out"
     code=$(cat "$todo/$j.exit"); area=$(cat "$todo/$j.area"); run=$(cat "$todo/$j.cmd")
-    results=$(printf '%s' "$results" | jq -c --arg a "$area" --arg c "$run" --argjson e "$code" --argjson d "$(cat "$todo/$j.dur")" '. + [{area:$a, command:$c, exit:$e, duration_sec:$d}]')
-    if [ "$code" -ne 0 ]; then
+    ran=$((ran + 1))
+    if $tree_moved; then
+      publish "$j" tree_changed
+      code=125; echo 125 > "$todo/$j.exit"
       if [ "$state" != fail ]; then
-        failed=$(jq -nc --arg a "$area" --arg c "$run" --arg t "$(tail -n 40 "$todo/$j.out")" '{area:$a, command:$c, log_tail:$t}')
+        failed=$(jq -nc --arg a "$area" --arg c "$run" \
+          '{area:$a, command:$c, reason:"HEAD or a tracked file changed while the row ran: commit, then run again", log_tail:""}')
       fi
       state=fail
-    elif [ "$state" != fail ]; then
-      state=pass
+    elif $inputs_moved; then
+      publish "$j" inputs_changed
+    else
+      publish "$j"
     fi
-    j=$((j + 1))
+    printf '%s' "$code" > "$todo/$j.done"
+    if [ "$code" -ne 0 ] && [ "$state" != fail ]; then
+      failed=$(jq -nc --arg a "$area" --arg c "$run" --argjson t "$(log_tail "$todo/$j.out")" '{area:$a, command:$c, log_tail:$t}')
+    fi
+    [ "$code" -eq 0 ] || state=fail
   done
+  # A row whose result was never staged is an interrupted row, not a silent gap.
+  convert_markers
+  # A changed tree stops the run at any --jobs: nothing after it could count.
+  if $tree_moved; then break; fi
   # One at a time, the first failure stops the run, as before. (Consumers mirror this
   # parser and check for this line's shape: keep the break on a line of its own.)
   if [ "$state" = fail ] && [ "$jobs" -le 1 ]; then
     break
   fi
-  i=$((last + 1))
+done <<< "$batch_list"
+trap - HUP INT TERM
+
+# The record, in table order: every selected row ran now, was reused, or did not run.
+not_run=0; i=1
+while [ "$i" -le "$n" ]; do
+  area=$(cat "$todo/$i.area"); run=$(cat "$todo/$i.cmd"); pre=$(cat "$todo/$i.prereq")
+  if [ -f "$todo/$i.done" ]; then
+    results=$(printf '%s' "$results" | jq -c --arg a "$area" --arg c "$run" --argjson e "$(cat "$todo/$i.exit")" \
+      --argjson d "$(cat "$todo/$i.dur")" --argjson p "$pre" \
+      '. + [{area:$a, command:$c, exit:$e, duration_sec:$d, reused:false, prerequisite:$p}]')
+  elif [ -f "$todo/$i.reused" ]; then
+    reused=$((reused + 1))
+    saved=$((saved + $(jq -r '.duration_sec // 0' "$todo/$i.reused")))
+    results=$(printf '%s' "$results" | jq -c --arg a "$area" --arg c "$run" --slurpfile r "$todo/$i.reused" \
+      '. + [{area:$a, command:$c, exit:0, duration_sec:($r[0].duration_sec // 0), reused:true, from_run:$r[0].from_run, prerequisite:false}]')
+  else
+    not_run=$((not_run + 1))
+  fi
+  i=$((i + 1))
 done
+if [ "$state" != fail ]; then
+  if [ "$not_run" -gt 0 ]; then state=fail
+  elif [ "$n" -gt 0 ]; then state=pass
+  fi
+fi
 
 result=$(jq -nc --argjson issue "$issue" --arg h "$head_sha" --arg b "$base_sha" --arg s "$state" \
   --argjson n "$(printf '%s' "$changed" | grep -c . || true)" --argjson cmds "$results" --argjson f "$failed" \
   --argjson d "$(( $(date +%s) - started ))" \
   --argjson jobs "$jobs" \
-  '{schema:"PREFLIGHT_RESULT", issue:$issue, head_sha:$h, base_sha:$b, state:$s, changed_files:$n, commands:$cmds, duration_sec:$d, jobs:$jobs} + (if $f then {failed:$f} else {} end)')
-"$here/state" set "$issue" preflight "$result" >/dev/null
+  --arg run "$run_id" --arg fp "$fp_digest" --argjson cold "$cold" \
+  --argjson cov "$(jq -nc --argjson s "$n" --argjson r "$ran" --argjson u "$reused" --argjson x "$not_run" '{selected:$s, ran:$r, reused:$u, not_run:$x}')" \
+  --argjson saved "$saved" --argjson refused "$env_refused" \
+  '{schema:"PREFLIGHT_RESULT", issue:$issue, head_sha:$h, base_sha:$b, state:$s, changed_files:$n, commands:$cmds, duration_sec:$d, jobs:$jobs,
+    run:$run, mode:(if $cold then "cold" else "resume" end), fingerprint_digest:$fp, coverage:$cov, reused_duration_sec:$saved}
+   + (if ($refused | length) > 0 then {env_refused:$refused} else {} end)
+   + (if $f then {failed:$f} else {} end)')
+record "$result"
 printf '%s\n' "$result"
 [ "$state" = fail ] && exit 1
 exit 0

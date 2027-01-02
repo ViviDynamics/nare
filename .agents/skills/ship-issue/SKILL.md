@@ -75,13 +75,32 @@ which increments `review_rounds`. In every round:
 
 ## Before every push: `$S/prepush <issue>`
 
+For repositories with CI, test the change locally and let CI perform full validation.
+Use `preflight --plan <issue>` to see which commands the committed path table selects.
+Run the affected regression cases or the smallest relevant package locally. Include
+direct dependents when a shared contract changes. Leave full builds, broad integration
+suites and platform matrices to CI when CI covers them. If no row matches a behavior
+change, run a focused test directly and record the command and result. Name any gap
+in the PR. Never claim an unmatched row tested the change.
+
+Keep required local-only checks, review and design gates. Where CI is absent or
+does not cover the affected behavior, run the necessary verification locally.
+Never skip a configured row or weaken a required CI check to shorten a run.
+Use the repository's committed local test table to narrow overly broad selection.
+
 Every push (the first one, review fixes, CI fixes, rebases) goes through one gate:
 
 1. Commit. Then `$S/preflight <issue>`: it runs the `VIVI_TEST_COMMANDS_FILE` rows
    whose paths the diff touches, cheapest first, and records the result against
    `HEAD`. `--jobs N` runs up to N rows at once when the table's rows are independent.
-   A failure is fixed locally with TDD and preflighted again; it never goes to CI to
-   find out. Count each run in `preflight_runs`.
+   Fix a failed local check with TDD and rerun the selected checks. Count each run in `preflight_runs`.
+   After a flaky failure, timeout or interruption, run preflight again on the same
+   commit. It reuses passing results when the commit, merge base, untracked files,
+   selected rows, tool versions and fingerprinted settings still match. Package installs and other rows matching
+   `VIVI_PREFLIGHT_PREREQUISITES` always run again. A new commit reruns
+   all selected checks. Use `--plan` to preview reuse and `--cold` to ignore stored
+   results. Every selected row needs a pass, either fresh or reused. Let preflight
+   assemble the record.
    If the repository's test commands describe a per-worker environment (a script that
    prints one worker slot's variables), set it up in the shell that runs
    `$S/preflight`; never edit a committed env file. Preflight passes every variable
@@ -114,8 +133,8 @@ On a refusal:
   stop with `unresolved: quality gate weakened`. Record the final state in
   `quality_guard`; merge-pr checks it again before merging.
 
-When CI later fails for a real reason, ask whether a preflight row should have caught
-it. If yes, count it in `ci_failures_preflight_would_catch` and name the missing row in
+When CI fails, reproduce the failing case locally when practical. Ask whether
+a focused preflight row would have caught it. If yes, count it in `ci_failures_preflight_would_catch` and name the missing row in
 `unresolved`, so the test commands table improves from evidence.
 
 ## Lessons (when `VIVI_LESSONS=on`)
@@ -295,6 +314,14 @@ stage; read them before writing anything.
    the "Already delivered / Remaining scope" block if it exists; implement only the
    remaining scope.
 
+   **Before implementation**, if the repository has `qare-author`, read it and
+   [check the issue's criteria](references/criteria.md). Map each approved
+   outcome to an observation and a test or fixture. When criteria are missing,
+   offer drafting help once in an interactive run. Keep drafts private until a
+   human approves the exact wording and destination. In an unattended run,
+   record the gap and continue under the project's existing rules. Never infer
+   approval from assignment or from a request to ship.
+
 2. Worktree: `git worktree add` from a fresh `VIVI_DEFAULT_BRANCH`, on a branch
    matching `VIVI_BRANCH_PATTERN` with `{issue}` and `{slug}` substituted. Checkpoint
    `--set worktree=<path>` (and the env file, compose project, ports and scratch dir as
@@ -327,7 +354,7 @@ stage; read them before writing anything.
 4. Strict TDD, per task:
    1. Red: write a test that captures "done" and watch it fail for the right reason.
    2. Green: write the minimal code that passes it.
-   3. Refactor with the suite green, then run the area's full suite for regressions.
+   3. Refactor with the focused tests green. Use CI for the full regression suite.
    4. Commit, one commit per task.
    Test commands per area come from `VIVI_TEST_COMMANDS_FILE`. Never write
    implementation code before its failing test.
@@ -340,7 +367,7 @@ Stop conditions at this stage:
 - Issue premise is contradicted (closed, already shipped).
 - Scope requires a decision only a human can make (pricing, legal, secrets, external
   accounts).
-- Local test suite fails and cannot be fixed in scope.
+- A required local check fails and cannot be fixed in scope.
 
 On any stop, go to Stage 6 and report `merge_state: no-pr` with the unresolved item.
 
@@ -456,7 +483,10 @@ when merge-verified reports `owner_hold`, stop with `merge_state: open` and
 
 ## Stage 3: Push, open the PR, CI
 
-1. `$S/prepush <issue> --body-file <draft PR body>` must exit 0. Push.
+1. For projects with `qare-author`, [check the effective criteria](references/criteria.md)
+   again using the draft PR body and every closing issue. Preserve approved
+   outcomes and respect a declined offer. Then run
+   `$S/prepush <issue> --body-file <draft PR body>`. It must exit 0. Push.
 2. Open the PR: body `Closes #<issue>`, what shipped, test counts, the
    `### Code review gate` record (or "in progress, alongside CI"), the
    `### Design review gate` record for a UI change (Stage 2b), and any
@@ -505,8 +535,10 @@ yourself: only the merge lease holder may, and `merge-verified` is how you hold 
   round counts against the watch budget, never the rebase budget.
 - Exit 5, `state: queued` (queue mode): still in the merge queue. Run `merge-verified`
   again, which waits without enqueueing twice.
-- Exit 6, `state: waiting`: another PR holds the lease. Leave the branch alone; run
-  again later or with `--wait-min`. Checkpoint `--decision "waiting on the merge lease
+- Exit 6, `state: waiting`: another PR holds the lease, or an earlier PR is first in
+  the lease queue. Leave the branch alone; run again within
+  `VIVI_LEASE_QUEUE_TIMEOUT_MIN` (default 10) minutes to keep this PR's place, or with
+  `--wait-min`. Checkpoint `--decision "waiting on the merge lease
   held by #<holder_pr>"` if you stop here.
 - Exit 1, `state: dequeued`: classify the merge group's failed jobs per ci-safety §3
   (merge-pr, "Merge"). A verified retry is re-running `merge-verified`; it counts

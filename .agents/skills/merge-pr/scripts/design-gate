@@ -127,7 +127,8 @@ json_files() { jq -Rsc 'split("\n") | map(select(length > 0)) | unique' "$1"; }
 # The "### Design review gate" section of a body file, and one field of it.
 section_of() { awk '/^#+[[:space:]]*Design review gate[[:space:]]*$/ {on=1; next} /^#/ {on=0} on {print}' "$1"; }
 field() {  # <section file> <field name>: the value of "<name>: value", first one
-  sed -n "s/^[-*[:space:]]*$2:[[:space:]]*//p" "$1" | head -n 1 | sed 's/[[:space:]]*$//'
+  # awk NR == 1, not head: head stops reading, and under pipefail the writer dies of SIGPIPE.
+  sed -n "s/^[-*[:space:]]*$2:[[:space:]]*//p" "$1" | awk 'NR == 1' | sed 's/[[:space:]]*$//'
 }
 
 case "$cmd" in
@@ -295,7 +296,7 @@ case "$cmd" in
       if [ -n "$base" ] && [ -n "${VIVI_DEFAULT_BRANCH:-}" ] && [ "$base" != "$VIVI_DEFAULT_BRANCH" ]; then
         emit stacked false "the PR is based on $base, not $VIVI_DEFAULT_BRANCH, so its UI fingerprint cannot be compared with the review's; retarget it to $VIVI_DEFAULT_BRANCH (after its parent merges) and run again" "$fp"; exit 1
       fi
-      if [ ! -s "$tmp/section" ]; then emit missing false "the PR touches UI paths ($(sort -u "$tmp/ui" | head -n 5 | paste -sd, -)) and its body has no ### Design review gate section: run the design gate (ship-issue Stage 2b) and record it" "$fp"; exit 1; fi
+      if [ ! -s "$tmp/section" ]; then emit missing false "the PR touches UI paths ($(sort -u "$tmp/ui" | awk 'NR <= 5' | paste -sd, -)) and its body has no ### Design review gate section: run the design gate (ship-issue Stage 2b) and record it" "$fp"; exit 1; fi
       gate=$(field "$tmp/section" "Design gate" | tr '[:upper:]' '[:lower:]'); gate=${gate%%[!a-z]*}
       if [ "$gate" != independent ]; then emit wrong_gate false "the design gate recorded is '${gate:-none}', not 'Design gate: independent'" "$fp"; exit 1; fi
       verdict=$(field "$tmp/section" "Verdict" | tr '[:lower:]' '[:upper:]'); verdict=${verdict%%[!A-Z]*}
